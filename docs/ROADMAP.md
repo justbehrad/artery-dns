@@ -29,19 +29,41 @@ during a blackout.
 
 ## New roadmap (what actually comes next)
 
+**Two hard principles for every hybrid/anti-blocking feature** (full contract
+in `docs/HYBRID-TRANSPORTS.md`):
+1. **Opt-in only** — default configs produce byte-identical wire behavior;
+   if the user did not opt in, the code path does not run at all.
+2. **Additive, never destructive** — hybrids are extra resolver entries in
+   the existing pool; a dead hybrid degrades to the main method, never
+   replaces it.
+
+Start the next contributor here: **`docs/AUDIT.md`** (open findings O-01…O-13
+with exact pointers) and the platform packages **`docs/PLAN-WINDOWS.md`**,
+**`docs/PLAN-ANDROID.md`**, plus the hybrid playbook
+**`docs/HYBRID-TRANSPORTS.md`** (SNI override/pinning, ClientHello
+fragmentation, TLS fingerprint mimicry, CDN-fronted DoH on your own domain,
+and the acceptance checklist every hybrid PR must pass).
+
 ### Track C — filter resistance (the point)
 
 1. **DoH/DoT end-to-end hardening** (P1, M) — the transports work and are
    live-verified; harden the edges: connection reuse across queries (one TLS
-   session per resolver instead of per exchange), scanner probes for
-   `https://`/`tls://` entries (today the scanner probes UDP only), and
-   retry semantics when a TLS resolver fails its handshake mid-session.
-2. **Server-side DoH/DoT fronting recipe** (P1, M) — a documented reverse
-   proxy (nginx/Caddy) fronting the artery NS over 443 so the authoritative
-   endpoint itself is reachable when only HTTPS egress survives.
-3. **SNI strategy** (P2, M) — document and test fronting domains / domain
-   fronting viability honestly per provider; ECH when Blood's TLS grows it.
-4. **Traffic-shaping study** (P2, S) — measure how `pad_pow2` + pacing +
+   session per resolver instead of per exchange — also audit O-03), scanner
+   probes for `https://`/`tls://` entries (today the scanner probes UDP
+   only — audit O-04), and retry semantics when a TLS resolver fails its
+   handshake mid-session.
+2. **SNI family, all opt-in** (P1, M) — `tls_sni_override` + `tls_pin`
+   (decoy SNI with pinned server cert; API check in `tls.io` first),
+   `tls_frag` (ClientHello segmentation), and upstream work toward ECH /
+   TLS-fingerprint profiles. Full design + honesty notes:
+   `docs/HYBRID-TRANSPORTS.md` §2.
+3. **CDN-fronted authoritative endpoint recipe** (P1, S) — Worker on the
+   user's own domain relaying `/dns-query` to the VPS over the existing
+   TCP-DNS path; `docs/HYBRID-TRANSPORTS.md` §3 is the recipe, ship it as
+   DEPLOY docs + a worked example config.
+4. **Non-blocking dials** (P1, M) — audit O-01, the biggest remaining
+   availability bug (one slow upstream freezes the loop).
+5. **Traffic-shaping study** (P2, S) — measure how `pad_pow2` + pacing +
    idle backoff actually look on the wire vs a normal resolver's traffic;
    publish the capture methodology.
 
@@ -51,12 +73,17 @@ during a blackout.
    `control_token` config is in and validated (loopback-only, token ≥ 16
    chars); ship the loopback JSON control protocol: live sessions, per-PSK
    stats, hot PSK add/remove with graceful reload. Contract: touches
-   `server.blood`.
-2. **Android APK** (P2, L) — thin wrapper (VPNService + SOCKS) around the
-   artery binary, studying SlipNet's client; the binary stays the engine.
-3. **Desktop tray/GUI phase 2** (P2, M) — spawn/manage the client, configs in
+   `server.blood`. The same socket becomes `--status-json` for the Android
+   wrapper and the Windows tray (`docs/PLAN-ANDROID.md` A3).
+2. **Android APK** (P2, L) — full work package in `docs/PLAN-ANDROID.md`
+   (R-1 bionic/musl decision first, VPNService + tun2socks, per-app split,
+   offline QR import, battery checklist).
+3. **Windows package** (P1, M) — work package in `docs/PLAN-WINDOWS.md`
+   (release smoke, CA bundle → cert store, service mode, system-proxy
+   scripts, tun2socks-based TUN, signing policy).
+4. **Desktop tray/GUI phase 2** (P2, M) — spawn/manage the client, configs in
    `~/.artery/`.
-4. **Reproducible release attestation** (P2, S) — publish the toolchain hash
+5. **Reproducible release attestation** (P2, S) — publish the toolchain hash
    + build recipe next to SHA256SUMS so third parties can reproduce.
 
 ### Track E — correctness depth
