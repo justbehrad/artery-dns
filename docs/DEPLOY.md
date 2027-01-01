@@ -10,6 +10,38 @@
 Fast paths: `scripts/install-server.sh` automates steps 2–5 on a fresh VPS;
 `docker compose up -d` runs the server from the included image.
 
+### The installer contract (`scripts/install-server.sh`)
+
+POSIX sh, meant to be inspected and run (`sh install-server.sh`, never
+`curl | sh`). Behavior, v2.1 onward:
+
+- **Checksums fail-closed.** The release's `SHA256SUMS.txt` is mandatory; a
+  missing, truncated, or mismatching checksum aborts before anything is
+  written to disk. The old "skip verification when the list is absent"
+  fallback is gone — an unverified binary is never installed.
+- **Idempotent.** Re-running is safe: if `/usr/local/bin/artery` already
+  matches the release checksum (and `artery version` runs), the download is
+  skipped; an existing `/etc/artery/server.json` is kept (it holds the PSK)
+  unless `--force-config` is passed.
+- **Pinning.** `--version v2.1.0` installs a fixed release; the default is
+  "latest" resolved through the GitHub API.
+- **Unattended.** `--unattended` drives everything from flags or env
+  (`ARTERY_DOMAIN`, `ARTERY_PSK`, `ARTERY_VERSION`, `ARTERY_LISTEN`,
+  `ARTERY_LISTEN_TCP`, `ARTERY_REPO`, `ARTERY_FORCE_CONFIG`). Missing
+  `--domain` is a hard error; a missing PSK is generated via
+  `artery keygen` and printed exactly once.
+- **Dry run.** `--dry-run` prints every action (download, verify, install,
+  unit write, `systemctl enable`) without side effects; `--systemd-disable`
+  installs files but does not enable the service.
+
+```sh
+sudo ARTERY_DOMAIN=t.yourdomain.com ARTERY_PSK=<base64> \
+  sh install-server.sh --unattended --listen-tcp 0.0.0.0:5353
+```
+
+The script is read-verified (POSIX `sh -n` clean as of 2027-01); run it on a
+throwaway VPS first when you can and report any drift upstream.
+
 ## 2. DNS records (at your registrar / DNS host)
 
 Delegate a subdomain so its queries travel the world's resolvers and land on
@@ -173,10 +205,38 @@ RestartSec=5
 WantedBy=default.target
 ```
 
-Android: install Termux (F-Droid build), copy the arm64 binary and the client
-config, run the same command; pair Termux's SOCKS5 with a SOCKS-capable VPN
-app (SocksDroid, Every Proxy, or v2rayNG's SOCKS inbound). On Windows/macOS,
-`--socks` + system proxy settings, or `http_listen` + PAC.
+#### Android / Termux in full
+
+1. Install **Termux from F-Droid** (the Play Store build is outdated and
+   unmaintained — do not use it). First run: `pkg update && pkg upgrade`.
+2. One-shot build: `sh scripts/install-termux.sh` — it installs
+   clang/git/curl via `pkg`, the Blood toolchain (a SHA256-verified tarball
+   into `~/.local/blood`, never `curl | sh`), clones the repo, runs
+   `blood check` + `blood test --engine vm`, and builds `./artery`.
+3. **Bionic vs glibc.** The prebuilt Blood toolchain targets glibc; stock
+   Termux runs Bionic. If `blood --version` fails after install, run the
+   script inside a stock Debian via proot-distro instead:
+   `pkg install proot-distro && proot-distro install debian && proot-distro
+   login debian`, then (inside it) `pkg install -y clang git curl` and re-run
+   `install-termux.sh`; the produced `artery` is a normal Linux arm64 binary
+   usable from Termux. Verify this pairing on your own device — it is
+   read-documented, not verified on hardware (2027-01).
+4. `blood test` **without** `--engine vm` may fail on Termux: `lld` and some
+   native toolchain pieces are often missing there. That is an environment
+   limit, not a code failure — use `blood test --engine vm` on-device.
+5. Keep the client alive: Android Settings → Apps → Termux → Battery →
+   **Unrestricted** (battery-optimization exemption), and run
+   `termux-wake-lock` while the client works.
+6. Pair apps with the local listeners:
+   - SOCKS5 `127.0.0.1:1080` — SocksDroid, Every Proxy, or a SOCKS inbound in
+     v2rayNG (VPN-service front for all apps).
+   - HTTP `127.0.0.1:8080` — set `"http_listen": "127.0.0.1:8080"` in
+     client.json (PAC at `http://127.0.0.1:8080/pac`). In Firefox: manual
+     proxy, or `about:config`: `network.proxy.socks=127.0.0.1`,
+     `network.proxy.socks_port=1080`, `network.proxy.socks_remote_dns=true`.
+
+On Windows/macOS: `--socks` + system proxy settings, or `http_listen` + PAC.
+Persian step-by-step for non-technical users: [GUIDE-FA.md](GUIDE-FA.md).
 
 ## 6. Tuning for hostile networks
 

@@ -9,7 +9,13 @@
 - پورت ۵۳/UDP آزاد (یا DNAT از ۵۳). اختیاری: لیسنر TCP برای ترنسپورت TCP.
 
 راه میان‌بر: `scripts/install-server.sh` مراحل ۲ تا ۵ را روی VPS تازه خودکار
-می‌کند؛ با Docker هم `docker compose up -d` کافی است.
+می‌کند؛ با Docker هم `docker compose up -d` کافی است. از نسخهٔ ۲.۱ اسکریپت
+نصب، «شکست-بسته» است: بدون `SHA256SUMS` معتبر هیچ باینری‌ای نصب نمی‌شود،
+اجرای مجدد بی‌خطر است (سرور.json موجود و کلید آن دست‌نخورده می‌ماند)، با
+`--version vX.Y.Z` می‌توان نسخه را قفل کرد و `--dry-run` فقط کارها را چاپ
+می‌کند. حالت بی‌پرسش: `--unattended` با پرچم‌ها یا متغیرهای محیطی
+(`ARTERY_DOMAIN`، `ARTERY_PSK`، `ARTERY_VERSION`، ...). متن قرارداد کامل در
+[DEPLOY.md](DEPLOY.md).
 
 ## ۲. رکوردهای DNS (در پنل دامنه)
 
@@ -123,8 +129,35 @@ dead-man ping از healthchecks.io داخل سرور.
 curl --socks5-hostname 127.0.0.1:1080 https://ifconfig.me   # → آی‌پی VPS
 ```
 
-سرویس کلاینت (واحد user بدون نیاز به root) و تنظیم اندروید (Termux + برنامه
-جفت SOCKS) در [DEPLOY.md](DEPLOY.md) بخش ۵ آمده است.
+سرویس کلاینت (واحد user بدون نیاز به root) در [DEPLOY.md](DEPLOY.md) بخش ۵
+آمده است.
+
+### اندروید / Termux
+
+۱. Termux را از **F-Droid** نصب کنید (نسخهٔ Play Store قدیمی و بدون پشتیبانی
+   است). در اولین اجرا: `pkg update && pkg upgrade`.
+۲. ساخت یک‌خطی: `sh scripts/install-termux.sh` — بسته‌های clang/git/curl با
+   `pkg`، تول‌چین Blood (تاربال تأییدشده با SHA256 در `~/.local/blood`، بدون
+   `curl | sh`)، کلون مخزن، `blood check`، `blood test --engine vm` و ساخت
+   `./artery`.
+۳. **Bionic در برابر glibc.** تول‌چین پیش‌ساخته glibc می‌خواهد و Termux خلص
+   Bionic دارد. اگر `blood --version` نیفتاد، مسیر proot-distro: ابتدا
+   `pkg install proot-distro && proot-distro install debian && proot-distro
+   login debian`، بعد داخل آن `pkg install -y clang git curl` و اجرای دوبارهٔ
+   اسکریپت؛ باینری `artery` یک باینری معمولی arm64 لینوکس است. این همبخشی را
+   روی دستگاه خودتان راستی‌آزمایی کنید (مستند-به-مطالعه، بدون آزمون سخت‌افزاری،
+   ۲۰۲۷-۰۱).
+۴. `blood test` **بدون** `--engine vm` ممکن است در Termux شکست بخورد (نبود
+   lld) — محدودیت محیط است، نه کد.
+۵. باتری: تنظیمات اندروید ← برنامه‌ها ← Termux ← Battery ← **Unrestricted** و
+   حین کار کلاینت `termux-wake-lock`.
+۶. جفت‌سازی برنامه‌ها: SOCKS5 روی `127.0.0.1:1080` (SocksDroid، Every Proxy،
+   یا ورودی SOCKS در v2rayNG) یا HTTP روی `127.0.0.1:8080` (در client.json:
+   `"http_listen": "127.0.0.1:8080"`؛ فایل PAC روی `/pac`). در فایرفاکس:
+   پراکسی دستی، یا در `about:config` مقادیر `network.proxy.socks=127.0.0.1` و
+   `network.proxy.socks_port=1080` و `network.proxy.socks_remote_dns=true`.
+
+راهنمای گام‌به‌گام فارسی برای کاربر عمومی: [GUIDE-FA.md](GUIDE-FA.md).
 
 ## ۶. تنظیم برای شبکه‌های خصمانه
 
