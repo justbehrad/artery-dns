@@ -70,6 +70,7 @@ pub struct ClientConfig {
     pub hud: bool = false          // live status line while running
     pub rules_file: str = ""       // split-tunnel rules JSON (DOMAIN-SUFFIX/IP-CIDR → direct|tunnel); empty = tunnel everything
     pub dns_listen: str = ""       // local DNS forwarder over the tunnel, e.g. "127.0.0.1:5353"; empty = off
+    pub dns_forward: str = "1.1.1.1:53"  // upstream DNS target the forwarder relays to through the tunnel
     pub history_file: str = ""     // resolvers.json written by `artery scan --save`; seeds balancer health
     pub edns_pad: bool = false     // RFC 8467-style EDNS0 padding option on queries (stealth)
     pub pacing: bool = true        // spread in-flight queries across the measured RTT (burst shaping)
@@ -296,7 +297,7 @@ pub fn validate_client(cfg: ClientConfig) -> Vec<str> {
     }
     for r in cfg.resolvers.view_of() {
         if !resolver_entry_ok(r.clone()) {
-            problems.push("bad resolver entry: ${r} (use ip, ip:port, udp://ip:port or tcp://ip:port)".clone())
+            problems.push("bad resolver entry: ${r} (use ip, ip:port, udp://, tcp://, tls:// (DoT) or https:// (DoH))".clone())
         }
     }
     let budget = uplink_budget(cfg.domain)
@@ -413,13 +414,30 @@ pub fn validate_server(cfg: ServerConfig) -> Vec<str> {
     problems
 }
 
-/// Cheap syntax check for a resolver entry (udp://, tcp://, bare host[:port]).
+/// Cheap syntax check for a resolver entry (udp://, tcp://, tls:// (DoT),
+/// https:// (DoH), bare host[:port]).
 pub fn resolver_entry_ok(entry: str) -> bool {
     if entry.starts_with("udp://") {
         return parse_host_port(entry[6..entry.len()].clone(), 53) is .Some
     }
     if entry.starts_with("tcp://") {
         return parse_host_port(entry[6..entry.len()].clone(), 53) is .Some
+    }
+    if entry.starts_with("tls://") {
+        return parse_host_port(entry[6..entry.len()].clone(), 853) is .Some
+    }
+    if entry.starts_with("https://") {
+        // DoH: https://host[:port][/path] — authority must parse; path optional.
+        let rest0 = entry[8..entry.len()].clone()
+        let slash = rest0.find("/") catch { std.NotFound {} => std.u64.MAX }
+        let authority = if slash == std.u64.MAX {
+            rest0.clone()
+        } else {
+            rest0[0..slash].clone()
+        }
+        // DoH endpoints are usually hostnames (cloudflare-dns.com); accept IP
+        // literals too. Port 443 default; /path is allowed after the authority.
+        return parse_host_port(authority, 443) is .Some || domain_ok(authority)
     }
     parse_host_port(entry.clone(), 53) is .Some
 }
@@ -501,7 +519,12 @@ test "resolver entry check" {
     assert resolver_entry_ok("1.1.1.1")
     assert resolver_entry_ok("tcp://9.9.9.9:53")
     assert resolver_entry_ok("udp://8.8.8.8")
+    assert resolver_entry_ok("tls://9.9.9.9")
+    assert resolver_entry_ok("tls://9.9.9.9:853")
+    assert resolver_entry_ok("https://cloudflare-dns.com/dns-query")
+    assert resolver_entry_ok("https://1.1.1.1")
     assert !resolver_entry_ok("nonsense ip")
+    assert !resolver_entry_ok("https://")
 }
 
 test "share link roundtrip" {
