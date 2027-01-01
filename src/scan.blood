@@ -265,12 +265,17 @@ fn probe_one(udp: std.os.Fd, addr: std.sys.SocketAddr, move addr_str: str, domai
         mut_res.rcode = ans.rcode
     }
     // 2. e2e probe: encrypted HELLO with the probe flag; HELLO_ACK must echo our ts.
+    // All encrypted probe datagrams share one per-probe sequence space driven by
+    // the session machinery (artery.sess.SendState): the HELLO consumes seq 1 and
+    // the MTU PINGs allocate the following numbers, so the uplink AEAD
+    // (nonce = cid || seq) never repeats within a probe session.
+    let mut_probe = artery.sess.new_send(16)
     let cid_bytes = artery.cryptoutil.new_cid() catch { _ => [1u8; 5] }
     let cid = cid_bytes
     let keys = artery.cryptoutil.derive_keys(psk, cid) catch { _ => return mut_res }
     let cid_label = artery.b32.encode(cid)
     let now_ms = (std.time.wall_ns() / 1_000_000).to_u64()
-    let hello = artery.wire.make_hello(1, now_ms, artery.wire.HELLO_FLAG_PROBE, 1232)
+    let hello = artery.wire.make_hello(artery.sess.alloc_seq(mut mut_probe), now_ms, artery.wire.HELLO_FLAG_PROBE, 1232)
     let e2e_q = build_tunnel_query(key_id, cid, cid_label, keys, hello, domain, artery.config.uplink_budget(domain))
     if e2e_q is .Some(q) {
         let e2e = exchange(udp, addr, q.view_of(), timeout_ms)
@@ -286,17 +291,17 @@ fn probe_one(udp: std.os.Fd, addr: std.sys.SocketAddr, move addr_str: str, domai
             }
         }
     }
-    // 3. MTU probe: binary-search the largest echoed PING payload.
+    // 3. MTU probe: binary-search the largest echoed PING payload. Probes are
+    // stateless per exchange, but their sequence numbers come from the same
+    // SendState (make_ping tracks them in flight exactly like DATA).
     if mut_res.tunnel_ok {
         let budget = artery.config.uplink_budget(domain)
         let mut_lo: u64 = 0
         let mut_hi: u64 = if budget > 5 + MIN_PROBE { budget - 5 } else { 0 }
-        let mut_iter: u32 = 0
         while mut_lo < mut_hi {
             let mid = (mut_lo + mut_hi + 1) / 2
-            mut_iter = mut_iter + 1
             let echo = Vec.filled<u8>(mid, 7u8)
-            let ping = artery.wire.Datagram { kind: artery.wire.KIND_PING, seq: mut_iter + 1, stream: 0, offset: mid.to_u32(), flags: 0, payload: echo }
+            let ping = artery.sess.make_ping(mut mut_probe, echo, 0)
             let ping_q = build_tunnel_query(key_id, cid, cid_label, keys, ping, domain, budget)
             if ping_q is .None {
                 mut_hi = mid - 1

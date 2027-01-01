@@ -288,6 +288,29 @@ pub fn cwnd_of(s: SendState) -> u64 {
     s.cwnd
 }
 
+/// BBR-lite pacing (A1): the ideal spacing between two consecutive outgoing
+/// queries is the smoothed RTT spread over the congestion window — the whole
+/// window's worth of packets then covers exactly one RTT instead of leaving as a
+/// single burst that per-query rate limiters flag. With no RTT sample yet
+/// (`srtt_ms == 0`) a conservative 40 ms default applies. The gap is floored at
+/// 3 ms (below that, per-query spacing is noise against timer resolution) and
+/// capped at 200 ms so a starved window can never wedge the pump. Returns
+/// nanoseconds, ready for `std.time`-style arithmetic.
+pub fn pacing_gap_ns(srtt_ms: u64, cwnd: u64) -> u64 {
+    let w = if cwnd < 1 { 1 } else { cwnd }
+    let gap_ms = if srtt_ms == 0 { 40 } else { srtt_ms / w }
+    let clamped = if gap_ms < 3 {
+        3
+    } else {
+        if gap_ms > 200 {
+            200
+        } else {
+            gap_ms
+        }
+    }
+    clamped * 1_000_000
+}
+
 fn copy_bytes(data: [u8]) -> Vec<u8> {
     let out = Vec.with_capacity<u8>(data.len())
     for b in data {
@@ -394,13 +417,24 @@ pub fn maybe_compress(move d: artery.wire.Datagram, enabled: bool) -> artery.wir
 
 /// Reverses `maybe_compress` on a received DATA datagram (after pad stripping).
 /// The AEAD already authenticated the packet, so an inflate failure can only be
-/// an implementation bug — the datagram is passed through unchanged rather than
-/// silently dropped.
+/// an implementation bug or binary corruption that no honest peer produces. The
+/// expected failure is spelled out per variant (`std.compress.deflate.Error`,
+/// which has exactly these six unit variants): in every case the datagram is
+/// passed through unchanged rather than silently dropped — dropping bytes here
+/// would strand a hole the sender considers acked, while a garbage payload is
+/// detectable downstream and the stream keeps flowing.
 pub fn maybe_decompress(move d: artery.wire.Datagram) -> artery.wire.Datagram {
     if d.kind != artery.wire.KIND_DATA || d.flags & artery.wire.DATA_FLAG_COMPRESSED == 0 {
         return d
     }
-    let plain = std.compress.deflate.inflate(d.payload.view_of(), std.compress.deflate.Options.default()) catch { _ => return d }
+    let plain = std.compress.deflate.inflate(d.payload.view_of(), std.compress.deflate.Options.default()) catch {
+        std.compress.deflate.Error.Malformed => return d
+        std.compress.deflate.Error.Truncated => return d
+        std.compress.deflate.Error.OutputTooLarge => return d
+        std.compress.deflate.Error.ChecksumMismatch => return d
+        std.compress.deflate.Error.BlockLimit => return d
+        std.compress.deflate.Error.UnsupportedDictionary => return d
+    }
     artery.wire.Datagram { kind: d.kind, seq: d.seq, stream: d.stream, offset: d.offset, flags: d.flags & 251, payload: plain }
 }
 
@@ -1461,4 +1495,20 @@ test "compress roundtrip on compressible data" {
     let untouched = maybe_compress(move small, true)
     assert untouched.flags & artery.wire.DATA_FLAG_COMPRESSED == 0
     assert untouched.payload.len() == 3
+}
+
+test "pacing gap: window spread, default, and clamps" {
+    // Window 32 over srtt 320 ms: the window drains evenly at 10 ms per query.
+    assert pacing_gap_ns(320, 32) == 10_000_000
+    // No RTT sample yet: the conservative 40 ms default, independent of cwnd.
+    assert pacing_gap_ns(0, 32) == 40_000_000
+    assert pacing_gap_ns(0, 1) == 40_000_000
+    // Tiny window: srtt/cwnd explodes, the 200 ms cap clamps it.
+    assert pacing_gap_ns(1000, 1) == 200_000_000
+    assert pacing_gap_ns(4294967295, 1) == 200_000_000
+    // Huge window: the quotient hits zero, the 3 ms floor clamps it.
+    assert pacing_gap_ns(320, 1_000_000) == 3_000_000
+    assert pacing_gap_ns(1, 1) == 3_000_000
+    // Degenerate cwnd behaves like 1.
+    assert pacing_gap_ns(320, 0) == pacing_gap_ns(320, 1)
 }
