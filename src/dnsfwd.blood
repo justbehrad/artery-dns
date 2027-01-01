@@ -345,3 +345,38 @@ test "addr text rendering" {
     assert t.contains("2001")
     assert pending_key("127.0.0.1", 4242) == "127.0.0.1|4242"
 }
+
+test "fuzz: seeded framing inputs never trap" {
+    // Roadmap E2 / audit §5: dnsfwd framing is pure — random bytes into
+    // take_framed_reply and the query/reply id-rewrite path must yield
+    // Option outcomes and exact roundtrips, never a trap.
+    let r = std.rand.seeded(31337)
+    for round in 0..400 {
+        let n = r.below(80)
+        let g = std.bytes.Bytes.with_capacity(n)
+        for _i in 0..n {
+            g.push_byte(r.next().to_u8())
+        }
+        let _ = take_framed_reply(g)
+        let _ = is_query(g.view_of())
+        let _ = query_id(g.view_of())
+        // Framed roundtrip with a random-sized DNS-ish payload.
+        let m = std.bytes.Bytes.with_capacity(12 + r.below(40))
+        m.push_u16_be(1234)
+        let n2 = m.len() - 2
+        for _i in 0..n2 {
+            m.push_byte(r.next().to_u8())
+        }
+        let framed = frame_dns_query(m.view_of())
+        let back = take_framed_reply(framed)
+        if back is .Some((msg, _len)) {
+            assert msg.view_of() == m.view_of()
+        } else {
+            // Only a >65535-length frame can fail; ours never does.
+            assert framed.len() <= 65537
+        }
+        let mut_q = std.bytes.Bytes.new()
+        rewrite_qid(mut mut_q, 7)
+        let _ = reply_with_qid(m.view_of(), 99)
+    }
+}

@@ -36,5 +36,8 @@
   "edns_pad": false,
   "pacing": true,
   "lang": "en",
-  "dns_forward": "1.1.1.1:53"
+  "dns_forward": "1.1.1.1:53",
+  "tls_sni_override": "",
+  "tls_insecure": false,
+  "dial_timeout_ms": 4000
 }

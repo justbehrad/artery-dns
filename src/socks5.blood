@@ -142,6 +142,12 @@ pub fn parse_request(buf: [u8]) -> Option<(u64, Target)> {
         let port = ((buf[8].to_u64() << 8) | buf[9].to_u64()).to_u16()
         .Some((10, Target { atyp: atyp, host: host, v6: zero_v6(), port: port }))
     } else if atyp == ATYP_DOMAIN {
+        // The domain-length byte needs its own guard: a 4-byte request with
+        // ATYP=DOMAIN used to read buf[4] unguarded and trap (found by the
+        // E2 seeded-buffer fuzz; a short hostile request must be .None).
+        if buf.len() < 5 {
+            return .None
+        }
         let n = buf[4].to_u64()
         if buf.len() < 5 + n + 2 {
             return .None
@@ -324,4 +330,52 @@ test "target header roundtrip" {
 test "reply shapes" {
     assert build_reply(true).len() == 10
     assert build_reply(false).len() == 10
+}
+
+test "fuzz: seeded random request buffers never trap" {
+    // Roadmap E2 / audit §5: parse_request is pure and must answer Some/None
+    // for EVERY input — random garbage, valid-prefix mutations and truncated
+    // CONNECTs may never trap the parser.
+    let r = std.rand.seeded(4242)
+    // Valid CONNECT shape to mutate: VER CMD RSV ATYP DOMAIN
+    let valid = std.bytes.Bytes.with_capacity(24)
+    valid.push_byte(5u8)
+    valid.push_byte(1u8)
+    valid.push_byte(0u8)
+    valid.push_byte(3u8)
+    valid.push_byte(9u8)
+    for b in std.bytes.of_str("t.example") {
+        valid.push_byte(b)
+    }
+    valid.push_u16_be(1080)
+    for round in 0..500 {
+        // Random garbage of random length.
+        let n = r.below(40)
+        let g = std.bytes.Bytes.with_capacity(n)
+        for _i in 0..n {
+            g.push_byte(r.next().to_u8())
+        }
+        let _ = parse_request(g.view_of())
+        // Mutation: flip a few bytes of the valid request, sometimes truncate.
+        let m = std.bytes.Bytes.with_capacity(valid.len())
+        m.push_bytes(valid.view_of())
+        let flips = 1 + r.below(4)
+        for _i in 0..flips {
+            let at = r.below(m.len())
+            let sm = m.slice_mut(at, at + 1)
+            sm[0] = r.next().to_u8()
+        }
+        let cut = if r.below(4) == 0 { r.below(m.len()) } else { m.len() }
+        let _ = parse_request(m.view_of()[0..cut])
+    }
+    // Anchors (both branches assert): the valid CONNECT still parses and an
+    // empty buffer is None.
+    let got = parse_request(valid.view_of())
+    if got is .Some((consumed, tgt)) {
+        assert consumed == 16
+        assert tgt.port == 1080
+    } else {
+        assert false
+    }
+    assert parse_request(valid.view_of()[0..0]) is .None
 }

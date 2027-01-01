@@ -1,0 +1,166 @@
+/// Dial-queue policy (roadmap C4, audit O-01).
+///
+/// Dials no longer block the event loop: every dial site creates the socket
+/// with `std.sys.Net.connect_start`, and an `InProgress` result parks the fd in
+/// the loop's pending-dial list (registered for WRITABILITY) with a deadline.
+/// A writable event completes the dial through `connect_finish`; a deadline
+/// expiry fails it exactly like a synchronous connect failure would (same
+/// strike path, same app-visible error).
+///
+/// Everything here is PURE decision logic (deadlines, admission, sweep order)
+/// so the queue policy is unit-testable in the VM engine; the socket plumbing
+/// lives in client.blood / server.blood / dotransport.blood.
+namespace artery.dialq
+
+/// Default per-dial deadline in milliseconds (config knob `dial_timeout_ms`).
+/// Generous enough for far upstreams, short enough that one wedged dial cannot
+/// hold a queue slot for long: 4 s covers multi-RTT satellite paths while
+/// capping a black-holed dial at one watchdog round.
+pub const DEFAULT_TIMEOUT_MS: u64 = 4000
+
+/// Validation bounds for `dial_timeout_ms`: below 100 ms a dial to a legitimate
+/// but distant upstream would routinely fail; above 60 s the dial queue would
+/// pin fds for minutes. Validation is loud at startup (house rule).
+pub const MIN_TIMEOUT_MS: u64 = 100
+pub const MAX_TIMEOUT_MS: u64 = 60000
+
+/// Cap on concurrent pending (in-flight) dials per event loop. Each pending
+/// dial costs one fd plus one poll registration; the cap bounds both under a
+/// flood of unfinishable dials. A dial offered past the cap FAILS immediately
+/// with the caller's normal failure semantics (fail-closed: a SOCKS failure
+/// reply on the client, OPEN_ERR on the server) instead of queueing behind
+/// peers that may never complete — FIFO fairness for the dials already in.
+pub const MAX_PENDING: u64 = 64
+
+/// Computes the absolute deadline for a dial started at `now_ns`. The timeout
+/// is clamped to the validated bounds first so an unvalidated caller can never
+/// overflow the u64 (blood traps on overflow); config validation rejects the
+/// same values loudly at startup.
+pub fn deadline_ns(now_ns: u64, timeout_ms: u64) -> u64 {
+    let clamped = clamp_timeout(timeout_ms)
+    now_ns + clamped * 1_000_000
+}
+
+/// Clamps a raw `dial_timeout_ms` into [MIN_TIMEOUT_MS, MAX_TIMEOUT_MS].
+pub fn clamp_timeout(timeout_ms: u64) -> u64 {
+    if timeout_ms < MIN_TIMEOUT_MS {
+        MIN_TIMEOUT_MS
+    } else if timeout_ms > MAX_TIMEOUT_MS {
+        MAX_TIMEOUT_MS
+    } else {
+        timeout_ms
+    }
+}
+
+/// Is `now` at or past the dial's deadline? (Saturating semantics come free:
+/// a wall-clock step backwards makes the deadline appear far future, which
+/// only delays the strike by one timeout window — audit A-06 style safety.)
+pub fn is_due(deadline_ns: u64, now_ns: u64) -> bool {
+    now_ns >= deadline_ns
+}
+
+/// May a new dial be admitted given `pending_len` dials already in flight?
+/// (Cap enforcement; see MAX_PENDING for the fail-closed rationale.)
+pub fn can_admit(pending_len: u64, cap: u64) -> bool {
+    pending_len < cap
+}
+
+/// Indices of overdue pending dials, in FIFO order (index order == start
+/// order). The caller closes/strikes each entry in the returned order, so a
+/// batch of simultaneous expiries is processed oldest-first — the head of the
+/// queue can never be starved by younger entries (FIFO fairness).
+priv fn due_indices(deadlines: [u64], now_ns: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0..deadlines.len() {
+        let d = deadlines.get(i) ?? 0
+        if is_due(d, now_ns) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// The earliest deadline among pending dials (.None when the queue is empty).
+/// Pure diagnostic for the poll-timeout budget: no loop ever waits longer than
+/// this without noticing an expiry (the 20 ms poll tick already guarantees
+/// detection, this documents the bound).
+priv fn next_deadline(deadlines: [u64]) -> Option<u64> {
+    let mut_min: u64 = std.u64.MAX
+    for d in deadlines {
+        if d < mut_min {
+            mut_min = d
+        }
+    }
+    if mut_min == std.u64.MAX {
+        .None
+    } else {
+        .Some(mut_min)
+    }
+}
+
+test "dial deadline math: default, clamps, and due check" {
+    assert clamp_timeout(0) == MIN_TIMEOUT_MS
+    assert clamp_timeout(4000) == 4000
+    assert clamp_timeout(999999) == MAX_TIMEOUT_MS
+    assert deadline_ns(1_000_000_000, 4000) == 1_000_000_000 + 4_000_000_000
+    assert deadline_ns(1_000_000_000, 0) == 1_000_000_000 + MIN_TIMEOUT_MS * 1_000_000
+    assert !is_due(deadline_ns(0, 4000), 0)
+    assert is_due(deadline_ns(0, 4000), deadline_ns(0, 4000))
+    assert is_due(deadline_ns(0, 4000), deadline_ns(0, 4000) + 1)
+}
+
+test "dial queue admission enforces the cap" {
+    assert can_admit(0, MAX_PENDING)
+    assert can_admit(MAX_PENDING - 1, MAX_PENDING)
+    assert !can_admit(MAX_PENDING, MAX_PENDING)
+    // A tighter cap works the same way.
+    assert can_admit(2, 3)
+    assert !can_admit(3, 3)
+}
+
+test "dial expiry sweep is deadline-ordered FIFO" {
+    // Three dials started in order; the middle one expires first, then the
+    // head, then the tail never. Sweep must report the middle before the head.
+    let dl = Vec.new<u64>()
+    dl.push(deadline_ns(10_000_000_000, 4000)) // due at 14s
+    dl.push(deadline_ns(10_000_000_000, 1000)) // due at 11s
+    dl.push(deadline_ns(60_000_000_000, 4000)) // due at 64s
+    let at12s = due_indices(dl.view_of(), 12_000_000_000)
+    assert at12s.len() == 1
+    assert (at12s.get(0) ?? 99) == 1
+    let at15s = due_indices(dl.view_of(), 15_000_000_000)
+    assert at15s.len() == 2
+    // FIFO: the older entry (index 0) is swept before the younger (index 1).
+    assert (at15s.get(0) ?? 99) == 0
+    assert (at15s.get(1) ?? 99) == 1
+    assert due_indices(dl.view_of(), 10_000_000_000).len() == 0
+    assert due_indices(dl.view_of(), 100_000_000_000).len() == 3
+}
+
+test "slow upstream expiry never starves the queue head (regression: O-01)" {
+    // Symptom fixed by C4: one slow dial freezing the loop meant every queued
+    // dial behind it aged indefinitely. Policy now: all overdue dials surface
+    // in one sweep, oldest first, regardless of how long the head has waited.
+    let dl = Vec.new<u64>()
+    // Head started much earlier with the same timeout: it is always swept first.
+    dl.push(deadline_ns(0, 4000))
+    dl.push(deadline_ns(3_000_000_000, 4000))
+    dl.push(deadline_ns(3_500_000_000, 4000))
+    let swept = due_indices(dl.view_of(), deadline_ns(0, 4000) + 1)
+    assert swept.len() == 1
+    assert (swept.get(0) ?? 99) == 0
+    let swept2 = due_indices(dl.view_of(), deadline_ns(3_000_000_000, 4000) + 1)
+    assert swept2.len() == 2
+    assert (swept2.get(0) ?? 99) == 0
+    assert (swept2.get(1) ?? 99) == 1
+}
+
+test "next deadline is the queue's earliest" {
+    let none: Vec<u64> = []
+    assert next_deadline(none.view_of()) is .None
+    let dl = Vec.new<u64>()
+    dl.push(9_000_000_000)
+    dl.push(3_000_000_000)
+    dl.push(7_000_000_000)
+    assert (next_deadline(dl.view_of()) ?? 0) == 3_000_000_000
+}

@@ -34,3 +34,23 @@ jobs:
         run: blood lint
       - name: Test (native)
         run: blood test
+
+  # Track E1 (ROADMAP): the real pipeline in CI on every push/PR. The harness
+  # found four serious shipped bugs in the past — it runs on ubuntu only (it
+  # needs just the built binary + python3 + curl, which the runner has).
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh -o install-blood.sh
+          sh install-blood.sh --version 0.0.30
+          echo "$HOME/.blood/bin" >> $GITHUB_PATH
+        shell: bash
+      - name: Build binary
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood build -o artery
+      - name: End-to-end tunnel test (8 live checks)
+        run: bash tests/e2e/e2e.sh ./artery
