@@ -66,3 +66,36 @@ interception signature). Drop it from the list — or leave it in with
 
 Random internet scanners hitting your NS — normal. `max_qps_per_src` bounds
 the noise; NXDOMAIN blending is intentional.
+
+## Split tunneling: a site that should go direct still uses the tunnel
+
+Rules live in `rules_file` (see `examples/rules.json`). Decision order:
+first matching rule wins, otherwise the file's `default` action (default:
+`tunnel`). Kinds: `domain-suffix` (label-boundary match, like the server's
+egress filter), `domain` (exact host), `ip-cidr` (`a.b.c.d/nn`, `x::y/nn`).
+
+- **ip-cidr rules never match domain CONNECTs.** The client refuses to
+  resolve names through the (possibly poisoned) local resolver just to make
+  a routing decision, so CIDR rules only apply to IP-literal targets.
+  Browsers send names — write domain rules for those.
+- **Direct dials use the system resolver and are blocking** for the connect
+  RTT (same documented limitation as the server's upstream dials). If a
+  censor poisons the name locally, keep it on the default (tunnel) action.
+- **A broken rules file never black-holes traffic**: unreadable or invalid
+  JSON means everything tunnels; individual rules with unknown kinds or
+  actions are dropped (the startup log prints how many rules loaded).
+
+## The local DNS forwarder (dns_listen) answers nothing
+
+`dns_listen` binds a plain UDP DNS socket (e.g. `127.0.0.1:5353`) that
+forwards every query through the tunnel to `dns_forward` over TCP/53.
+
+- Point resolv.conf / the OS stub at it: `dig @127.0.0.1 -p 5353 example.com`.
+- Queries unanswered after 5 s are dropped and their tunnel stream closed —
+  during a blackout that means the tunnel itself is down; check the SOCKS
+  path first.
+- One query = one tunnel stream + one upstream TCP dial on the server, so
+  the forwarder caps in-flight queries (burst beyond that is dropped; stub
+  resolvers retry). High-volume resolvers should keep using the SOCKS path.
+- `dns_forward` must parse as `host:port` (default `1.1.1.1:53`); a bad
+  value disables the forwarder loudly at startup instead of guessing.

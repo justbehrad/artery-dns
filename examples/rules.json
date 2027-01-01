@@ -1,0 +1,11 @@
+{
+  "default": "tunnel",
+  "rules": [
+    { "kind": "ip-cidr", "value": "10.0.0.0/8", "action": "direct" },
+    { "kind": "ip-cidr", "value": "172.16.0.0/12", "action": "direct" },
+    { "kind": "ip-cidr", "value": "192.168.0.0/16", "action": "direct" },
+    { "kind": "ip-cidr", "value": "fd00::/8", "action": "direct" },
+    { "kind": "domain-suffix", "value": "lan", "action": "direct" },
+    { "kind": "domain", "value": "localhost", "action": "direct" }
+  ]
+}
