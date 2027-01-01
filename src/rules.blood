@@ -1,0 +1,513 @@
+/// Split-tunnel rules (roadmap B4a).
+///
+/// A rules file tells the client which CONNECT targets to dial LOCALLY
+/// (`action: "direct"`) and which to push through the tunnel (the default).
+/// This is the feature that keeps local/banking/LAN traffic fast and keeps
+/// the tunnel budget for the destinations that actually need it:
+///
+/// ```json
+/// {
+///   "default": "tunnel",
+///   "rules": [
+///     { "kind": "domain-suffix", "value": "bank.example", "action": "direct" },
+///     { "kind": "ip-cidr", "value": "192.168.0.0/16", "action": "direct" }
+///   ]
+/// }
+/// ```
+///
+/// Semantics:
+///   - rules are evaluated IN ORDER; the first match wins.
+///   - `domain-suffix` matches on label boundaries ("example.com" matches
+///     "a.example.com" and "example.com", never "notexample.com") — the same
+///     rule the server's egress filter uses, reimplemented locally so the
+///     client never imports the server module.
+///   - `domain` matches the whole host name, case-insensitively.
+///   - `ip-cidr` matches IP-LITERAL targets only ("a.b.c.d/nn", "x::y/nn").
+///     Domain targets are deliberately NOT resolved locally to decide (the
+///     local resolver is exactly what a censor poisons), so an ip-cidr rule
+///     never matches a domain CONNECT; such targets simply fall through to
+///     the default action.
+///   - no match (or an empty rules list) → the file's `default` action;
+///     an unreadable/garbage file → everything tunnels (the safe default).
+///
+/// `decide` returns TRUE for "tunnel" and FALSE for "direct".
+namespace artery.rules
+
+@derive(std.Json)
+pub struct Rule {
+    pub kind: str = ""     // "domain-suffix" | "domain" | "ip-cidr"
+    pub value: str = ""    // host suffix / exact host / CIDR
+    pub action: str = ""   // "direct" | "tunnel"
+}
+
+/// The whole rules file: default action plus the ordered rule list.
+@derive(std.Json)
+pub struct RulesFile {
+    pub default: str = "tunnel"
+    pub rules: Vec<Rule> = Vec.new()
+}
+
+/// Parses rules JSON (pure). Invalid entries are dropped, not fatal: a rule
+/// with an unknown kind/action is skipped so a typo cannot silently invert the
+/// user's routing. `default` normalizes to "tunnel" unless it says "direct".
+pub fn parse_rules_text(text: str) -> Option<RulesFile> {
+    let decoded: Option<RulesFile> = try {
+        Option.Some(std.json.decode<RulesFile>(text)?)
+    } catch {
+        std.json.Bad {} => Option.None
+    }
+    let rf = match decoded {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let mut_rules = Vec.new<Rule>()
+    for r in rf.rules.view_of() {
+        let kind = std.text.ascii_lower_str(r.kind.trim())
+        let action = std.text.ascii_lower_str(r.action.trim())
+        let value = r.value.trim().clone()
+        if value.len() == 0 {
+            continue ()
+        }
+        if kind != "domain-suffix" && kind != "domain" && kind != "ip-cidr" {
+            continue ()
+        }
+        if action != "direct" && action != "tunnel" {
+            continue ()
+        }
+        mut_rules.push(Rule { kind: kind, value: value, action: action })
+    }
+    let def = std.text.ascii_lower_str(rf.default.trim())
+    let def_norm = if def == "direct" { "direct" } else { "tunnel" }
+    .Some(RulesFile { default: def_norm, rules: mut_rules })
+}
+
+/// Reads + parses a rules file. Returns .None when the file is missing,
+/// unreadable, or not valid JSON — callers keep tunnel-everything.
+pub fn load_rules_file(path: str) -> Option<RulesFile> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    parse_rules_text(text)
+}
+
+/// Just the rules (callers that also need `default` should call
+/// `load_rules_file` once instead — one read, one parse).
+pub fn load_rules(path: str) -> Option<Vec<Rule>> needs { std.sys.Fs } {
+    match load_rules_file(path) {
+        .Some(rf) => .Some(rf.rules),
+        .None => .None,
+    }
+}
+
+/// Just the default action; "tunnel" when the file cannot be read.
+pub fn load_default(path: str) -> str needs { std.sys.Fs } {
+    match load_rules_file(path) {
+        .Some(rf) => rf.default,
+        .None => "tunnel",
+    }
+}
+
+/// True when `host` equals `suffix` or ends with ".suffix" (label boundary,
+/// case-insensitive). Same semantics as the server's egress suffix_match.
+pub fn domain_suffix_match(host: str, suffix: str) -> bool {
+    let h = std.text.ascii_lower_str(host)
+    let s = std.text.ascii_lower_str(suffix)
+    if s.len() == 0 || h.len() == 0 {
+        return false
+    }
+    if h == s {
+        return true
+    }
+    if h.len() > s.len() + 1 {
+        let tail = h[h.len() - s.len()..h.len()].clone()
+        let dot = h[h.len() - s.len() - 1..h.len() - s.len()].clone()
+        return tail == s && dot == "."
+    }
+    false
+}
+
+/// Parses a dotted quad into octets. Strict: exactly 4 parts, each 0..=255.
+pub fn v4_from_dotted(s: str) -> Option<[u8; 4]> {
+    let parts = s.split(".")
+    if parts.len() != 4 {
+        return .None
+    }
+    let out = [0u8; 4]
+    for i in 0..4 {
+        let p = parts[i]
+        // 256 = sentinel for unparseable (0 itself is a legal octet).
+        let v = try {
+            std.num.parse_u64(p)?
+        } catch {
+            std.Malformed { .. } => 256,
+            std.Overflow {} => 256,
+        }
+        if v > 255 {
+            return .None
+        }
+        out[i] = v.to_u8()
+    }
+    .Some(out)
+}
+
+/// Parses one IPv6 group (1..4 hex digits). Bounded by the length check.
+fn parse_hex_group(s: str) -> Option<u16> {
+    if s.len() == 0 || s.len() > 4 {
+        return .None
+    }
+    let mut_v: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let d: u64 = if c >= 48 && c <= 57 {
+            c.to_u64() - 48
+        } else if c >= 97 && c <= 102 {
+            c.to_u64() - 87
+        } else if c >= 65 && c <= 70 {
+            c.to_u64() - 55
+        } else {
+            return .None
+        }
+        mut_v = mut_v * 16 + d
+    }
+    .Some(mut_v.to_u16())
+}
+
+/// Splits an IPv6 address half (one side of "::") into u16 groups.
+fn groups_of(part: str) -> Option<Vec<u16>> {
+    if part.len() == 0 {
+        return .Some(Vec.new())
+    }
+    let out = Vec.new<u16>()
+    for g in part.split(":") {
+        let v = parse_hex_group(g)
+        let got = match v {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        out.push(got)
+    }
+    .Some(out)
+}
+
+/// Fixed arrays are values in Blood, so group writes go through this helper's
+/// return value.
+fn store_group(out: [u8; 16], i: u64, g: u16) -> [u8; 16] {
+    let mut_o = out
+    mut_o[i * 2] = (g.to_u64() >> 8).to_u8()
+    mut_o[i * 2 + 1] = (g.to_u64() & 255).to_u8()
+    mut_o
+}
+
+/// Parses IPv6 text (RFC 4291, with "::" expansion) into 16 octets.
+/// No embedded IPv4 tail ("::ffff:1.2.3.4") — use the plain hex form.
+pub fn v6_from_text(addr: str) -> Option<[u8; 16]> {
+    let out = [0u8; 16]
+    let pieces = addr.split("::")
+    if pieces.len() == 1 {
+        // No "::": exactly 8 groups.
+        let gs = groups_of(addr)
+        let groups = match gs {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if groups.len() != 8 {
+            return .None
+        }
+        let mut_out = out
+        for i in 0..8 {
+            let g = groups.get(i) ?? 0
+            mut_out = store_group(mut_out, i, g)
+        }
+        return .Some(mut_out)
+    }
+    if pieces.len() != 2 {
+        // More than one "::" is malformed.
+        return .None
+    }
+    let left = pieces.get(0) ?? ""
+    let right = pieces.get(1) ?? ""
+    let gl = groups_of(left)
+    let gr = groups_of(right)
+    let ls = match gl {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let rs = match gr {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if ls.len() + rs.len() > 8 {
+        return .None
+    }
+    // "::" itself (both halves empty) is the unspecified address: all zeros.
+    let mid = 8 - ls.len() - rs.len()
+    let mut_out2 = out
+    for i in 0..ls.len() {
+        let g = ls.get(i) ?? 0
+        mut_out2 = store_group(mut_out2, i, g)
+    }
+    for i in 0..mid {
+        mut_out2 = store_group(mut_out2, ls.len() + i, 0)
+    }
+    for i in 0..rs.len() {
+        let g = rs.get(i) ?? 0
+        mut_out2 = store_group(mut_out2, ls.len() + mid + i, g)
+    }
+    .Some(mut_out2)
+}
+
+/// Parses "a.b.c.d/nn". Prefix 0..=32.
+pub fn parse_cidr_v4(cidr: str) -> Option<([u8; 4], u64)> {
+    let parts = cidr.split("/")
+    if parts.len() != 2 {
+        return .None
+    }
+    let addr = parts.get(0) ?? ""
+    let plen_s = parts.get(1) ?? ""
+    let o = v4_from_dotted(addr)
+    let octets = match o {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    // 33 = sentinel for unparseable (0 is a legal prefix).
+    let p = try {
+        std.num.parse_u64(plen_s)?
+    } catch {
+        std.Malformed { .. } => 33,
+        std.Overflow {} => 33,
+    }
+    if p > 32 {
+        return .None
+    }
+    .Some((octets, p))
+}
+
+/// Parses "x::y/nn" ("::" expanded). Prefix 0..=128.
+pub fn parse_cidr_v6(cidr: str) -> Option<([u8; 16], u64)> {
+    let parts = cidr.split("/")
+    if parts.len() != 2 {
+        return .None
+    }
+    let addr = parts.get(0) ?? ""
+    let plen_s = parts.get(1) ?? ""
+    let o = v6_from_text(addr)
+    let octets = match o {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let p = try {
+        std.num.parse_u64(plen_s)?
+    } catch {
+        std.Malformed { .. } => 129,
+        std.Overflow {} => 129,
+    }
+    if p > 128 {
+        return .None
+    }
+    .Some((octets, p))
+}
+
+/// True when `ip_octets` falls inside `cidr` (x.x.x.x/nn). Octet-wise prefix
+/// compare — no wide shifts, so /0 and /32 and odd prefixes are all exact.
+pub fn cidr_v4_contains(cidr: str, ip_octets: [u8; 4]) -> bool {
+    let got = parse_cidr_v4(cidr)
+    let c = match got {
+        .Some(v) => v,
+        .None => return false,
+    }
+    // /0 matches everything without touching any byte.
+    if c.1 == 0 {
+        return true
+    }
+    for i in 0..4 {
+        let base = i * 8
+        if c.1 <= base {
+            break ()
+        }
+        let take = if c.1 - base > 8 { 8 } else { c.1 - base }
+        let mask: u64 = (255u64 << (8 - take)) & 255
+        let m = mask.to_u8()
+        if (c.0[i] & m) != (ip_octets[i] & m) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `ip_octets` falls inside `cidr` (x::y/nn, "::" expanded).
+pub fn cidr_v6_contains(cidr: str, ip_octets: [u8; 16]) -> bool {
+    let got = parse_cidr_v6(cidr)
+    let c = match got {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if c.1 == 0 {
+        return true
+    }
+    for i in 0..16 {
+        let base = i * 8
+        if c.1 <= base {
+            break ()
+        }
+        let take = if c.1 - base > 8 { 8 } else { c.1 - base }
+        let mask: u64 = (255u64 << (8 - take)) & 255
+        let m = mask.to_u8()
+        if (c.0[i] & m) != (ip_octets[i] & m) {
+            return false
+        }
+    }
+    true
+}
+
+/// The routing decision. Returns TRUE = tunnel, FALSE = dial locally.
+/// First matching rule wins; no match falls back to `default` ("tunnel"
+/// unless the file says "direct"). An empty rule list + default "tunnel"
+/// tunnels everything.
+pub fn decide(rules: Vec<Rule>, default: str, host: str, v4: Option<[u8; 4]>, v6: Option<[u8; 16]>) -> bool {
+    for r in rules.view_of() {
+        let kind = std.text.ascii_lower_str(r.kind)
+        let action = std.text.ascii_lower_str(r.action)
+        let matched = if kind == "domain-suffix" {
+            host.len() > 0 && domain_suffix_match(host, r.value)
+        } else if kind == "domain" {
+            host.len() > 0 && std.text.ascii_lower_str(host) == std.text.ascii_lower_str(r.value)
+        } else if kind == "ip-cidr" {
+            let val = std.text.ascii_lower_str(r.value)
+            if val.contains(":") {
+                match v6 {
+                    .Some(oct) => cidr_v6_contains(val, oct),
+                    .None => false,
+                }
+            } else {
+                match v4 {
+                    .Some(oct) => cidr_v4_contains(val, oct),
+                    .None => false,
+                }
+            }
+        } else {
+            false
+        }
+        if matched {
+            return action != "direct"
+        }
+    }
+    std.text.ascii_lower_str(default) != "direct"
+}
+
+// ---- tests ----
+
+test "dotted quad parse is strict" {
+    assert v4_from_dotted("1.2.3.4") == Option.Some([1u8, 2, 3, 4])
+    assert v4_from_dotted("0.0.0.0") == Option.Some([0u8, 0, 0, 0])
+    assert v4_from_dotted("1.2.3") is .None
+    assert v4_from_dotted("1.2.3.4.5") is .None
+    assert v4_from_dotted("256.1.1.1") is .None
+    assert v4_from_dotted("a.b.c.d") is .None
+    assert v4_from_dotted("") is .None
+}
+
+test "v4 cidr boundaries" {
+    let ip = [10u8, 1, 2, 3]
+    assert cidr_v4_contains("0.0.0.0/0", ip)
+    assert cidr_v4_contains("10.0.0.0/8", ip)
+    assert !cidr_v4_contains("11.0.0.0/8", ip)
+    assert cidr_v4_contains("10.1.0.0/16", ip)
+    assert !cidr_v4_contains("10.2.0.0/16", ip)
+    assert cidr_v4_contains("10.1.2.3/32", ip)
+    assert !cidr_v4_contains("10.1.2.4/32", ip)
+    // Off-by-one probe: last address of the /24 in, first address out.
+    assert cidr_v4_contains("192.168.1.0/24", [192u8, 168, 1, 255])
+    assert !cidr_v4_contains("192.168.1.0/24", [192u8, 168, 2, 0])
+    // Odd prefix: /9 covers 10.0.0.0 .. 10.127.255.255 only.
+    assert cidr_v4_contains("10.0.0.0/9", [10u8, 127, 255, 255])
+    assert !cidr_v4_contains("10.0.0.0/9", [10u8, 128, 0, 0])
+    // Garbage CIDR never matches (fail closed toward the default action).
+    assert !cidr_v4_contains("nonsense", ip)
+    assert !cidr_v4_contains("1.2.3.4/33", ip)
+    assert !cidr_v4_contains("1.2.3.4", ip)
+}
+
+test "v6 text parse" {
+    assert v6_from_text("2001:db8::1") is .Some
+    assert v6_from_text("::") is .Some
+    assert v6_from_text("::1") is .Some
+    assert v6_from_text("1:2:3:4:5:6:7:8") is .Some
+    assert v6_from_text("fd00::1::2") is .None
+    assert v6_from_text("gggg::1") is .None
+    assert v6_from_text("1:2:3") is .None
+    assert v6_from_text("12345::") is .None
+}
+
+test "v6 cidr boundaries" {
+    let loopback = v6_from_text("::1") ?? [0u8; 16]
+    assert cidr_v6_contains("::/0", loopback)
+    assert cidr_v6_contains("::1/128", loopback)
+    assert !cidr_v6_contains("::2/128", loopback)
+    let fd = v6_from_text("fd00::1") ?? [0u8; 16]
+    assert cidr_v6_contains("fd00::/8", fd)
+    assert cidr_v6_contains("fc00::/8", fd) == false
+    // fe80::/10: fe80:: in, fec0:: out (10th bit differs).
+    let fe = v6_from_text("fe80::1") ?? [0u8; 16]
+    let fec = v6_from_text("fec0::1") ?? [0u8; 16]
+    assert cidr_v6_contains("fe80::/10", fe)
+    assert !cidr_v6_contains("fe80::/10", fec)
+    // Odd prefix /33: bytes 0..1 exact, byte 2 only its top bit counts.
+    let in33 = v6_from_text("2001:db8:0000::1") ?? [0u8; 16]
+    let out33 = v6_from_text("2001:db8:8000::1") ?? [0u8; 16]
+    assert cidr_v6_contains("2001:db8::/33", in33)
+    assert !cidr_v6_contains("2001:db8::/33", out33)
+    assert !cidr_v6_contains("2001:db8::/32", v6_from_text("2001:db9::1") ?? [0u8; 16])
+    assert !cidr_v6_contains("garbage", fe)
+    assert !cidr_v6_contains("::1/129", fe)
+}
+
+test "suffix match on label boundaries" {
+    assert domain_suffix_match("a.example.com", "example.com")
+    assert domain_suffix_match("example.com", "example.com")
+    assert !domain_suffix_match("notexample.com", "example.com")
+    assert !domain_suffix_match("example.com.org", "example.com")
+    assert domain_suffix_match("A.Example.COM", "example.com")
+    assert !domain_suffix_match("example.com", "")
+    assert !domain_suffix_match("", "example.com")
+    assert domain_suffix_match("com", "com")
+}
+
+test "decide matrix" {
+    let rules = Vec.new<artery.rules.Rule>()
+    // Empty rules + default tunnel: everything tunnels.
+    assert decide(rules, "tunnel", "anything.com", .None, .None)
+    let rules0 = Vec.new<artery.rules.Rule>()
+    assert !decide(rules0, "direct", "anything.com", .None, .None)
+    let mut_rules = Vec.new<artery.rules.Rule>()
+    mut_rules.push(Rule { kind: "domain-suffix", value: "bank.example", action: "direct" })
+    mut_rules.push(Rule { kind: "ip-cidr", value: "192.168.0.0/16", action: "direct" })
+    mut_rules.push(Rule { kind: "ip-cidr", value: "fd00::/8", action: "direct" })
+    mut_rules.push(Rule { kind: "domain", value: "exact.example", action: "tunnel" })
+    // First match wins even when a later rule would say otherwise.
+    assert !decide(mut_rules, "tunnel", "www.bank.example", .None, .None)
+    // v4 literal hits the CIDR rule.
+    assert !decide(mut_rules, "tunnel", "", .Some([192u8, 168, 5, 5]), .None)
+    // v6 literal hits the v6 CIDR rule.
+    assert !decide(mut_rules, "tunnel", "", .None, .Some(v6_from_text("fd00::5") ?? [0u8; 16]))
+    // Unmatched names fall through to the default action.
+    assert decide(mut_rules, "tunnel", "other.example", .None, .None)
+    assert !decide(mut_rules, "direct", "other.example", .None, .None)
+    // ip-cidr never matches a domain target (no local resolution by design).
+    assert decide(mut_rules, "tunnel", "lan.host", .None, .None)
+    // Exact-domain rule is case-insensitive.
+    assert decide(mut_rules, "tunnel", "EXACT.example", .None, .None)
+}
+
+test "rules json parse normalizes and drops junk" {
+    let text = "{\"default\":\" DIRECT \",\"rules\":[{\"kind\":\"Domain-Suffix\",\"value\":\" a.example \",\"action\":\"direct\"},{\"kind\":\"weird\",\"value\":\"x\",\"action\":\"direct\"},{\"kind\":\"ip-cidr\",\"value\":\"\",\"action\":\"tunnel\"},{\"kind\":\"ip-cidr\",\"value\":\"10.0.0.0/8\",\"action\":\"maybe\"},{\"kind\":\"domain\",\"value\":\"ok.example\",\"action\":\"tunnel\"}]}"
+    let rf = parse_rules_text(text) ?? RulesFile { default: "", rules: Vec.new() }
+    assert rf.default == "direct"
+    assert rf.rules.len() == 2
+    let first = rf.rules.get(0) ?? Rule { kind: "", value: "", action: "" }
+    assert first.kind == "domain-suffix"
+    assert first.value == "a.example"
+    assert first.action == "direct"
+    // Garbage JSON -> .None (caller keeps tunnel-everything).
+    assert parse_rules_text("{not json") is .None
+}
