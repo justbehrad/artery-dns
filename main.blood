@@ -300,6 +300,9 @@ fn hud_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.os.Libc,
         ""
     }
     let mut_ms = parse_u64_or(flag_value(args, "--status-interval") ?? "", cfg.status_json_interval_ms)
+    // K-5: the HUD multiplies this by 1e6 per tick — an unbounded value from
+    // the CLI would overflow u64 and trap. Same ceiling as the writer (600000).
+    mut_ms = if mut_ms > 600000 { 600000 } else { mut_ms }
     if mut_ms < 250 {
         mut_ms = 250
     }

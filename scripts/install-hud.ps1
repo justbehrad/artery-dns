@@ -97,7 +97,10 @@ if (Test-Path $sums) {
             $line = Select-String -Path $sums -Pattern ([regex]::Escape($name)) -SimpleMatch |
                 Select-Object -First 1
             if ($null -eq $line) {
-                Write-Warning "no manifest line for $($_.Name) (skipping — new artifact?)"
+                # K-8: an executable absent from the manifest installs
+                # UNVERIFIED — treat as a failed verification, not a warning.
+                Write-Warning "no manifest line for $($_.Name) — treating verification as FAILED"
+                $script:hashOk = $false
                 return
             }
             $expected = ($line.Line -split "\s+")[0].ToLower()
@@ -181,7 +184,7 @@ if (-not $NoTerminalProfile) {
             $profile = [PSCustomObject]@{
                 guid    = "{$guid}"
                 name    = "Artery HUD"
-                commandline = "$hudExe"
+                commandline = "\"$hudExe\""
                 startingDirectory = $InstallDir
                 hidden  = $false
             }

@@ -1150,7 +1150,9 @@ fn start_client(
             true => .Some(trust),
             false => .None,
         },
-        // GUI-0 status writer: first dump fires one interval after startup.
+        // GUI-0 status writer: last_status_ns starts at 0, so the FIRST dump
+        // fires immediately on the first loop pass (wall now_ns is always
+        // far past interval*1e6); subsequent dumps fire per interval.
         last_status_ns: 0,
     }
     let verbose = cl.cfg.verbose

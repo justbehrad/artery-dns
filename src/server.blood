@@ -866,10 +866,11 @@ fn tcp_readable(mut sv: Server, raw: u64) needs { std.sys.Net, std.sys.Poll, std
             let via2 = handle_query_admitted(mut sv, msg.view_of(), total - 2, move via)
             mut_c.outbox.push_bytes(via2.outbox.view_of())
         }
-
-        let via = ReplyPath { via_tcp: true, tcp_raw: raw, addr: zero_addr(), outbox: std.bytes.Bytes.new(), key_id: 0 }
-        let via2 = handle_query(mut sv, msg.view_of(), zero_addr(), total - 2, move via)
-        mut_c.outbox.push_bytes(via2.outbox.view_of())
+        // NOTE (H-1 regression guard): the pre-N-07 shared-bucket
+        // handle_query call used to run here TOO, so every TCP frame was
+        // processed twice (double downlink, double stats, the shared
+        // zero-addr bucket still drained). Only the per-conn admitted path
+        // runs now — do not re-add a second dispatch.
     }
     flush_tcp_conn(mut mut_c)
     let want_write = mut_c.outbox.len() > 0
@@ -1957,7 +1958,7 @@ fn ship_open_result(mut sv: Server, label: str, sid: u16, cid: [u8; 5], qid: u16
     mut_dg.seq = artery.sess.alloc_ctrl_seq(mut mut_sess.send)
     let sk = mut_sess.keys
     sess_put(mut sv, mut_sess)
-    let via = ReplyPath { via_tcp: via_tcp, tcp_raw: tcp_raw, addr: addr, outbox: std.bytes.Bytes.new(), key_id: 0 }
+    let via = ReplyPath { via_tcp: via_tcp, tcp_raw: tcp_raw, addr: addr, outbox: std.bytes.Bytes.new(), key_id: key_id_from_label(label) }
     send_downlink(mut sv, mut via, cid, sk, mut_dg, qid)
     if via_tcp {
         deliver_tcp_outbox(mut sv, tcp_raw, move via.outbox)
@@ -2786,33 +2787,40 @@ fn admin_readable(mut sv: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Clo
         admin_close_client(mut sv)
         return ()
     }
-    let view = sv.admin_inbox.view_of()
-    let nl = find_byte(view, 10u8)
-    if nl is .None {
-        // No complete line yet: wait for the rest.
-        return ()
-    }
-    let at = nl ?? 0
-    let text = std.bytes.to_str(view[0..at]) catch { std.Malformed { .. } => "" }
-    sv.admin_inbox.consume(at + 1)
-    if text.len() == 0 {
-        let reply = artery.admin.AdminReply { ok: false, error: "malformed request: non-UTF-8 or empty line" }
-        sv.admin_outbox.push_str(artery.admin.encode_out(.Plain(reply)))
-        sv.admin_outbox.push_byte(10u8)
-        admin_flush(mut sv)
-        admin_close_client(mut sv)
-        return ()
-    }
-    let res = admin_handle_line(mut sv, text)
-    match res.0 {
-        .Some(reply) => {
-            sv.admin_outbox.push_str(reply)
+    // Dispatch EVERY complete line buffered so far (H-5: a pipelined client
+    // that sent two requests in one write used to stall after the first —
+    // epoll does not re-fire for bytes already drained). Each iteration
+    // consumes >= 1 byte, so the loop is bounded by the 64 KiB inbox cap.
+    loop {
+        let view = sv.admin_inbox.view_of()
+        let nl = find_byte(view, 10u8)
+        if nl is .None {
+            // No complete line yet: wait for the rest.
+            return ()
+        }
+        let at = nl ?? 0
+        let text = std.bytes.to_str(view[0..at]) catch { std.Malformed { .. } => "" }
+        sv.admin_inbox.consume(at + 1)
+        if text.len() == 0 {
+            let reply = artery.admin.AdminReply { ok: false, error: "malformed request: non-UTF-8 or empty line" }
+            sv.admin_outbox.push_str(artery.admin.encode_out(.Plain(reply)))
             sv.admin_outbox.push_byte(10u8)
             admin_flush(mut sv)
-        },
-        .None => (),
-    }
-    if !res.1 {
-        admin_close_client(mut sv)
+            admin_close_client(mut sv)
+            return ()
+        }
+        let res = admin_handle_line(mut sv, text)
+        match res.0 {
+            .Some(reply) => {
+                sv.admin_outbox.push_str(reply)
+                sv.admin_outbox.push_byte(10u8)
+                admin_flush(mut sv)
+            },
+            .None => (),
+        }
+        if !res.1 {
+            admin_close_client(mut sv)
+            return ()
+        }
     }
 }

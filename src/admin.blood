@@ -197,6 +197,26 @@ pub fn psk_add(mut dir: Map<str, Vec<u8>>, name: str, psk_b64: str) -> AddOutcom
         return .Reject { error: "duplicate psk name: ${name} (remove it first)" }
     }
     let raw = artery.config.psk_bytes(psk_b64) catch { std.Malformed { .. } => return .Reject { error: "psk must be base64 of 32 bytes" } }
+    // H-7: two names sharing the same 32 raw bytes would let `psk.remove` of
+    // one name silently disable auth for the other. Reject same-key aliases.
+    let mut_dup = false
+    for v in dir.values_view() {
+        if v.len() != raw.len() {
+            continue ()
+        }
+        let mut_same = true
+        for i in 0..v.len() {
+            if (v.get(i) ?? 255) != (raw.get(i) ?? 254) {
+                mut_same = false
+            }
+        }
+        if mut_same {
+            mut_dup = true
+        }
+    }
+    if mut_dup {
+        return .Reject { error: "this key is already configured under another name (remove that name first)" }
+    }
     let id = artery.cryptoutil.key_id(raw.view_of()) catch { _ => return .Reject { error: "key_id derivation failed" } }
     dir.insert(name.clone(), raw.clone())
     .Ok { id: id, raw: raw }

@@ -305,6 +305,11 @@ priv fn reload_state(mut s: State) needs { std.sys.Fs } {
     s.down_rate = fresh.down_rate
     s.samples = fresh.samples
     s.resolvers = fresh.resolvers
+    // K-4: a shrunken pool must not leave sel pointing past the last row
+    // (the cursor would vanish and SelDown would be dead until SelUp).
+    if s.sel >= s.resolvers.len() {
+        s.sel = 0
+    }
     s.listeners = fresh.listeners
     s.events = fresh.events
     s.fingerprint = fresh.fingerprint
@@ -342,7 +347,9 @@ priv fn sparkline(vals: Vec<u64>) -> str {
     }
     let mut_out = ""
     for v in take.view_of() {
-        let bucket = if mut_max == 0 { 0 } else { (v * 7) / mut_max }
+        // K-5: a hand-edited status.json must not overflow the *7 below.
+        let vv = if v > 1_000_000_000_000_000_000 { 1_000_000_000_000_000_000 } else { v }
+        let bucket = if mut_max == 0 { 0 } else { (vv * 7) / mut_max }
         mut_out.push(blocks.get(bucket) ?? "▁")
     }
     mut_out
@@ -350,6 +357,8 @@ priv fn sparkline(vals: Vec<u64>) -> str {
 
 /// Bytes/s in human units (integer math) — same as artery.hud.rate_str.
 priv fn rate_str(bps: u64) -> str {
+    // K-5: clamp before the *10 (a hostile status.json must not trap).
+    let bps = if bps > 1_000_000_000_000_000_000 { 1_000_000_000_000_000_000 } else { bps }
     if bps >= 1_000_000 {
         let t = (bps * 10) / 1_000_000
         "${t / 10}.${t % 10}MB/s"
@@ -365,18 +374,24 @@ priv fn rate_str(bps: u64) -> str {
 /// status.json is writer-controlled, not terminal-trusted, so user-facing
 /// fields pass through scrub first; pad/clip operate on the scrubbed text.
 priv fn clip(s: str, w: u64) -> str {
+    // K-3: everything reaching the screen passes the untrusted-text
+    // sanitizer here (status.json + rules_file values are writer-controlled,
+    // not terminal-trusted). K-1: slice only at a char boundary — a plain
+    // s[0..w] on multibyte UTF-8 traps utf8_boundary and killed the HUD.
+    let s = terminal.sanitize(s)
     if s.len() > w {
-        return s[0..w].clone()
+        return s[0..s.floor_char_boundary(w)].clone()
     }
     s.clone()
 }
 
 priv fn pad_to(s: str, w: u64) -> str {
-    let mut_out = s.clone()
+    let s = terminal.sanitize(s)
     let n = s.len()
     if n > w {
-        return s[0..w].clone()
+        return s[0..s.floor_char_boundary(w)].clone()
     }
+    let mut_out = s.clone()
     for _i in n..w {
         mut_out.push(" ")
     }
@@ -434,8 +449,11 @@ priv fn draw_dash(s: State, mut v: tui.View<Msg>) {
             v.text(sparkline(s.samples), foreground: c_accent())
         }
         tui.kit.panel(mut v, "ev", "EVENTS (status.json ring)") { mut v =>
-            let shown = if s.events.len() < 5 { s.events.len() } else { 5 }
-            for i in 0..shown {
+            // K-2: the ring is oldest-first/newest-last — showing 0..shown
+            // pinned the OLDEST events on the hero tab once the ring filled.
+            let n = s.events.len()
+            let start = if n > 5 { n - 5 } else { 0 }
+            for i in start..n {
                 let e = s.events.get(i) ?? empty_ev()
                 let st_when: tui.Style = tui.Style { foreground: c_quiet() }
                 let st_kind: tui.Style = tui.Style { foreground: severity_color(e.kind), bold: true }
