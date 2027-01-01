@@ -1,31 +1,40 @@
 /// The resolver scanner: find which recursive resolvers still reach the tunnel
-/// server, how fast, and with how much room per query.
+/// server, how fast, and with how much room per query (protocol v2).
 ///
 /// For every resolver, three probes run in order:
 ///   1. plain      a TXT query for a random name under the tunnel domain; the
 ///                 authoritative server answers NXDOMAIN, so a fast NXDOMAIN
-///                 proves the resolver forwards to your NS (and measures RTT)
+///                 proves the resolver forwards to your NS (and measures RTT).
+///                 v2 records the rcode instead of accepting any reply blindly.
 ///   2. e2e        a real encrypted HELLO with the probe flag; a verifiable
 ///                 HELLO_ACK means the full tunnel path works through this
-///                 resolver — this is the signal that matters during blackouts
-///   3. mtu        encrypted PINGs with growing payloads; the largest echoed
-///                 size is the uplink budget through this resolver
+///                 resolver. v2 verifies the reply freshness by checking that
+///                 the probe HELLO_ACK echoes the timestamp we sent (replayed
+///                 captures cannot satisfy this — the AEAD nonce is bound to it).
+///   3. mtu        encrypted PINGs with a binary-searched payload; the largest
+///                 echoed size is the per-query budget through this resolver
+///                 (combined uplink QNAME + downlink TXT measure — exactly the
+///                 budget `query_payload` must respect).
 ///
-/// Output: one JSON line per resolver (machine-friendly) plus a summary table.
+/// Output: human table by default, `--csv` for scripts. `run` exits 0 when at
+/// least one resolver verified end-to-end (so `artery check` and CI can gate on
+/// it), 1 otherwise.
 namespace artery.scan
 
 pub struct ScanResult {
     pub addr: str
     pub rtt_ms: u64
     pub reachable: bool
+    pub rcode: u8
     pub tunnel_ok: bool
     pub max_ping: u64
 }
 
-pub const MTU_PROBE_SIZES: u64 = 5
+/// Minimum meaningful probe payload (DATAGRAM header alone is ~5 bytes).
+pub const MIN_PROBE: u64 = 24
 
 /// One blocking probe exchange: send `query` to `addr`, wait up to
-/// `timeout_ms` for a DNS reply. Returns the reply bytes and RTT.
+/// `timeout_ms` for a DNS reply. Returns (got_reply, reply_bytes, rtt_ms).
 fn exchange(udp: std.os.Fd, addr: std.sys.SocketAddr, query: [u8], timeout_ms: u64) -> (bool, Vec<u8>, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let sent: Option<u64> = try {
         Option.Some(std.sys.Net.send_to(udp, addr, query)?)
@@ -36,8 +45,14 @@ fn exchange(udp: std.os.Fd, addr: std.sys.SocketAddr, query: [u8], timeout_ms: u
         return (false, Vec.new(), 0)
     }
     let t0 = std.time.wall_ns().to_u64()
-    let poll: std.sys.Poller = std.sys.Poll.open() catch {
-        std.sys.IoError { .. } => probe_poll_fail()
+    let poll: Option<std.sys.Poller> = try {
+        Option.Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let poll = match poll {
+        .Some(v) => v,
+        .None => return (false, Vec.new(), 0),
     }
     let raw = udp.borrow().raw_fd().to_u64()
     let token = std.sys.Token { raw: raw + 16 }
@@ -85,28 +100,31 @@ fn exchange(udp: std.os.Fd, addr: std.sys.SocketAddr, query: [u8], timeout_ms: u
     (mut_ok, got, mut_rtt)
 }
 
-fn probe_poll_fail() -> std.sys.Poller {
-    probe_poll_fail()
-}
-
-/// Builds a tunnel query (seq-prefixed encrypted datagram in the QNAME).
-fn build_tunnel_query(cid: [u8; 5], cid_label: str, keys: artery.cryptoutil.SessionKeys, d: artery.wire.Datagram, domain: str, budget: u64) -> Option<std.bytes.Bytes> {
+/// Builds a tunnel query (v2 framing: key_id | seq | ciphertext in the QNAME).
+fn build_tunnel_query(key_id: u8, cid: [u8; 5], cid_label: str, keys: artery.cryptoutil.SessionKeys, d: artery.wire.Datagram, domain: str, budget: u64) -> Option<std.bytes.Bytes> needs { std.sys.Random } {
     let body = artery.wire.encode(d)
+    if body.len() + artery.cryptoutil.TAG_LEN > budget {
+        // Caller asked for a datagram that cannot fit the per-domain budget.
+        return .None
+    }
     let blob = artery.cryptoutil.seal_up(keys, cid, d.seq, body.view_of())
-    let framed = std.bytes.Bytes.with_capacity(4 + blob.len())
+    let framed = std.bytes.Bytes.with_capacity(5 + blob.len())
+    framed.push_byte(key_id)
     framed.push_u32_be(d.seq)
     framed.push_bytes(blob.view_of())
     let payload_b32 = artery.b32.encode(framed.view_of())
-    if payload_b32.len() + 10 > artery.b32.encoded_len(budget) + 10 {
-        return .None
-    }
     let name = std.bytes.Bytes.new()
     artery.dnsmsg.push_qname(mut name, cid_label, payload_b32, domain, 253)
-    Option.Some(artery.dnsmsg.build_query(0x4152, name.view_of(), 1232))
+    let qid_bytes = artery.cryptoutil.random_bytes(2) catch { _ => Vec.filled<u8>(2, 66u8) }
+    let qid = (((qid_bytes.get(0) ?? 66u8).to_u64() << 8) | (qid_bytes.get(1) ?? 66u8).to_u64()).to_u16()
+    Option.Some(artery.dnsmsg.build_query(qid, name.view_of(), 1232))
 }
 
-/// Extracts and opens the downlink datagram from a TXT answer.
-fn open_reply(keys: artery.cryptoutil.SessionKeys, cid: [u8; 5], reply: [u8]) -> Option<artery.wire.Datagram> {
+/// Extracts and opens a downlink datagram from a TXT answer. Tests every TXT
+/// candidate (resolvers may inject decoy records). When `expect_ts` is non-zero
+/// the datagram must be a HELLO_ACK echoing exactly that timestamp — the probe
+/// freshness check (replayed captures fail it).
+fn open_reply(keys: artery.cryptoutil.SessionKeys, cid: [u8; 5], reply: [u8], expect_ts: u64) -> Option<artery.wire.Datagram> {
     if reply.len() < 12 {
         return .None
     }
@@ -114,65 +132,116 @@ fn open_reply(keys: artery.cryptoutil.SessionKeys, cid: [u8; 5], reply: [u8]) ->
     if ans.rcode != artery.dnsmsg.RCODE_NOERROR {
         return .None
     }
-    if ans.txt.len() < 20 {
-        return .None
-    }
-    let seq = ((ans.txt[0].to_u64() << 24) | (ans.txt[1].to_u64() << 16) | (ans.txt[2].to_u64() << 8) | ans.txt[3].to_u64()).to_u32()
-    let blob = Vec.new<u8>()
-    for i in 4..ans.txt.len() {
-        blob.push(ans.txt[i])
-    }
-    let plain = artery.cryptoutil.open_down(keys, cid, seq, blob.view_of())
-    let bytes = match plain {
-        .Some(v) => v,
-        .None => return .None,
-    }
-    let dg: Option<artery.wire.Datagram> = try {
-        Option.Some(artery.wire.decode(bytes.view_of())?)
-    } catch {
-        std.Malformed { .. } => Option.None
-    }
-    let d = match dg {
-        .Some(v) => v,
-        .None => return .None,
-    }
-    if d.seq != seq {
-        return .None
-    }
-    .Some(d)
-}
-
-/// Scans every resolver sequentially; prints findings and returns 0.
-pub fn run(move domain: str, psk_b64: str, resolvers: Vec<str>, timeout_ms: u64) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { std.Malformed, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.sys.IoError } {
-    if !artery.config.domain_ok(domain) {
-        std.sys.Stdio.eprintln("invalid domain")
-        return 1
-    }
-    let psk = artery.config.psk_bytes(psk_b64)?
-    let udp = std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)?
-    std.sys.Net.set_nonblocking(udp, true) catch { std.sys.IoError { .. } => () }
-    let results = Vec.new<ScanResult>()
-    for r in resolvers.view_of() {
-        let hp = artery.config.parse_host_port(r.clone(), 53)
-        if hp is .None {
-            std.sys.Stdio.eprintln("skip bad resolver: ${r}")
+    for ti in 0..ans.txts.len() {
+        let txt = ans.txts.get(ti) ?? Vec.new()
+        if txt.len() < 4 + artery.cryptoutil.TAG_LEN {
             continue ()
         }
-        let pair = match hp {
+        let seq = ((txt[0].to_u64() << 24) | (txt[1].to_u64() << 16) | (txt[2].to_u64() << 8) | txt[3].to_u64()).to_u32()
+        let blob = Vec.new<u8>()
+        for i in 4..txt.len() {
+            blob.push(txt[i])
+        }
+        let plain = artery.cryptoutil.open_down(keys, cid, seq, blob.view_of())
+        let bytes = match plain {
             .Some(v) => v,
             .None => continue (),
         }
+        let dg: Option<artery.wire.Datagram> = try {
+            Option.Some(artery.wire.decode(bytes.view_of())?)
+        } catch {
+            std.Malformed { .. } => Option.None
+        }
+        let d = match dg {
+            .Some(v) => v,
+            .None => continue (),
+        }
+        if d.seq != seq {
+            continue ()
+        }
+        if expect_ts > 0 {
+            if d.kind != artery.wire.KIND_HELLO_ACK {
+                continue ()
+            }
+            if artery.wire.hello_ack_ts_ms(d) != expect_ts {
+                // Stale or replayed reply: not a fresh answer from our server.
+                continue ()
+            }
+        }
+        return .Some(d)
+    }
+    .None
+}
+
+/// Scans every resolver sequentially; prints findings. Exit code: 0 when at
+/// least one resolver verified end-to-end, 1 otherwise (CI/check friendly).
+pub fn run(move domain: str, psk_b64: str, resolvers: Vec<str>, timeout_ms: u64, csv: bool) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { std.Malformed, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.sys.IoError } {
+    if !artery.config.domain_ok(domain) {
+        artery.log.error("invalid domain")
+        return 1
+    }
+    let psk = artery.config.psk_bytes(psk_b64)?
+    let key_id = artery.cryptoutil.key_id(psk.view_of())?
+    // Defensive clamp: a 0 timeout would make every probe time out instantly.
+    let tmo = if timeout_ms < 100 { 100 } else { timeout_ms }
+    // Bind one UDP socket; its family must match every resolver we probe.
+    let parsed = Vec.new<(std.sys.IpAddr, u16)>()
+    let mut_bad: u64 = 0
+    for r in resolvers.view_of() {
+        let hp = artery.config.parse_host_port(r.clone(), 53)
+        match hp {
+            .Some(pair) => parsed.push(pair),
+            .None => {
+                mut_bad = mut_bad + 1
+                artery.log.warn("skip bad resolver: ${r}")
+            },
+        }
+    }
+    let mut_v6: u64 = 0
+    for pair in parsed.view_of() {
+        if pair.0 is std.sys.IpAddr.V6 {
+            mut_v6 = mut_v6 + 1
+        }
+    }
+    let all_v6 = parsed.len() > 0 && mut_v6 == parsed.len()
+    let family = if all_v6 { std.sys.IpFamily.V6 } else { std.sys.IpFamily.V4 }
+    let udp = std.sys.Net.socket(family, std.sys.SockKind.Datagram)?
+    std.sys.Net.set_nonblocking(udp, true) catch { std.sys.IoError { .. } => () }
+    let results = Vec.new<ScanResult>()
+    for pair in parsed.view_of() {
+        let skip = !all_v6 && pair.0 is std.sys.IpAddr.V6
+        if skip {
+            // Mixed lists ride the v4 socket; a v6-only path needs its own run.
+            let res = ScanResult { addr: show_addr(pair.0, pair.1), rtt_ms: 0, reachable: false, rcode: 0, tunnel_ok: false, max_ping: 0 }
+            results.push(res)
+            continue ()
+        }
         let addr = std.sys.SocketAddr.from_ip(pair.0, pair.1)
-        let res: ScanResult = probe_one(udp, addr, r.clone(), domain.clone(), psk.view_of(), timeout_ms)
+        let res: ScanResult = probe_one(udp, addr, show_addr(pair.0, pair.1), domain.clone(), psk.view_of(), key_id, tmo)
         results.push(res)
     }
     std.sys.Net.close_quiet(move udp)
-    print_results(results)
-    0
+    print_results(results, csv)
+    if count_usable(results) > 0 {
+        0
+    } else {
+        1
+    }
 }
 
-fn probe_one(udp: std.os.Fd, addr: std.sys.SocketAddr, move addr_str: str, domain: str, psk: [u8], timeout_ms: u64) -> ScanResult needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
-    let res = ScanResult { addr: addr_str, rtt_ms: 0, reachable: false, tunnel_ok: false, max_ping: 0 }
+fn show_addr(ip: std.sys.IpAddr, port: u16) -> str {
+    // Stable human form; family-specific rendering keeps CSV columns parseable.
+    match ip {
+        .V4(v4) => {
+            let o = v4.octets()
+            "${o[0]}.${o[1]}.${o[2]}.${o[3]}:${port}"
+        },
+        .V6(_) => "[v6]:${port}",
+    }
+}
+
+fn probe_one(udp: std.os.Fd, addr: std.sys.SocketAddr, move addr_str: str, domain: str, psk: [u8], key_id: u8, timeout_ms: u64) -> ScanResult needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let res = ScanResult { addr: addr_str, rtt_ms: 0, reachable: false, rcode: 0, tunnel_ok: false, max_ping: 0 }
     let mut_res = res
     // 1. plain probe: random name under the domain -> NXDOMAIN proves forwarding.
     let rnd = artery.cryptoutil.random_bytes(6) catch { _ => Vec.filled<u8>(6, 1u8) }
@@ -189,22 +258,24 @@ fn probe_one(udp: std.os.Fd, addr: std.sys.SocketAddr, move addr_str: str, domai
     name.push_byte(0)
     let plain_q = artery.dnsmsg.build_query(0x1111, name.view_of(), 1232)
     let plain = exchange(udp, addr, plain_q.view_of(), timeout_ms)
-    let ok = plain.0
-    if ok {
+    if plain.0 {
         mut_res.reachable = true
         mut_res.rtt_ms = plain.2
+        let ans = artery.dnsmsg.parse_response(plain.1.view_of()) catch { std.Malformed { .. } => probe_parse_fail() }
+        mut_res.rcode = ans.rcode
     }
-    // 2. e2e probe: encrypted HELLO with the probe flag.
+    // 2. e2e probe: encrypted HELLO with the probe flag; HELLO_ACK must echo our ts.
     let cid_bytes = artery.cryptoutil.new_cid() catch { _ => [1u8; 5] }
     let cid = cid_bytes
-    let keys = artery.cryptoutil.derive_keys(psk, cid) catch { _ => probe_keys_fail() }
+    let keys = artery.cryptoutil.derive_keys(psk, cid) catch { _ => return mut_res }
     let cid_label = artery.b32.encode(cid)
-    let hello = artery.wire.make_hello(1, (std.time.wall_ns() / 1_000_000).to_u64(), artery.wire.HELLO_FLAG_PROBE, 1232)
-    let e2e_q = build_tunnel_query(cid, cid_label, keys, hello, domain, artery.config.uplink_budget(domain))
+    let now_ms = (std.time.wall_ns() / 1_000_000).to_u64()
+    let hello = artery.wire.make_hello(1, now_ms, artery.wire.HELLO_FLAG_PROBE, 1232)
+    let e2e_q = build_tunnel_query(key_id, cid, cid_label, keys, hello, domain, artery.config.uplink_budget(domain))
     if e2e_q is .Some(q) {
         let e2e = exchange(udp, addr, q.view_of(), timeout_ms)
         if e2e.0 {
-            let dg = open_reply(keys, cid, e2e.1.view_of())
+            let dg = open_reply(keys, cid, e2e.1.view_of(), now_ms)
             if dg is .Some(d) {
                 if d.kind == artery.wire.KIND_HELLO_ACK {
                     mut_res.tunnel_ok = true
@@ -215,58 +286,105 @@ fn probe_one(udp: std.os.Fd, addr: std.sys.SocketAddr, move addr_str: str, domai
             }
         }
     }
-    // 3. MTU probe: growing PING payloads while the echo comes back.
+    // 3. MTU probe: binary-search the largest echoed PING payload.
     if mut_res.tunnel_ok {
-        for i in 0..MTU_PROBE_SIZES {
-            let size = 60 + i * 45
-            let echo = Vec.filled<u8>(size, 7u8)
-            let ping = artery.wire.Datagram { kind: artery.wire.KIND_PING, seq: i.to_u32() + 2, stream: 0, offset: size.to_u32(), flags: 0, payload: echo }
-            let ping_q = build_tunnel_query(cid, cid_label, keys, ping, domain, artery.config.uplink_budget(domain))
+        let budget = artery.config.uplink_budget(domain)
+        let mut_lo: u64 = 0
+        let mut_hi: u64 = if budget > 5 + MIN_PROBE { budget - 5 } else { 0 }
+        let mut_iter: u32 = 0
+        while mut_lo < mut_hi {
+            let mid = (mut_lo + mut_hi + 1) / 2
+            mut_iter = mut_iter + 1
+            let echo = Vec.filled<u8>(mid, 7u8)
+            let ping = artery.wire.Datagram { kind: artery.wire.KIND_PING, seq: mut_iter + 1, stream: 0, offset: mid.to_u32(), flags: 0, payload: echo }
+            let ping_q = build_tunnel_query(key_id, cid, cid_label, keys, ping, domain, budget)
             if ping_q is .None {
-                break ()
+                mut_hi = mid - 1
+                continue ()
             }
             let q = match ping_q {
                 .Some(v) => v,
-                .None => break (),
+                .None => {
+                    mut_hi = mid - 1
+                    continue ()
+                },
             }
             let got = exchange(udp, addr, q.view_of(), timeout_ms)
+            let mut_echo_ok = false
             if got.0 {
-                let dg2 = open_reply(keys, cid, got.1.view_of())
+                let dg2 = open_reply(keys, cid, got.1.view_of(), 0)
                 if dg2 is .Some(d2) {
-                    if d2.kind == artery.wire.KIND_PONG && d2.payload.len() >= size {
-                        mut_res.max_ping = size
-                        continue ()
+                    if d2.kind == artery.wire.KIND_PONG && d2.payload.len() >= mid {
+                        mut_echo_ok = true
                     }
                 }
             }
-            break ()
+            if mut_echo_ok {
+                mut_lo = mid
+            } else {
+                mut_hi = mid - 1
+            }
         }
+        mut_res.max_ping = mut_lo
     }
     mut_res
 }
 
-fn probe_keys_fail() -> artery.cryptoutil.SessionKeys {
-    artery.cryptoutil.derive_keys([0u8; 32], [0u8; 5]) catch { _ => probe_keys_fail() }
+fn probe_parse_fail() -> artery.dnsmsg.DnsAnswer {
+    artery.dnsmsg.DnsAnswer { id: 0, rcode: 0, tc: false, answer_count: 0, txt: Vec.new(), txts: Vec.new() }
 }
 
-fn print_results(results: Vec<ScanResult>) needs { std.sys.Stdio } {
-    std.sys.Stdio.write_out("resolver,reachable,rtt_ms,tunnel_ok,max_ping\n") catch { std.sys.IoError { .. } => () }
-    for r in results.view_of() {
-        let line = std.bytes.Bytes.new()
-        line.push_str(r.addr)
-        line.push_str(",")
-        line.push_str(std.text.show<bool>(r.reachable))
-        line.push_str(",")
-        line.push_str(std.text.show<u64>(r.rtt_ms))
-        line.push_str(",")
-        line.push_str(std.text.show<bool>(r.tunnel_ok))
-        line.push_str(",")
-        line.push_str(std.text.show<u64>(r.max_ping))
-        line.push_str("\n")
-        std.sys.Stdio.write_out(line.view_of()) catch { std.sys.IoError { .. } => () }
+fn print_results(results: Vec<ScanResult>, csv: bool) needs { std.sys.Stdio } {
+    if csv {
+        std.sys.Stdio.write_out("resolver,reachable,rtt_ms,rcode,tunnel_ok,max_ping\n") catch { std.sys.IoError { .. } => () }
+        for r in results.view_of() {
+            let line = std.bytes.Bytes.new()
+            line.push_str(r.addr)
+            line.push_str(",")
+            line.push_str(std.text.show<bool>(r.reachable))
+            line.push_str(",")
+            line.push_str(std.text.show<u64>(r.rtt_ms))
+            line.push_str(",")
+            line.push_str(std.text.show<u64>(r.rcode.to_u64()))
+            line.push_str(",")
+            line.push_str(std.text.show<bool>(r.tunnel_ok))
+            line.push_str(",")
+            line.push_str(std.text.show<u64>(r.max_ping))
+            line.push_str("\n")
+            std.sys.Stdio.write_out(line.view_of()) catch { std.sys.IoError { .. } => () }
+        }
+    } else {
+        std.sys.Stdio.write_out("resolver                     rtt   rcode  tunnel  max_query\n") catch { std.sys.IoError { .. } => () }
+        for r in results.view_of() {
+            let line = std.bytes.Bytes.new()
+            line.push_str(pad_right(r.addr.clone(), 28))
+            line.push_str(pad_right(std.text.show<u64>(r.rtt_ms), 6))
+            line.push_str(pad_right(std.text.show<u64>(r.rcode.to_u64()), 7))
+            line.push_str(pad_right(if r.tunnel_ok { "yes" } else { "no" }, 8))
+            line.push_str(std.text.show<u64>(r.max_ping))
+            line.push_str("\n")
+            std.sys.Stdio.write_out(line.view_of()) catch { std.sys.IoError { .. } => () }
+        }
     }
     let usable = count_usable(results)
-    std.sys.Stdio.eprintln("scan done: ${usable} of ${results.len()} resolvers reached the tunnel")
+    if usable > 0 {
+        artery.log.info("scan: ${usable} of ${results.len()} resolvers reached the tunnel end-to-end — put those into client.json (query_payload <= the smallest max_query)")
+    } else {
+        artery.log.error("scan: no resolver reached the tunnel end-to-end; see docs/TROUBLESHOOTING.md")
+    }
+}
+
+fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let out = s.clone()
+    let mut_n = s.len()
+    while mut_n < width {
+        out.push(" ")
+        mut_n = mut_n + 1
+    }
+    out
 }
 
 fn count_usable(results: Vec<ScanResult>) -> u64 {
@@ -281,7 +399,8 @@ fn count_usable(results: Vec<ScanResult>) -> u64 {
 }
 
 test "scan result csv line" {
-    let r = ScanResult { addr: "8.8.8.8", rtt_ms: 42, reachable: true, tunnel_ok: true, max_ping: 105 }
+    let r = ScanResult { addr: "8.8.8.8", rtt_ms: 42, reachable: true, rcode: 3, tunnel_ok: true, max_ping: 105 }
     assert r.addr == "8.8.8.8"
     assert r.tunnel_ok
+    assert r.rcode == 3
 }

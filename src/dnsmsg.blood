@@ -11,19 +11,27 @@ pub const RCODE_NOERROR: u8 = 0
 pub const RCODE_NXDOMAIN: u8 = 3
 pub const RCODE_REFUSED: u8 = 5
 
-/// A parsed DNS response: header verdict plus concatenated TXT payload of the first
-/// TXT answer found (tunnel payloads are one TXT answer, possibly split into strings).
+/// A parsed DNS response: header verdict plus the TXT answers. `txt` is the first
+/// TXT answer found (v1 compat); `txts` carries every TXT answer so clients can
+/// AEAD-test each candidate and ignore resolver-injected decoy records.
 pub struct DnsAnswer {
     pub id: u16
     pub rcode: u8
     pub tc: bool
     pub answer_count: u64
     pub txt: Vec<u8>
+    pub txts: Vec<Vec<u8>>
 }
 
 /// Appends a QNAME (label length-prefixed, zero-terminated) built from `cid`,
 /// `payload` (base32, auto-split) and the tunnel `domain` labels. `budget` is the
-/// maximum wire length the caller allows (e.g. 252); returns the wire length used.
+/// maximum wire length the caller allows (e.g. 253); returns the wire length used.
+///
+/// v2: there is NO silent trimming. The v1 behavior — rebuilding the name without
+/// the payload when over budget — destroyed data invisibly and wedged the tunnel.
+/// Callers must size chunks from `artery.config.uplink_budget(domain)` at startup
+/// (validation refuses configs that cannot fit); an oversized payload here is a
+/// caller bug and will simply produce an over-budget QNAME that resolvers reject.
 pub fn push_qname(mut out: std.bytes.Bytes, cid: str, payload: str, domain: str, budget: u64) -> u64 {
     let start = out.len()
     out.push_byte(cid.len().to_u8())
@@ -48,28 +56,6 @@ pub fn push_qname(mut out: std.bytes.Bytes, cid: str, payload: str, domain: str,
         }
     }
     out.push_byte(0)
-    if out.len() - start > budget {
-        // Caller picked a payload larger than the budget: rebuild the name as
-        // cid + domain only, so the message stays well-formed, and report the length.
-        let prefix = Vec.new<u8>()
-        let all = out.view_of()
-        for i in 0..start {
-            prefix.push(all[i])
-        }
-        out.clear()
-        for b in prefix {
-            out.push_byte(b)
-        }
-        out.push_byte(cid.len().to_u8())
-        out.push_str(cid)
-        for label in domain.split(".") {
-            if label.len() > 0 {
-                out.push_byte(label.len().to_u8())
-                out.push_str(label)
-            }
-        }
-        out.push_byte(0)
-    }
     out.len() - start
 }
 
@@ -171,7 +157,7 @@ pub fn parse_response(buf: [u8]) -> DnsAnswer fails { std.Malformed } {
     }
 
     let txt = Vec.new<u8>()
-    let found: u64 = 0
+    let txts = Vec.new<Vec<u8>>()
     for _ in 0..an {
         at = skip_name(buf, at)?
         if at + 10 > buf.len() {
@@ -183,8 +169,8 @@ pub fn parse_response(buf: [u8]) -> DnsAnswer fails { std.Malformed } {
         if rdata + rdlen > buf.len() {
             fail std.Malformed { at: rdata }
         }
-        if rtype == RT_TXT && found == 0 {
-            found = 1
+        if rtype == RT_TXT {
+            let cur = Vec.new<u8>()
             let p: u64 = rdata
             let end: u64 = rdata + rdlen
             while p < end {
@@ -194,23 +180,57 @@ pub fn parse_response(buf: [u8]) -> DnsAnswer fails { std.Malformed } {
                     fail std.Malformed { at: p }
                 }
                 for i in 0..slen {
-                    txt.push(buf[p + i])
+                    cur.push(buf[p + i])
                 }
                 p = p + slen
             }
+            txts.push(cur)
         }
         at = rdata + rdlen
     }
-    DnsAnswer { id: id, rcode: rcode, tc: tc, answer_count: an, txt: txt }
+    if txts.len() > 0 {
+        let first = txts.get(0) ?? Vec.new()
+        for b in first.view_of() {
+            txt.push(b)
+        }
+    }
+    DnsAnswer { id: id, rcode: rcode, tc: tc, answer_count: an, txt: txt, txts: txts }
 }
 
 /// Builds a NOERROR response carrying `payload` split into TXT strings of at most
-/// `chunk` bytes (server side). `qname_wire` is the raw QNAME (labels + zero, no
-/// qtype/qclass); it is used verbatim for both the question and the answer name.
-pub fn build_txt_response(id: u16, qname_wire: [u8], payload: [u8], chunk: u64, tc: bool) -> std.bytes.Bytes {
-    let b = std.bytes.Bytes.with_capacity(12 + qname_wire.len() + payload.len() + 32)
+/// `chunk` (≤ 255) bytes (server side). `qname_wire` is the raw QNAME (labels +
+/// zero); the question carries it verbatim and the answer name is a compression
+/// pointer back to offset 12 — v1 repeated the full (up to 253-byte) name twice,
+/// wasting ~300 bytes of every reply and tripping TC truncation on small paths.
+///
+/// `edns_limit` bounds the total response size (min of our config and the query's
+/// advertised EDNS size is the caller's job). A payload that does not fit is
+/// TRUNCATED and the TC bit set — the client treats TC as "this resolver caps
+/// replies" and adapts instead of silently losing datagrams forever.
+pub fn build_txt_response(id: u16, qname_wire: [u8], payload: [u8], chunk: u64, tc: bool, edns_limit: u64) -> std.bytes.Bytes {
+    let chunk_eff = if chunk > 255 { 255u64 } else { chunk }
+    // Answer section: pointer(2) + type(2) + class(2) + ttl(4) + rdlen(2).
+    let overhead = 12 + qname_wire.len() + 4 + 2 + 10
+    let mut_len = payload.len()
+    let mut_tc = tc
+    if overhead >= edns_limit {
+        mut_len = 0
+        mut_tc = true
+    } else {
+        let allowed = edns_limit - overhead
+        if mut_len > allowed {
+            mut_len = allowed
+            mut_tc = true
+        }
+    }
+    if mut_len > 65000 {
+        mut_len = 65000
+        mut_tc = true
+    }
+    let strings = (mut_len + chunk_eff - 1) / chunk_eff
+    let b = std.bytes.Bytes.with_capacity(12 + qname_wire.len() + mut_len + 32)
     b.push_u16_be(id)
-    let flags: u64 = 0x8180 + (if tc { 0x0200 } else { 0 })
+    let flags: u64 = 0x8180 + (if mut_tc { 0x0200 } else { 0 })
     b.push_u16_be(flags.to_u16())
     b.push_u16_be(1) // qdcount
     b.push_u16_be(1) // ancount
@@ -219,16 +239,16 @@ pub fn build_txt_response(id: u16, qname_wire: [u8], payload: [u8], chunk: u64, 
     b.push_bytes(qname_wire)
     b.push_u16_be(RT_TXT)
     b.push_u16_be(CLASS_IN)
-    // Answer: same name, TXT/IN, ttl, rdlen, then the TXT strings.
-    b.push_bytes(qname_wire)
+    // Answer name: compression pointer to the question name at offset 12.
+    b.push_byte(0xC0)
+    b.push_byte(0x0C)
     b.push_u16_be(RT_TXT)
     b.push_u16_be(CLASS_IN)
     b.push_u32_be(1) // ttl
-    let strings = (payload.len() + chunk - 1) / chunk
-    b.push_u16_be((payload.len() + strings).to_u16())
-    for i in 0..payload.len() {
-        if i % chunk == 0 {
-            let seg = if payload.len() - i > chunk { chunk } else { payload.len() - i }
+    b.push_u16_be((mut_len + strings).to_u16())
+    for i in 0..mut_len {
+        if i % chunk_eff == 0 {
+            let seg = if mut_len - i > chunk_eff { chunk_eff } else { mut_len - i }
             b.push_byte(seg.to_u8())
         }
         b.push_byte(payload[i])
@@ -237,15 +257,21 @@ pub fn build_txt_response(id: u16, qname_wire: [u8], payload: [u8], chunk: u64, 
 }
 
 /// Builds an NXDOMAIN response for the given question (server side, looks normal).
+/// An empty question (qdcount=0 queries) gets a root name so the reply is always
+/// well-formed (v1 built qdcount=1 responses with no question at all).
 pub fn build_nxdomain(id: u16, question: [u8]) -> std.bytes.Bytes {
-    let b = std.bytes.Bytes.with_capacity(12 + question.len())
+    let b = std.bytes.Bytes.with_capacity(12 + question.len() + 1)
     b.push_u16_be(id)
     b.push_u16_be(0x8183) // QR+RD+RA, rcode 3
     b.push_u16_be(1)
     b.push_u16_be(0)
     b.push_u16_be(0)
     b.push_u16_be(0)
-    b.push_bytes(question)
+    if question.len() == 0 {
+        b.push_byte(0)
+    } else {
+        b.push_bytes(question)
+    }
     b
 }
 
@@ -279,12 +305,14 @@ test "query roundtrip and response parse" {
     let question = question_bytes(q.view_of())?
     assert question.len() == name.len() + 4
     let payload = [72u8, 101u8, 108u8, 108u8, 111u8]
-    let resp = build_txt_response(0x1234, name.view_of(), payload, 255, false)
-    assert resp.len() == 12 + name.len() + 4 + name.len() + 10 + 6
+    let resp = build_txt_response(0x1234, name.view_of(), payload, 255, false, 65535)
+    // v2: the answer name is a 2-byte compression pointer, not a full repeat.
+    assert resp.len() == 12 + name.len() + 4 + 2 + 10 + 6
     let ans = parse_response(resp.view_of())?
     assert ans.id == 0x1234
     assert ans.rcode == RCODE_NOERROR
     assert ans.txt == payload
+    assert ans.txts.len() == 1
 }
 
 test "parse handles compression pointer and multiple strings" {
@@ -355,11 +383,14 @@ test "truncated and malformed inputs fail cleanly" {
     assert r2
 }
 
-test "qname budget trims oversized payloads" {
+test "qname budget reports honestly (no silent trim)" {
+    // v2: an oversized payload is NEVER trimmed away — the caller validated the
+    // budget at startup (config.uplink_budget); push_qname just reports length.
     let name = std.bytes.Bytes.new()
     let big = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     let used = push_qname(mut name, "abcdefgh", big, "t.example.com", 120)
-    assert used <= 120
+    assert used == 9 + big.len() + ((big.len() + 62) / 63) + 14 + 1
+    // The payload survives verbatim: decode the labels back out.
     let rebuilt = std.bytes.Bytes.new()
     rebuilt.push_u16_be(0x0001)
     rebuilt.push_u16_be(0x0100)
@@ -372,6 +403,16 @@ test "qname budget trims oversized payloads" {
     rebuilt.push_u16_be(1)
     let question = question_bytes(rebuilt.view_of())?
     assert question.len() == name.len() + 4
+}
+
+test "tc truncation respects edns limit" {
+    let name = std.bytes.Bytes.new()
+    push_qname(mut name, "abcdefgh", "", "t.example.com", 252)
+    let payload = Vec.filled<u8>(2000, 65u8)
+    let resp = build_txt_response(7, name.view_of(), payload.view_of(), 255, false, 600)
+    let ans = parse_response(resp.view_of())?
+    assert ans.tc
+    assert ans.txt.len() < 2000
 }
 
 test "isolate question_bytes" {
@@ -390,7 +431,7 @@ test "isolate parse_response" {
         question.push(name.view_of()[i])
     }
     let payload = [65u8, 66u8]
-    let resp = build_txt_response(0x1234, name.view_of(), payload, 255, false)
+    let resp = build_txt_response(0x1234, name.view_of(), payload, 255, false, 65535)
     let ans = parse_response(resp.view_of())?
     assert ans.txt.len() == 2
 }
