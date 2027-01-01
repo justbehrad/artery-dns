@@ -1,0 +1,7 @@
+services:
+  artery:
+    build: .
+    restart: always
+    network_mode: host        # binds 53/udp + 53/tcp on the host
+    volumes:
+      - ./server.json:/etc/artery/server.json:ro
