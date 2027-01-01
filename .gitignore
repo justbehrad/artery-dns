@@ -1,7 +1,6 @@
 # Blood build/store artifacts
 *.k2
 .blood/
-package.lock
 # binaries
 artery
 artery.exe
