@@ -35,6 +35,8 @@ pub struct ServerConfig {
     pub compress: bool = false     // deflate DATA payloads when it saves bytes
     pub allow_targets: Vec<str> = Vec.new()      // egress filter (domain suffixes); empty = all
     pub blocked_targets: Vec<str> = Vec.new()    // egress deny list
+    pub admin_listen: str = ""     // loopback admin/control listener, e.g. "127.0.0.1:9053"; empty = off
+    pub control_token: str = ""    // shared admin token; required when admin_listen is set
     pub log_level: str = "info"    // quiet | error | info | debug
     pub verbose: bool = false      // legacy: implies "debug" behavior for stats
 }
@@ -66,6 +68,12 @@ pub struct ClientConfig {
     pub socks_user: str = ""       // optional SOCKS5 user/pass auth
     pub socks_pass: str = ""
     pub hud: bool = false          // live status line while running
+    pub rules_file: str = ""       // split-tunnel rules JSON (DOMAIN-SUFFIX/IP-CIDR → direct|tunnel); empty = tunnel everything
+    pub dns_listen: str = ""       // local DNS forwarder over the tunnel, e.g. "127.0.0.1:5353"; empty = off
+    pub history_file: str = ""     // resolvers.json written by `artery scan --save`; seeds balancer health
+    pub edns_pad: bool = false     // RFC 8467-style EDNS0 padding option on queries (stealth)
+    pub pacing: bool = true        // spread in-flight queries across the measured RTT (burst shaping)
+    pub lang: str = "en"           // CLI strings language: "en" | "fa"
     pub log_level: str = "info"    // quiet | error | info | debug
     pub verbose: bool = false      // legacy: implies "debug" behavior for stats
 }
@@ -312,6 +320,14 @@ pub fn validate_client(cfg: ClientConfig) -> Vec<str> {
     if parse_host_port(cfg.socks_listen.clone(), 1080) is .None {
         problems.push("bad socks_listen address: ${cfg.socks_listen}".clone())
     }
+    if cfg.dns_listen.len() > 0 {
+        if parse_host_port(cfg.dns_listen.clone(), 5353) is .None {
+            problems.push("bad dns_listen address: ${cfg.dns_listen}".clone())
+        }
+    }
+    if cfg.lang != "en" && cfg.lang != "fa" {
+        problems.push("lang must be \"en\" or \"fa\" (got ${cfg.lang})".clone())
+    }
     problems
 }
 
@@ -364,6 +380,34 @@ pub fn validate_server(cfg: ServerConfig) -> Vec<str> {
     if cfg.listen_tcp.len() > 0 {
         if parse_host_port(cfg.listen_tcp.clone(), 5353) is .None {
             problems.push("bad listen_tcp address: ${cfg.listen_tcp}".clone())
+        }
+    }
+    if cfg.admin_listen.len() > 0 {
+        let pair = parse_host_port(cfg.admin_listen.clone(), 9053)
+        let mut_loopback: bool = false
+        if pair is .Some(p) {
+            match p.0 {
+                .V4(v4) => {
+                    let o = v4.octets()
+                    mut_loopback = o[0] == 127u8
+                },
+                .V6(v6) => {
+                    let o = v6.octets()
+                    let mut_only_loopback: bool = true
+                    for i in 0..15 {
+                        if o[i] != 0u8 {
+                            mut_only_loopback = false
+                        }
+                    }
+                    mut_loopback = mut_only_loopback && o[15] == 1u8
+                },
+            }
+        }
+        if !mut_loopback {
+            problems.push("admin_listen must bind a loopback address (it can reconfigure the server): ${cfg.admin_listen}".clone())
+        }
+        if cfg.control_token.len() < 16 {
+            problems.push("control_token must be at least 16 chars when admin_listen is set (use `artery keygen` output as a token)".clone())
         }
     }
     problems

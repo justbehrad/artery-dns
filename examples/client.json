@@ -3,7 +3,12 @@
   "http_listen": "",
   "domain": "t.yourdomain.com",
   "psk": "REPLACE_WITH_output_of_artery_keygen",
-  "resolvers": ["1.1.1.1", "8.8.8.8", "9.9.9.9", "tcp://9.9.9.9:53"],
+  "resolvers": [
+    "1.1.1.1",
+    "8.8.8.8",
+    "9.9.9.9",
+    "tcp://9.9.9.9:53"
+  ],
   "mode": "failover",
   "mirror_k": 2,
   "query_payload": 110,
@@ -23,5 +28,11 @@
   "socks_user": "",
   "socks_pass": "",
   "hud": false,
-  "log_level": "info"
+  "log_level": "info",
+  "rules_file": "",
+  "dns_listen": "",
+  "history_file": "",
+  "edns_pad": false,
+  "pacing": true,
+  "lang": "en"
 }

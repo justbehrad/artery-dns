@@ -252,7 +252,7 @@ pub fn make_open_result(kind: u8, stream: u16, reason: u8) -> Datagram {
 
 pub fn open_result_stream(d: Datagram) -> u16 {
     if d.payload.len() >= 2 {
-        (read_u16(d.payload.view_of(), 0) catch { _ => 0 }).to_u16()
+        (read_u16(d.payload.view_of(), 0) catch { std.Malformed { .. } => 0 }).to_u16()
     } else {
         0
     }

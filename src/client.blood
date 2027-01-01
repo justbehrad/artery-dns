@@ -376,7 +376,10 @@ pub fn on_datagram(mut cl: Client, move d: artery.wire.Datagram) needs { std.sys
             return ()
         }
         ctrl_remember(mut cl, d.seq)
-        close_stream(mut cl, artery.wire.open_result_stream(d))
+        let sid = artery.wire.open_result_stream(d)
+        let reason = artery.wire.open_result_reason(d)
+        artery.log.info("stream ${sid} refused by server (reason ${reason}: 1 dial-fail 2 bad-target 3 unsupported 4 egress-blocked 5 stream-limit)")
+        close_stream(mut cl, sid)
         return ()
     }
     // Only DATA datagrams earn an immediate ACK; answering pure ACKs with more

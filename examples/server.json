@@ -4,7 +4,10 @@
   "domain": "t.yourdomain.com",
   "psk": "REPLACE_WITH_output_of_artery_keygen",
   "psks": [
-    { "name": "alice", "key": "REPLACE_WITH_output_of_artery_keygen" }
+    {
+      "name": "alice",
+      "key": "REPLACE_WITH_output_of_artery_keygen"
+    }
   ],
   "upstream": "direct",
   "max_sessions": 256,
@@ -19,5 +22,7 @@
   "compress": false,
   "allow_targets": [],
   "blocked_targets": [],
-  "log_level": "info"
+  "log_level": "info",
+  "admin_listen": "",
+  "control_token": ""
 }
