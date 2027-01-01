@@ -360,16 +360,7 @@ fn scan_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Ran
         std.sys.Stdio.eprintln(artery.i18n.t(lang, "scan.need_args"))
         return 1
     }
-    // TODO(integrator): branch a/transport-core lands
-    //   artery.scan.run_with_save(domain: str, psk_b64: str, resolvers: Vec<str>,
-    //                             timeout_ms: u64, csv: bool, save_path: str) -> u8
-    // — switch the call below to run_with_save(..., save_path) at merge and
-    // drop the "save.hint" notice. Until then --save is parsed and validated
-    // here, but results are only printed.
-    if save_path.len() > 0 {
-        std.sys.Stdio.eprintln(artery.i18n.t(lang, "save.hint"))
-    }
-    artery.scan.run(domain, psk, resolvers, timeout_ms, csv)?
+    artery.scan.run_with_save(domain, psk, resolvers, timeout_ms, csv, save_path)?
 }
 
 /// Quick self-test: probe every configured resolver end-to-end; exit 0 only if
