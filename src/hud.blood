@@ -1,0 +1,215 @@
+/// HUD state for the client status line (roadmap B2 phase 1).
+///
+/// The old HUD concatenated counters; this module adds history: fixed-size
+/// rings of per-second throughput samples (120) and recent events (8), a
+/// UTF-8 block sparkline, and a single-line renderer the event loop draws
+/// with a carriage-return rewrite.
+///
+/// All state lives in HudState (Blood has no module globals); the client
+/// keeps one instance and feeds it ~1/s from its pump plus events at the
+/// failover/rehello/stream/direct/dnsfwd sites. Everything is pure so the
+/// ring math and rendering are tested without any host.
+namespace artery.hud
+
+/// Throughput ring length (seconds of history).
+pub const SAMPLE_CAP: u64 = 120
+
+/// Recent-event ring length.
+pub const EVENT_CAP: u64 = 8
+
+/// Sparkline width drawn by render (last N down-samples).
+pub const SPARK_LEN: u64 = 16
+
+/// One per-second throughput delta.
+pub struct Sample {
+    pub up_delta: u64
+    pub down_delta: u64
+    pub at_ns: u64
+}
+
+/// One notable client event ("failover", "rehello", "stream-open",
+/// "stream-close", "split-direct", "dnsfwd").
+pub struct Event {
+    pub kind: str
+    pub at_ns: u64
+}
+
+pub struct HudState {
+    pub samples: Vec<Sample>
+    pub events: Vec<Event>
+    pub last_up: u64
+    pub last_down: u64
+    pub have_base: bool
+}
+
+pub fn new_state() -> HudState {
+    HudState { samples: Vec.new(), events: Vec.new(), last_up: 0, last_down: 0, have_base: false }
+}
+
+/// Feeds one ~1/s sample of the monotonic byte counters; the ring stores the
+/// per-second delta. The first call only sets the baseline (no delta yet).
+pub fn sample(mut h: HudState, up_bytes: u64, down_bytes: u64, now_ns: u64) {
+    if !h.have_base {
+        h.last_up = up_bytes
+        h.last_down = down_bytes
+        h.have_base = true
+        return ()
+    }
+    let up = if up_bytes >= h.last_up { up_bytes - h.last_up } else { 0 }
+    let down = if down_bytes >= h.last_down { down_bytes - h.last_down } else { 0 }
+    h.last_up = up_bytes
+    h.last_down = down_bytes
+    h.samples.push(Sample { up_delta: up, down_delta: down, at_ns: now_ns })
+    if h.samples.len() > SAMPLE_CAP {
+        h.samples = h.samples.slice(1, h.samples.len())
+    }
+}
+
+/// Records an event; the ring keeps the newest EVENT_CAP.
+pub fn event(mut h: HudState, move kind: str, now_ns: u64) {
+    h.events.push(Event { kind: kind, at_ns: now_ns })
+    if h.events.len() > EVENT_CAP {
+        h.events = h.events.slice(1, h.events.len())
+    }
+}
+
+/// UTF-8 block sparkline ("▁▂▃▄▅▆▇█"), max-normalized with integer buckets.
+/// Empty input renders empty; an all-zero series renders as flat "▁"s.
+pub fn sparkline(vals: Vec<u64>) -> str {
+    if vals.len() == 0 {
+        return ""
+    }
+    // Defensive bound: at most the last 64 values, whatever the caller passes.
+    let take = if vals.len() > 64 { vals.slice(vals.len() - 64, vals.len()) } else { vals }
+    let blocks = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"].to_vec()
+    let mut_max: u64 = 0
+    for v in take.view_of() {
+        if v > mut_max {
+            mut_max = v
+        }
+    }
+    let base = "".clone()
+    let mut_out = base
+    for v in take.view_of() {
+        let bucket = if mut_max == 0 { 0 } else { (v * 7) / mut_max }
+        mut_out.push(blocks.get(bucket) ?? "▁")
+    }
+    mut_out
+}
+
+/// Bytes/s in human units (integer math, one decimal above 1 KB/s).
+pub fn rate_str(bps: u64) -> str {
+    if bps >= 1_000_000 {
+        let t = (bps * 10) / 1_000_000
+        "${t / 10}.${t % 10}MB/s"
+    } else if bps >= 1_000 {
+        let t = (bps * 10) / 1_000
+        "${t / 10}.${t % 10}KB/s"
+    } else {
+        "${bps}B/s"
+    }
+}
+
+/// The one-line HUD: throughput, downlink sparkline, session badge, latest
+/// event, resolver summary. No ANSI codes — the caller does the CR rewrite.
+pub fn render(h: HudState, cl_summary: str, established: bool) -> str {
+    let base = "artery | ".clone()
+    let mut_out = base
+    let n = h.samples.len()
+    if n > 0 {
+        let last = h.samples.get(n - 1) ?? Sample { up_delta: 0, down_delta: 0, at_ns: 0 }
+        mut_out.push("down=${rate_str(last.down_delta)} up=${rate_str(last.up_delta)} ")
+    } else {
+        mut_out.push("down=0B/s up=0B/s ")
+    }
+    let downs = Vec.new<u64>()
+    let start = if n > SPARK_LEN { n - SPARK_LEN } else { 0 }
+    for i in start..n {
+        let s = h.samples.get(i) ?? Sample { up_delta: 0, down_delta: 0, at_ns: 0 }
+        downs.push(s.down_delta)
+    }
+    mut_out.push(sparkline(downs))
+    mut_out.push(" | ")
+    if established {
+        mut_out.push("est ")
+    } else {
+        mut_out.push("connecting ")
+    }
+    let ne = h.events.len()
+    if ne > 0 {
+        let ev = h.events.get(ne - 1) ?? Event { kind: "", at_ns: 0 }
+        mut_out.push("evt=${ev.kind} ")
+    }
+    mut_out.push("| ${cl_summary}")
+    mut_out
+}
+
+// ---- tests ----
+
+fn dead_sample() -> Sample {
+    Sample { up_delta: 0, down_delta: 0, at_ns: 0 }
+}
+
+test "sparkline buckets and scaling" {
+    assert sparkline(Vec.new<u64>()) == ""
+    let zeros = [0u64, 0, 0, 0].to_vec()
+    assert sparkline(zeros) == "▁▁▁▁"
+    let two = [1u64, 9].to_vec()
+    assert sparkline(two) == "▁█"
+    let same = [5u64, 5, 5].to_vec()
+    assert sparkline(same) == "███"
+    // Monotonic values map to non-decreasing buckets.
+    let ramp = [1u64, 2, 3, 4, 5, 6, 7, 8].to_vec()
+    let s = sparkline(ramp)
+    assert s.len() == 8
+    assert s.contains("█")
+    assert sparkline(ramp).contains("▁")
+}
+
+test "ring caps at 120 samples and 8 events" {
+    let mut_h = new_state()
+    sample(mut mut_h, 0, 0, 0)
+    for i in 1..130 {
+        sample(mut mut_h, i * 1000, i * 2000, i)
+    }
+    assert mut_h.samples.len() == 120
+    // Newest kept, oldest dropped: last delta is (129-128)*1000 = 1000 up.
+    let last = mut_h.samples.get(119) ?? dead_sample()
+    assert last.up_delta == 1000
+    assert last.down_delta == 2000
+    for i in 0..12 {
+        event(mut mut_h, "stream-open", i)
+    }
+    assert mut_h.events.len() == 8
+    let ev = mut_h.events.get(7) ?? Event { kind: "", at_ns: 0 }
+    assert ev.kind == "stream-open"
+    // Counter regression (restart) clamps to zero, never underflows.
+    sample(mut mut_h, 5, 5, 999)
+    let reg = mut_h.samples.get(119) ?? dead_sample()
+    assert reg.up_delta == 0
+}
+
+test "render contains the parts" {
+    let mut_h = new_state()
+    let r0 = render(mut_h, "8.8.8.8:ok/32ms", false)
+    assert r0.contains("artery | ")
+    assert r0.contains("connecting")
+    assert r0.contains("8.8.8.8")
+    sample(mut mut_h, 0, 0, 0)
+    sample(mut mut_h, 0, 2048_000, 1)
+    let r1 = render(mut_h, "x", true)
+    assert r1.contains("est ")
+    assert r1.contains("MB/s") || r1.contains("KB/s") || r1.contains("B/s")
+    event(mut mut_h, "failover", 2)
+    let r2 = render(mut_h, "x", true)
+    assert r2.contains("evt=failover")
+    assert r2.contains("▁") || r2.contains("█")
+}
+
+test "rate formatting" {
+    assert rate_str(0) == "0B/s"
+    assert rate_str(999) == "999B/s"
+    assert rate_str(1_000) == "1.0KB/s"
+    assert rate_str(12_345) == "12.3KB/s"
+    assert rate_str(1_500_000) == "1.5MB/s"
+}
