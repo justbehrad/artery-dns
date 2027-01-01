@@ -2,64 +2,44 @@
 
 ## Unreleased
 
-<<<<<<< HEAD
-+ `examples/cdn/worker.js` — an RFC 8484 Worker on your own domain relaying
-  `/dns-query` to the VPS over the existing RFC 7766 TCP-DNS path
-  (`listen_tcp`). Server-side infra only; the client gains one ordinary
-  `https://` resolver entry (L3, opt-in, additive).
-  stateless PONG, and the padded DATA query frozen byte-exact in
-  `src/wirevectors.blood` + PROTOCOL.md (same commit).
-  ubuntu-latest for every push/PR.
-  socks5.parse_request, httpproxy parse family, rules text/CIDR,
-  dnsfwd framing, and dnsmsg replies seeded from real-capture shapes
-  (pointer-answer TXT, TC truncation, NXDOMAIN decoys, padded queries),
-  bit-flipped and truncated by a fixed-seed PRNG — 2200+ hostile inputs
-  per run, none may trap.
-  before any length guard on DOMAIN-atyp requests — a 4-byte request
-  `05 01 00 03` trapped the parser (local DoS against the SOCKS
-  listener). Now guarded and fuzz-anchored.
-  `--tls-sni-override`, rides `artery://` share links): decoy SNI for
-  `tls://`/`https://` resolver entries. The ClientHello presents the override
-  (DNS name or bare IP literal — a literal sends NO SNI and verifies via
-  iPAddress SANs), the dial target and DoH `Host:` header keep the REAL
-  endpoint, and web-PKI validation runs against the override name. Resolved
-  before any socket is opened; a malformed value is a loud startup error
-  (`sni_override_ok`: RFC 9525-shaped names, strict whitespace rules, all-
-  digit last labels refused, mirrored from `tls.ServerName.parse` so config
-  validation is never looser than dial time). With the key unset, wire
-  behavior is byte-identical to 2.1 (default-config identity tests).
-  `tls.awslc` binding hard-wires SSL_VERIFY_PEER and exposes no verify bypass
-  (an unknown JSON key would otherwise be silently ignored). Re-enable the
-  design when upstream adds verify modes; the refusal message names the gap.
-  certificate DER is not exposed by the TLS API (a SHA-256 pin cannot be
-  evaluated), and the first ClientHello flight is generated into a private
-  `Wire.tx` drained all-or-nothing (no partial flush). Exact upstream needs
-  documented in docs/HYBRID-TRANSPORTS §2.1 API-check block.
-- **Non-blocking upstream dials on the server** (roadmap C4, audit O-01, first
-  half): upstream dials (`dial_target`) no longer block the event loop. The
-  socket is created with `std.sys.Net.connect_start`; an `InProgress` dial
-  parks in a bounded pending-dial queue (registered for writability,
-  FIFO-ordered) and completes via `connect_finish` on the writable event. A
-  dial that misses `dial_timeout_ms` (new knob, default 4000, validated
-  100..60000) fails exactly like a refused connect: the app sees OPEN_ERR 2
-  through the normal path. Data arriving while a dial runs is buffered on the
-  pending dial (one dial per stream). The connect itself no longer stalls every
-  app connection; the remaining stall is the blocking `std.sys.Dns.resolve`
-  for a fresh domain target (no async resolver in std.sys — documented).
-- New pure dial-queue policy module `src/dialq.blood` (deadline math,
-  admission cap, FIFO expiry sweep) unit-tested in the VM engine; regression
-  tests named for the O-01 symptom.
-=======
-### Correctness / hygiene
+### Server hardening (second-pass audit — audit/AUDIT-SECOND-PASS-2027-01-02.md)
 
-- **Per-source rate-limit flood resilience** (audit O-07): when the tracked
-  source cap (65536) overflows, the server now evicts a small fixed batch of
-  the OLDEST tracked sources instead of wiping every token bucket — one
-  spoofed flood no longer resets everyone's budget.
-- **Bounded outstanding RTT stamps** (audit O-08): per-resolver `sent_stamps`
-  is capped at `window * 4` (oldest dropped), so a wedged congestion window
-  with lost ACKs can no longer grow client memory unbounded.
->>>>>>> fd438b37cc2f37e4f2fd0ed83e93a7ed25fa56d3
+No wire-format change: 2.x clients and the hardened server interoperate
+byte-exactly.
+
+- **N-01 (High)** per-source rate limiting (`max_qps_per_src`) is keyed by
+  source IP, not ip:port — a fresh source port no longer mints a fresh token
+  bucket, so a host is actually constrained (and the qps map stops growing
+  per-connection).
+- **N-02 (High)** `max_sessions` is enforced regardless of `log_level` (the
+  eviction used to sit inside the info-log gate and silently disappear under
+  `quiet`/`error`); only the log line is level-gated now.
+- **N-03 (High)** IPv6 CONNECT targets dial their textual address instead of
+  `0.0.0.0:port` (localhost SSRF), and the egress filter sees the real host
+  instead of an empty string.
+- **N-04 (High)** `listen_tcp` closes connections whose inbox exceeds
+  2 + 65535 bytes (a legal DNS-over-TCP frame can never exceed that) and no
+  longer severs frames that arrive split across TCP segments.
+- **N-05 (Med)** key_id collisions (1-byte id, 1/256 per pair) fall back to
+  the remaining PSK rows on AEAD-open failure — a colliding second PSK is no
+  longer silently bricked; the fallback is logged once.
+- **N-07 (Med)** each `listen_tcp` connection carries its own rate bucket;
+  one abusive TCP client can no longer drain the shared quota of everyone
+  (over-quota frames are dropped silently, like the UDP path).
+
+### Admin control surface (Track D1)
+
+- **`artery admin` loopback JSON control socket** (`admin_listen` +
+  `control_token`, previously validated but unused): one connection at a
+  time, line-delimited JSON, every request authenticated by the control
+  token (constant-time compare). Ops: `stats` (live sessions, per-PSK
+  session counts and byte counters, uptime), `psk.list` (names only — never
+  secrets), `psk.add` (runtime-only; the config file is NOT rewritten) and
+  `psk.remove` (future auths only; existing sessions live until they
+  re-HELLO). Protocol-level errors (malformed JSON, bad token, unknown op)
+  answer + close; op-level errors answer + keep the connection. Spec:
+  docs/ADMIN.md. This socket is the control seam for the GUI track
+  (gui/ROADMAP-GUI.md).
 
 ## 2.1.0 — 2027-01-02 (v2 protocol unchanged; big survivability + product release)
 

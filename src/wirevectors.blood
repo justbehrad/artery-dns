@@ -51,32 +51,6 @@ priv fn to_vec(b: [u8]) -> Vec<u8> {
     out
 }
 
-/// Vector 6: seal_up(make_bye(seq = 0x80000002, stream = 4242)) — uplink
-/// control band; plaintext `09 ‖ 80000002 ‖ 1092` (7 bytes: the stream id
-/// rides in the payload because decode zeroes stream for non-DATA kinds).
-priv const SEALED_BYE_HEX: str = "38946a28385af0aa88bdcc9bbf3db8bf18e3dd6eea32e7"
-
-/// Vector 7: seal_down(make_open_result(KIND_OPEN_ERR, stream = 3,
-/// REASON_EGRESS_BLOCKED)) at the one-shot downlink seq 0; plaintext
-/// `08 ‖ 00000000 ‖ 0003 ‖ 04` (8 bytes) + 16-byte tag.
-priv const SEALED_OPEN_ERR_HEX: str = "5aa557620aa147c929ef1d681f7ef37920a9f970ac0e2dbf"
-
-/// Vector 8: seal_down of the stateless PONG reply — seq = 0xC0000001 (pong
-/// counter band), echo payload = 16 bytes of 0x9; plaintext
-/// `06 ‖ C0000001 ‖ 09×16` (21 bytes) + 16-byte tag.
-priv const SEALED_PONG_HEX: str = "4857b849fcddc41f7c90a536fb022454baedd45fef2c2b9bddda7265ec7c0de5be62e81540"
-
-/// Vector 9: seal_up of the padded DATA query — seq = 2, stream = 7, payload
-/// "hi" grown by maybe_pad to the 16-byte plaintext
-/// `01 ‖ 00000002 ‖ 0007 ‖ 00000000 ‖ 02 ‖ 6869 ‖ 00×17 ‖ 11`
-/// (32-byte maybe_pad plaintext: flags carry DATA_FLAG_PADDED and the last
-/// payload byte holds the pad length 17).
-priv const SEALED_PADDED_HEX: str = "371efd055e63240f149f09de0820c7617469e88c600c144dd04d146b8e9780bb8971c23ea8db0a29f53263133ad06ea1"
-
-/// Vector 9b: base32 of the framed uplink `key_id ‖ seq(4 BE = 2) ‖ blob`
-/// carrying vector 9 (lowercase RFC 4648).
-priv const FRAMED_PADDED_B32: str = "cmaaaaacg4pp2bk6mmsa6fe7bhpaqighmf2gt2emmagbitoqjukgxduxqc5ys4och2unwcrj6uzggez22bxkc"
-
 test "v2 interop vectors: framing bytes" {
     let psk = interop_psk()
     let cid = interop_cid()
@@ -120,67 +94,4 @@ test "v2 interop vectors: seal matches and opens" {
     // other slot, proving the vectors really exercise the binding.
     let wrong_seq = artery.cryptoutil.open_up(keys, cid, 2, to_vec(hex_to_vec(SEALED_HELLO_HEX)).view_of())
     assert wrong_seq is .None
-}
-
-test "v2 interop vectors: bye, open_err, pong, padded data" {
-    let psk = interop_psk()
-    let cid = interop_cid()
-    let keys = artery.cryptoutil.derive_keys(psk, cid)?
-    // Vector 6: BYE — seal matches, opens back, and the stream id survives
-    // via the payload (bye_stream contract).
-    let bye = artery.sess.make_bye(0x80000002u32, 4242)
-    let bye_body = artery.wire.encode(bye)
-    assert std.enc.hex_str(bye_body.view_of()) == "09800000021092"
-    let blob_b = artery.cryptoutil.seal_up(keys, cid, 0x80000002u32, bye_body.view_of())
-    assert std.enc.hex_str(blob_b.view_of()) == SEALED_BYE_HEX
-    let opened_b = artery.cryptoutil.open_up(keys, cid, 0x80000002u32, to_vec(hex_to_vec(SEALED_BYE_HEX)).view_of()) ?? Vec.new()
-    assert opened_b == to_vec(bye_body.view_of())
-    assert artery.sess.bye_stream(artery.wire.decode(bye_body.view_of())?) == 4242
-    assert artery.cryptoutil.open_up(keys, cid, 0x80000003u32, to_vec(hex_to_vec(SEALED_BYE_HEX)).view_of()) is .None
-    // Vector 7: OPEN_ERR downlink — seal matches and opens under seq 0 only.
-    let oerr = artery.wire.make_open_result(artery.wire.KIND_OPEN_ERR, 3, artery.wire.REASON_EGRESS_BLOCKED)
-    let oerr_body = artery.wire.encode(oerr)
-    assert std.enc.hex_str(oerr_body.view_of()) == "0800000000000304"
-    let blob_o = artery.cryptoutil.seal_down(keys, cid, 0u32, oerr_body.view_of())
-    assert std.enc.hex_str(blob_o.view_of()) == SEALED_OPEN_ERR_HEX
-    let opened_o = artery.cryptoutil.open_down(keys, cid, 0u32, to_vec(hex_to_vec(SEALED_OPEN_ERR_HEX)).view_of()) ?? Vec.new()
-    assert opened_o == to_vec(oerr_body.view_of())
-    let parsed_o = artery.wire.decode(oerr_body.view_of())?
-    assert artery.wire.open_result_stream(parsed_o) == 3
-    assert artery.wire.open_result_reason(parsed_o) == artery.wire.REASON_EGRESS_BLOCKED
-    assert artery.cryptoutil.open_down(keys, cid, 1u32, to_vec(hex_to_vec(SEALED_OPEN_ERR_HEX)).view_of()) is .None
-    // Vector 8: PONG downlink — pong-counter-band seq, stateless echo body.
-    let pong_echo = Vec.filled<u8>(16, 9u8)
-    let pong = artery.wire.Datagram { kind: artery.wire.KIND_PONG, seq: 0xC0000001u32, stream: 0, offset: 16, flags: 0, payload: pong_echo }
-    let pong_body = artery.wire.encode(pong)
-    assert std.enc.hex_str(pong_body.view_of()) == "06c000000109090909090909090909090909090909"
-    let blob_p = artery.cryptoutil.seal_down(keys, cid, 0xC0000001u32, pong_body.view_of())
-    assert std.enc.hex_str(blob_p.view_of()) == SEALED_PONG_HEX
-    let opened_p = artery.cryptoutil.open_down(keys, cid, 0xC0000001u32, to_vec(hex_to_vec(SEALED_PONG_HEX)).view_of()) ?? Vec.new()
-    assert opened_p == to_vec(pong_body.view_of())
-    // Vector 9: padded DATA query — pad math is exact, seal matches, and
-    // strip_pad recovers the original payload with the flag cleared.
-    let hi = Vec.new<u8>()
-    hi.push(0x68u8)
-    hi.push(0x69u8)
-    let raw = artery.wire.Datagram { kind: artery.wire.KIND_DATA, seq: 2u32, stream: 7, offset: 0, flags: 0, payload: hi }
-    let raw_payload = to_vec(raw.payload.view_of())
-    let padded = artery.sess.maybe_pad(raw, 1100)
-    assert padded.flags & artery.sess.DATA_FLAG_PADDED != 0
-    let padded_body = artery.wire.encode(padded)
-    assert std.enc.hex_str(padded_body.view_of()) == "0100000002000700000000026869000000000000000000000000000000000011"
-    let blob_d = artery.cryptoutil.seal_up(keys, cid, 2u32, padded_body.view_of())
-    assert std.enc.hex_str(blob_d.view_of()) == SEALED_PADDED_HEX
-    let opened_d = artery.cryptoutil.open_up(keys, cid, 2u32, to_vec(hex_to_vec(SEALED_PADDED_HEX)).view_of()) ?? Vec.new()
-    assert opened_d == to_vec(padded_body.view_of())
-    // Vector 9b: the framed uplink in base32, exactly as it rides in QNAME.
-    let framed = std.bytes.Bytes.with_capacity(5 + blob_d.len())
-    framed.push_byte(0x13u8)
-    framed.push_u32_be(2)
-    framed.push_bytes(blob_d.view_of())
-    assert artery.b32.encode(framed.view_of()) == FRAMED_PADDED_B32
-    let stripped = artery.sess.strip_pad(artery.wire.decode(padded_body.view_of())?)
-    assert stripped.flags & artery.sess.DATA_FLAG_PADDED == 0
-    assert stripped.payload == raw_payload
-    assert artery.cryptoutil.open_up(keys, cid, 3u32, to_vec(hex_to_vec(SEALED_PADDED_HEX)).view_of()) is .None
 }

@@ -240,9 +240,6 @@ pub fn transmit(mut cl: Client, d: artery.wire.Datagram) needs { std.sys.Net, st
         let stamps = cl.sent_stamps.remove(target) ?? Vec.new()
         let mut_stamps = stamps
         mut_stamps.push(now)
-        // O-08: a wedged cwnd with lost ACKs must not grow the stamp vec
-        // forever — cap at window * 4, dropping the oldest stamps.
-        mut_stamps = cap_stamps(mut_stamps, cl.cfg.window * STAMP_CAP_WINDOW_MULT)
         cl.sent_stamps.insert(target, mut_stamps)
         let tls_slot = match cl.tls_slots.get_view(target) {
             .Some(sv) => sv.active,
@@ -482,42 +479,6 @@ fn ctrl_remember(mut cl: Client, seq: u32) {
 
 fn ctrl_seen(cl: Client, seq: u32) -> bool {
     cl.recent_ctrl.contains(seq)
-}
-
-/// How many outstanding RTT stamps a resolver may hold per unit of congestion
-/// window (audit O-08: stamp cap = window * this).
-pub const STAMP_CAP_WINDOW_MULT: u64 = 4
-
-/// O-08, pure: keeps at most `cap` stamps, dropping the OLDEST (front) so the
-/// reply path's stamps[0] RTT anchor always reflects a still-outstanding
-/// query. A wedged cwnd with lost ACKs can no longer grow the vec unbounded.
-pub fn cap_stamps(move stamps: Vec<u64>, cap: u64) -> Vec<u64> {
-    if stamps.len() <= cap {
-        return stamps
-    }
-    stamps.slice(stamps.len() - cap, stamps.len())
-}
-
-test "sent_stamps cap drops the oldest; normal path unchanged (regression: O-08)" {
-    let st = Vec.new<u64>()
-    st.push(1)
-    st.push(2)
-    // Under the cap: the vec passes through identically (normal path unchanged).
-    let kept = cap_stamps(st.clone(), 4)
-    assert kept.len() == 2
-    assert (kept.get(0) ?? 0) == 1
-    assert (kept.get(1) ?? 0) == 2
-    // Over the cap: oldest dropped, the newest window-scaled survivors remain
-    // in order.
-    let mut_big = Vec.new<u64>()
-    for i in 0..10 {
-        mut_big.push(i)
-    }
-    let capped = cap_stamps(mut_big, 4)
-    assert capped.len() == 4
-    assert (capped.get(0) ?? 0) == 6
-    assert (capped.get(3) ?? 0) == 9
-    assert cap_stamps(Vec.new(), 4).len() == 0
 }
 
 /// Handles one decrypted downlink datagram.

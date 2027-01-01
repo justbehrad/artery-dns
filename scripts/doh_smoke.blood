@@ -16,7 +16,7 @@
 /// Exit 0 = both transports worked end-to-end.
 namespace artery_doh_smoke
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError, tls.Error, std.Malformed, tls.io.HandshakeError } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError, tls.Error, std.Malformed, tls.io.HandshakeError } {
     provide { tls.awslc.Sys, tls.awslc.Live } {
         let now = std.time.Timestamp { ns: std.time.wall_ns() }
         let now_ms = std.time.wall_ns().to_u64() / 1_000_000
