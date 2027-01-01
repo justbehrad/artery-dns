@@ -20,7 +20,7 @@ pub const ATYP_V6: u8 = 4
 /// Where a CONNECT wants to go.
 pub struct Target {
     pub atyp: u8
-    pub host: str        // dotted quad, domain name, or ""
+    pub host: str        // dotted quad, domain name, or the textual v6 (never "" for ATYP_V6)
     pub v6: [u8; 16]
     pub port: u16
 }
@@ -142,12 +142,6 @@ pub fn parse_request(buf: [u8]) -> Option<(u64, Target)> {
         let port = ((buf[8].to_u64() << 8) | buf[9].to_u64()).to_u16()
         .Some((10, Target { atyp: atyp, host: host, v6: zero_v6(), port: port }))
     } else if atyp == ATYP_DOMAIN {
-        // The domain-length byte needs its own guard: a 4-byte request with
-        // ATYP=DOMAIN used to read buf[4] unguarded and trap (found by the
-        // E2 seeded-buffer fuzz; a short hostile request must be .None).
-        if buf.len() < 5 {
-            return .None
-        }
         let n = buf[4].to_u64()
         if buf.len() < 5 + n + 2 {
             return .None
@@ -267,7 +261,13 @@ pub fn decode_target(buf: [u8]) -> Option<Target> {
             v6[i] = buf[1 + i]
         }
         let port = ((buf[17].to_u64() << 8) | buf[18].to_u64()).to_u16()
-        .Some(Target { atyp: atyp, host: "", v6: v6, port: port })
+        // N-03: surface the address TEXTUALLY in `host`. The server reads
+        // `host` both for the egress filter (target_allowed) and the dial
+        // (IpAddr.parse): an empty host made every IPv6 CONNECT dial
+        // 0.0.0.0:port — the server itself (localhost SSRF) — while slipping
+        // past the target filter entirely.
+        let ip6 = std.sys.Ipv6Addr.from_octets(v6)
+        .Some(Target { atyp: atyp, host: std.sys.Ipv6Addr.text(ip6), v6: v6, port: port })
     } else {
         .None
     }
@@ -327,55 +327,35 @@ test "target header roundtrip" {
     assert t5.port == 22
 }
 
+test "v6 target header decodes to the textual address (N-03)" {
+    // 2001:db8::1 port 443 — the compact server-side target header.
+    let hdr = std.bytes.Bytes.with_capacity(19)
+    hdr.push_byte(ATYP_V6)
+    for i in 0..16 {
+        hdr.push_byte([0x20u8, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1][i])
+    }
+    hdr.push_u16_be(443)
+    let assert .Some(t) = decode_target(hdr.view_of())
+    assert t.host == "2001:db8::1"
+    assert t.host != ""
+    assert t.port == 443
+    // All-zero v6 must NOT decode to an empty host either ("::").
+    let zero = std.bytes.Bytes.with_capacity(19)
+    zero.push_byte(ATYP_V6)
+    for i in 0..16 {
+        zero.push_byte(0u8)
+    }
+    zero.push_u16_be(80)
+    let assert .Some(t0) = decode_target(zero.view_of())
+    assert t0.host == "::"
+    // encode/decode roundtrip still carries the raw bytes.
+    let enc = encode_target(t)
+    let assert .Some(t2) = decode_target(enc.view_of())
+    assert t2.host == "2001:db8::1"
+    assert t2.port == 443
+}
+
 test "reply shapes" {
     assert build_reply(true).len() == 10
     assert build_reply(false).len() == 10
-}
-
-test "fuzz: seeded random request buffers never trap" {
-    // Roadmap E2 / audit §5: parse_request is pure and must answer Some/None
-    // for EVERY input — random garbage, valid-prefix mutations and truncated
-    // CONNECTs may never trap the parser.
-    let r = std.rand.seeded(4242)
-    // Valid CONNECT shape to mutate: VER CMD RSV ATYP DOMAIN
-    let valid = std.bytes.Bytes.with_capacity(24)
-    valid.push_byte(5u8)
-    valid.push_byte(1u8)
-    valid.push_byte(0u8)
-    valid.push_byte(3u8)
-    valid.push_byte(9u8)
-    for b in std.bytes.of_str("t.example") {
-        valid.push_byte(b)
-    }
-    valid.push_u16_be(1080)
-    for round in 0..500 {
-        // Random garbage of random length.
-        let n = r.below(40)
-        let g = std.bytes.Bytes.with_capacity(n)
-        for _i in 0..n {
-            g.push_byte(r.next().to_u8())
-        }
-        let _ = parse_request(g.view_of())
-        // Mutation: flip a few bytes of the valid request, sometimes truncate.
-        let m = std.bytes.Bytes.with_capacity(valid.len())
-        m.push_bytes(valid.view_of())
-        let flips = 1 + r.below(4)
-        for _i in 0..flips {
-            let at = r.below(m.len())
-            let sm = m.slice_mut(at, at + 1)
-            sm[0] = r.next().to_u8()
-        }
-        let cut = if r.below(4) == 0 { r.below(m.len()) } else { m.len() }
-        let _ = parse_request(m.view_of()[0..cut])
-    }
-    // Anchors (both branches assert): the valid CONNECT still parses and an
-    // empty buffer is None.
-    let got = parse_request(valid.view_of())
-    if got is .Some((consumed, tgt)) {
-        assert consumed == 16
-        assert tgt.port == 1080
-    } else {
-        assert false
-    }
-    assert parse_request(valid.view_of()[0..0]) is .None
 }

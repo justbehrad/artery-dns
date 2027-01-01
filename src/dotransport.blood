@@ -150,22 +150,6 @@ priv fn split_authority(authority: str, default_port: u16) -> Option<(str, u16)>
     .None
 }
 
-/// Picks the name the TLS handshake presents and verifies against (C2,
-/// docs/HYBRID-TRANSPORTS §2.1): the `tls_sni_override` when set (the user's
-/// explicit choice — a permitted-looking DNS name or a bare IP literal), else
-/// the endpoint host (today's behavior, unchanged byte for byte). A
-/// whitespace-padded override is .None so a malformed value can never
-/// silently dial under a name the user did not configure. Pure; unit-tested.
-pub fn effective_sni(ep_host: str, sni_override: str) -> Option<str> {
-    if sni_override.len() == 0 {
-        return .Some(ep_host.clone())
-    }
-    if sni_override != sni_override.trim() {
-        return .None
-    }
-    .Some(sni_override.clone())
-}
-
 /// Resolves an endpoint host to its first A/AAAA record via the system
 /// resolver. Startup-only (blocking); runtime code must never call this.
 pub fn resolve_endpoint_host(host: str) -> Option<std.sys.IpAddr> needs { std.sys.Dns } {
@@ -624,34 +608,6 @@ priv fn tls_open(mut cl: artery.client.Client, idx: u64, q: [u8], now_ms: u64) n
         return ()
     }
     let ep = slot_got.ep
-    // C2 SNI override (HYBRID-TRANSPORTS §2.1): read once, off when empty.
-    // The override name is resolved BEFORE any socket is opened, so a
-    // malformed value strikes the resolver and returns without touching the
-    // network; with no override everything below is byte-identical to 2.1.
-    let sni_override = cl.cfg.tls_sni_override.clone()
-    let over_name: Option<tls.ServerName> = if sni_override.len() > 0 {
-        let picked = match effective_sni(ep.host, sni_override) {
-            .Some(v) => v,
-            .None => {
-                artery.balancer.on_timeout(mut cl.bal, idx, artery.client.now_ns())
-                return ()
-            },
-        }
-        let parsed: Option<tls.ServerName> = try {
-            Option.Some(tls.ServerName.parse(picked)?)
-        } catch {
-            tls.BadServerName { .. } => Option.None
-        }
-        match parsed {
-            .Some(v) => Option.Some(v),
-            .None => {
-                artery.balancer.on_timeout(mut cl.bal, idx, artery.client.now_ns())
-                return ()
-            },
-        }
-    } else {
-        Option.None
-    }
     let addr = cl.resolver_addrs.get(idx) catch { std.NotFound {} => dead_addr() }
     let got: Option<std.os.Fd> = try {
         Option.Some(std.sys.Net.connect(addr, Option.None)?)
@@ -680,32 +636,27 @@ priv fn tls_open(mut cl: artery.client.Client, idx: u64, q: [u8], now_ms: u64) n
     }
     let req = build_request(ep, q)
     // RFC 9525: an IP literal must match via iPAddress SANs, never be sent as
-    // a Dns SNI (AWS-LC rejects an IP in the Dns variant outright). The C2
-    // override replaces the name wholesale when set (already resolved above);
-    // the DoH Host header still names the REAL endpoint (§2.1).
+    // a Dns SNI (AWS-LC rejects an IP in the Dns variant outright).
     let parsed_ip: Option<std.sys.IpAddr> = try {
         Option.Some(std.sys.IpAddr.parse(ep.host.clone())?)
     } catch {
         std.Malformed { .. } => Option.None
     }
-    let name = match over_name {
-        .Some(v) => v,
-        .None => match parsed_ip {
-            .Some(ip) => match ip {
-                .V4(v4) => {
-                    let o = v4.octets()
-                    let u32be = ((o[0].to_u64() << 24) | (o[1].to_u64() << 16) | (o[2].to_u64() << 8) | o[3].to_u64()).to_u32()
-                    tls.ServerName.Ip4 { addr: u32be }
-                },
-                .V6(v6) => {
-                    let o = v6.octets()
-                    let hi = (o[0].to_u64() << 56) | (o[1].to_u64() << 48) | (o[2].to_u64() << 40) | (o[3].to_u64() << 32) | (o[4].to_u64() << 24) | (o[5].to_u64() << 16) | (o[6].to_u64() << 8) | o[7].to_u64()
-                    let lo = (o[8].to_u64() << 56) | (o[9].to_u64() << 48) | (o[10].to_u64() << 40) | (o[11].to_u64() << 32) | (o[12].to_u64() << 24) | (o[13].to_u64() << 16) | (o[14].to_u64() << 8) | o[15].to_u64()
-                    tls.ServerName.Ip6 { hi: hi, lo: lo }
-                },
+    let name = match parsed_ip {
+        .Some(ip) => match ip {
+            .V4(v4) => {
+                let o = v4.octets()
+                let u32be = ((o[0].to_u64() << 24) | (o[1].to_u64() << 16) | (o[2].to_u64() << 8) | o[3].to_u64()).to_u32()
+                tls.ServerName.Ip4 { addr: u32be }
             },
-            .None => tls.ServerName.Dns(ep.host.clone()),
+            .V6(v6) => {
+                let o = v6.octets()
+                let hi = (o[0].to_u64() << 56) | (o[1].to_u64() << 48) | (o[2].to_u64() << 40) | (o[3].to_u64() << 32) | (o[4].to_u64() << 24) | (o[5].to_u64() << 16) | (o[6].to_u64() << 8) | o[7].to_u64()
+                let lo = (o[8].to_u64() << 56) | (o[9].to_u64() << 48) | (o[10].to_u64() << 40) | (o[11].to_u64() << 32) | (o[12].to_u64() << 24) | (o[13].to_u64() << 16) | (o[14].to_u64() << 8) | o[15].to_u64()
+                tls.ServerName.Ip6 { hi: hi, lo: lo }
+            },
         },
+        .None => tls.ServerName.Dns(ep.host.clone()),
     }
     let cfg = tls.ClientConfig {
         server_name: name,
@@ -1168,63 +1119,8 @@ test "extract_dns_message validation" {
     assert extract_dns_message(big.view_of()) is .None
 }
 
-test "effective sni selection" {
-    // C2: no override -> the endpoint host (today's behavior, byte-identical).
-    assert (effective_sni("cloudflare-dns.com", "") ?? "") == "cloudflare-dns.com"
-    assert (effective_sni("1.1.1.1", "") ?? "") == "1.1.1.1"
-    assert (effective_sni("[2606:4700:4700::1111]", "") ?? "") == "[2606:4700:4700::1111]"
-    // Override set -> the override wins verbatim (user's explicit choice,
-    // including on IP-literal endpoints — audit A-08's Ip4/Ip6 path is for
-    // the default only).
-    assert (effective_sni("1.1.1.1", "permitted.example.com") ?? "") == "permitted.example.com"
-    assert (effective_sni("dns.google", "permitted.example.com") ?? "") == "permitted.example.com"
-    // Whitespace-padded overrides never dial a name the user did not set.
-    assert effective_sni("dns.google", " permitted.example.com") is .None
-    assert effective_sni("dns.google", "permitted.example.com ") is .None
-}
-
-test "override builds a valid ServerName" {
-    // The exact construction tls_open performs for an override: DNS names
-    // ride ServerName.Dns, IP literals the iPAddress variants — anything the
-    // validator accepts must parse here (RFC 9525 §6.1).
-    let dns = tls.ServerName.parse("permitted.example.com") catch { tls.BadServerName {} => tls.ServerName.Ip4 { addr: 0 } }
-    match dns {
-        tls.ServerName.Dns { name } => assert name == "permitted.example.com",
-        _ => assert false,
-    }
-    let v4 = tls.ServerName.parse("1.2.3.4") catch { tls.BadServerName {} => tls.ServerName.Ip4 { addr: 0 } }
-    match v4 {
-        tls.ServerName.Ip4 { addr } => assert addr != 0,
-        _ => assert false,
-    }
-    let refused = try {
-        let _ = tls.ServerName.parse("192.0.2")?
-        false
-    } catch {
-        tls.BadServerName {} => true
-    }
-    assert refused
-}
-
-test "default config keeps request bytes identical (C2 identity)" {
-    // HYBRID-TRANSPORTS §6.1: with none of the new keys set, today's wire
-    // encoding is untouched — build_request has no override parameter at all
-    // (Host stays the REAL endpoint even when an override is configured), and
-    // the empty override selects the endpoint host for SNI.
+test "build_request shapes" {
     let doh = parse_endpoint("https://cloudflare-dns.com/dns-query") ?? dead_endpoint()
-    let q = [1u8, 2, 3]
-    let req = build_request(doh, q)
-    let text = req.to_str() catch { std.Malformed { .. } => "" }
-    assert text.contains("Host: cloudflare-dns.com\r\n")
-    assert text.starts_with("GET /dns-query?dns=")
-    assert (effective_sni(doh.host, "") ?? "") == doh.host
-    let dot = parse_endpoint("tls://9.9.9.9") ?? dead_endpoint()
-    let framed = build_request(dot, q)
-    assert framed.len() == 5
-    assert (effective_sni(dot.host, "") ?? "") == dot.host
-}
-
-test "build_request shapes" {    let doh = parse_endpoint("https://cloudflare-dns.com/dns-query") ?? dead_endpoint()
     let q = [1u8, 2, 3]
     let req = build_request(doh, q)
     let text = req.to_str() catch { std.Malformed { .. } => "" }

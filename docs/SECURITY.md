@@ -56,21 +56,6 @@
   observer. ECH is not available. See docs/DOH.md for the full threat-model
   discussion.
 
-- The C2 SNI knobs (docs/HYBRID-TRANSPORTS §2) trade one visibility for
-  another, and each states its risk: `tls_sni_override` replaces the
-  plaintext SNI with a decoy of your choosing — the on-path observer then
-  sees the DECOY domain instead of the resolver's, but you have chosen to
-  appear as that domain (a censor that blocks or actively probes it takes the
-  transport down with it), and certificate verification still runs against
-  the override name, so it only pairs with servers whose cert covers it.
-  `tls_insecure` does NOT exist functionally: the current `tls.awslc` binding
-  always enforces web-PKI verification, so the key is refused loudly at
-  startup — a future verify bypass, when upstream ships one, must repeat the
-  §2.1 warning (it trades availability for a MITM-shaped risk, though the
-  tunnel payload stays PSK-AEAD protected regardless). No `tls_pin` yet: the
-  TLS API does not expose the peer certificate, so a fingerprint pin cannot
-  be enforced (an empty roots store is a hard failure, never a skip).
-
 ## Reporting
 
 See SECURITY contact in the repository README / issue tracker. Please include

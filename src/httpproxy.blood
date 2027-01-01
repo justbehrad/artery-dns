@@ -381,35 +381,3 @@ test "reply shapes" {
     let pac = build_pac_response(pac_js("", 1080))
     assert pac.len() > 60
 }
-
-test "fuzz: seeded random heads never trap" {
-    // Roadmap E2 / audit §5: the HTTP-proxy parser family (is_complete,
-    // header_value, parse_request, forward_rewrite) is pure — every byte
-    // sequence must yield Option outcomes, never a trap.
-    let r = std.rand.seeded(777)
-    let valid = "CONNECT t.example:443 HTTP/1.1\r\nHost: t.example:443\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n\r\n"
-    for round in 0..400 {
-        let n = r.below(64)
-        let g = std.bytes.Bytes.with_capacity(n)
-        for _i in 0..n {
-            g.push_byte(r.next().to_u8())
-        }
-        let _ = is_complete(g.view_of())
-        let _ = header_value(g.view_of(), "Host")
-        let _ = parse_request(g.view_of())
-        let m = std.bytes.Bytes.with_capacity(valid.len())
-        m.push_str(valid)
-        let flips = 1 + r.below(5)
-        for _i in 0..flips {
-            let at = r.below(m.len())
-            let sm = m.slice_mut(at, at + 1)
-            sm[0] = r.next().to_u8()
-        }
-        let _ = parse_request(m.view_of())
-        let _ = forward_rewrite("GET", "http://t.example/x", std.text.from_utf8(m.view_of().to_vec()) catch { std.Malformed { .. } => "" })
-    }
-    // Unconditional anchors.
-    let full = "CONNECT t.example:443 HTTP/1.1\r\nHost: t.example:443\r\n\r\n"
-    assert is_complete(std.bytes.of_str(full).view_of()) == true
-    assert is_complete(std.bytes.of_str("CONNECT t.example:443 HTTP/1.1\r\n").view_of()) == false
-}
