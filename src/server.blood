@@ -1198,6 +1198,10 @@ fn close_stream_sess(mut sv: Server, mut sess: Sess, sid: u16) needs { std.sys.N
 /// Whether `host` matches a domain-suffix list entry (case-insensitive, on
 /// label boundaries: "example.com" matches "a.example.com" and "example.com"
 /// but not "notexample.com").
+/// Byte-safe on purpose: the host comes from the client's CONNECT target and
+/// may be arbitrary UTF-8 — slicing `h[len-s..]` for comparison can land
+/// inside a multi-byte codepoint and TRAP (authenticated remote DoS). Both
+/// `ends_with` and `byte()` are pure byte operations and never trap.
 fn suffix_match(host: str, suffix: str) -> bool {
     let h = to_lower(host)
     let s = to_lower(suffix)
@@ -1207,12 +1211,18 @@ fn suffix_match(host: str, suffix: str) -> bool {
     if h == s {
         return true
     }
-    if h.len() > s.len() + 1 {
-        let tail = h[h.len() - s.len()..h.len()]
-        let dot = h[h.len() - s.len() - 1..h.len() - s.len()]
-        return tail == s && dot == "."
-    }
-    false
+    h.len() > s.len() + 1 && h.ends_with(s) && h.byte(h.len() - s.len() - 1) == 46u8
+}
+
+test "suffix match is byte-safe on multibyte hosts" {
+    // Hostile client targets: UTF-8 hostnames whose suffix window would land
+    // inside a codepoint. Must return false, never trap.
+    assert !suffix_match("üüa", "aa")
+    assert !suffix_match("münchen", "chenx")
+    assert suffix_match("a.example.com", "example.com")
+    assert suffix_match("example.com", "example.com")
+    assert !suffix_match("notexample.com", "example.com")
+    assert !suffix_match("ab", "example.com")
 }
 
 /// Server egress filter (config allow_targets / blocked_targets).
