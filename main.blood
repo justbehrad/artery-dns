@@ -1,6 +1,7 @@
 /// artery — a resilient multi-resolver DNS tunnel, written in Blood (v2).
 ///
 ///   artery keygen                        print a fresh PSK (base64) + its key_id
+///   artery setup                         interactive wizard: server.json + client.json
 ///   artery server --config server.json   run the tunnel endpoint on a VPS
 ///   artery client --config client.json   run the local SOCKS5/HTTP proxy + tunnel
 ///   artery scan --domain .. --psk ..     find working resolvers end-to-end
@@ -9,19 +10,22 @@
 ///   artery import --link .. --out ..     turn a share link into client.json
 ///   artery update                        check GitHub for a newer release
 ///
-/// See README.md (English) / README.fa.md (Persian) for full setup.
+/// CLI strings are localized (`--lang fa` or `lang` in client.json; default
+/// "en"); the table lives in src/i18n.blood. See README.md (English) /
+/// README.fa.md (Persian) for full setup.
 namespace artery
 
-pub const ARTERY_VERSION: str = "2.0.0"
+pub const ARTERY_VERSION: str = "2.1.0"
 
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.sys.Nonzero, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
     let args = std.os.args()
     if args.len() == 0 {
-        return usage()
+        return usage("en")
     }
     let cmd = args.get(0) ?? ""
+    let lang = lang_from(args)
     if cmd == "keygen" {
-        return keygen()?
+        return keygen(lang)?
     }
     if cmd == "server" {
         return server_cmd(args.slice(1, args.len()))?
@@ -48,35 +52,35 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.S
         std.sys.Stdio.write_out("artery $ARTERY_VERSION (protocol v2)\n")?
         return 0
     }
-    usage()
+    usage(lang)
 }
 
-fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("artery $ARTERY_VERSION — multi-resolver DNS tunnel (protocol v2, Blood)")
-    std.sys.Stdio.eprintln("usage:")
-    std.sys.Stdio.eprintln("  artery keygen                          generate a PSK (+ key_id)")
-    std.sys.Stdio.eprintln("  artery server --config server.json     run the endpoint")
-    std.sys.Stdio.eprintln("  artery client --config client.json     run the local proxy")
-    std.sys.Stdio.eprintln("  artery scan --domain D --psk K --resolvers r.txt [--csv]")
-    std.sys.Stdio.eprintln("  artery check --domain D --psk K --resolvers r.txt")
-    std.sys.Stdio.eprintln("  artery share --config client.json      print an artery:// link")
-    std.sys.Stdio.eprintln("  artery import --link artery://.. --out client.json")
-    std.sys.Stdio.eprintln("  artery update                          check for a newer release")
-    std.sys.Stdio.eprintln("client flags: --preset stealth|balanced|fast --profile NAME --hud")
-    std.sys.Stdio.eprintln("              --socks A --http A --mode M --resolvers r --query-payload N")
-    std.sys.Stdio.eprintln("config examples ship with the repo; see README.md / README.fa.md")
+fn usage(lang: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(artery.i18n.t(lang, "usage.header").replace("{version}", ARTERY_VERSION))
+    std.sys.Stdio.eprintln(artery.i18n.t(lang, "usage.body"))
     1
+}
+
+/// CLI language for a command: `--lang` wins, anything unknown/absent means
+/// English (normalization lives in artery.i18n).
+fn lang_from(args: Vec<str>) -> str {
+    artery.i18n.normalize_lang(flag_value(args, "--lang") ?? "en")
 }
 
 /// Prints a fresh 32-byte PSK as base64 plus its derived key_id (the byte the
 /// v2 framing carries so multi-PSK servers pick the right key).
-fn keygen() -> u8 needs { std.sys.Random, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError, std.crypto.Blake2bError } {
+fn keygen(lang: str) -> u8 needs { std.sys.Random, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError, std.crypto.Blake2bError } {
     let psk = artery.cryptoutil.new_psk()?
     let b64 = artery.config.b64_encode(psk.view_of())
     let kid = artery.cryptoutil.key_id(psk.view_of())?
-    std.sys.Stdio.write_out("psk: $b64\n")?
-    std.sys.Stdio.write_out("key_id: ${kid.to_u64()} (derived automatically; informational)\n")?
-    std.sys.Stdio.eprintln("put this same psk into server.json and client.json; keep it secret")
+    let psk_line = artery.i18n.t(lang, "keygen.psk").clone()
+    let mut_psk_line = psk_line
+    mut_psk_line.push(b64)
+    std.sys.Stdio.write_out("$mut_psk_line\n")?
+    let mut_kid_line = "key_id: ${kid.to_u64()}".clone()
+    mut_kid_line.push(artery.i18n.t(lang, "keygen.keyid_suffix"))
+    std.sys.Stdio.write_out("$mut_kid_line\n")?
+    std.sys.Stdio.eprintln(artery.i18n.t(lang, "keygen.advice"))
     0
 }
 
@@ -166,6 +170,10 @@ fn apply_client_flags(move cfg: artery.config.ClientConfig, args: Vec<str>) -> a
     let got_level = flag_value(args, "--log-level")
     if got_level is .Some(v) {
         cfg.log_level = artery.log.normalize_level(v.clone())
+    }
+    let got_lang = flag_value(args, "--lang")
+    if got_lang is .Some(v) {
+        cfg.lang = artery.i18n.normalize_lang(v.clone())
     }
     let got_res = flag_value(args, "--resolvers")
     if got_res is .Some(v) {
@@ -312,59 +320,103 @@ fn collect_resolvers(args: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
     resolvers
 }
 
-fn scan_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
+fn scan_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
+    let lang = lang_from(args)
     let domain = flag_value(args, "--domain") ?? ""
     let psk = flag_value(args, "--psk") ?? ""
     let resolvers = collect_resolvers(args)
     let timeout_ms = match flag_value(args, "--timeout") {
-        .Some(v) => parse_u64_or(v.clone(), 2000),
+        .Some(v) => parse_u64_or(v, 2000),
         .None => 2000,
     }
-    if domain.len() == 0 || psk.len() == 0 || resolvers.len() == 0 {
-        std.sys.Stdio.eprintln("scan needs --domain, --psk and --resolvers/--resolver-file")
+    let csv = has_flag(args, "--csv")
+    let save_path = flag_value(args, "--save") ?? ""
+    if has_flag(args, "--save") && save_path.len() == 0 {
+        std.sys.Stdio.eprintln("scan: --save needs a file path (e.g. --save resolvers.json)")
         return 1
     }
-    artery.scan.run(domain, psk, resolvers, timeout_ms, has_flag(args, "--csv"))?
+    if domain.len() == 0 || psk.len() == 0 || resolvers.len() == 0 {
+        std.sys.Stdio.eprintln(artery.i18n.t(lang, "scan.need_args"))
+        return 1
+    }
+    // TODO(integrator): branch a/transport-core lands
+    //   artery.scan.run_with_save(domain: str, psk_b64: str, resolvers: Vec<str>,
+    //                             timeout_ms: u64, csv: bool, save_path: str) -> u8
+    // — switch the call below to run_with_save(..., save_path) at merge and
+    // drop the "save.hint" notice. Until then --save is parsed and validated
+    // here, but results are only printed.
+    if save_path.len() > 0 {
+        std.sys.Stdio.eprintln(artery.i18n.t(lang, "save.hint"))
+    }
+    artery.scan.run(domain, psk, resolvers, timeout_ms, csv)?
 }
 
 /// Quick self-test: probe every configured resolver end-to-end; exit 0 only if
-/// the tunnel path actually works through at least one of them.
-fn check_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
-    std.sys.Stdio.eprintln("artery check: probing resolvers end-to-end (plain, tunnel, MTU)...")
+/// the tunnel path actually works through at least one of them. Honors
+/// `--timeout MS` like scan does (default 1500, the historical hardcoded
+/// value).
+fn check_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
+    let lang = lang_from(args)
+    std.sys.Stdio.eprintln(artery.i18n.t(lang, "check.header"))
     let domain = flag_value(args, "--domain") ?? ""
     let psk = flag_value(args, "--psk") ?? ""
     let resolvers = collect_resolvers(args)
+    let timeout_ms = match flag_value(args, "--timeout") {
+        .Some(v) => parse_u64_or(v, 1500),
+        .None => 1500,
+    }
     if domain.len() == 0 || psk.len() == 0 || resolvers.len() == 0 {
-        std.sys.Stdio.eprintln("check needs --domain, --psk and --resolvers/--resolver-file")
+        std.sys.Stdio.eprintln(artery.i18n.t(lang, "check.need_args"))
         return 1
     }
-    artery.scan.run(domain, psk, resolvers, 1500, false)?
+    artery.scan.run(domain, psk, resolvers, timeout_ms, false)?
 }
 
 /// Prints an artery:// share link carrying domain+psk+resolvers+mode.
+/// `--qr` prints the link plus local-rendering instructions: artery deliberately
+/// has no built-in QR encoder (an unverified hand-rolled one could silently
+/// corrupt scanned configs during a blackout), so users render with any offline
+/// QR tool — never a web generator, which would receive the PSK.
 fn share_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let lang = lang_from(args)
     let cfg = load_client_cfg(args)?
     if cfg.domain.len() == 0 || cfg.psk.len() == 0 {
-        std.sys.Stdio.eprintln("share needs --config client.json (or --domain/--psk/--resolvers)")
+        std.sys.Stdio.eprintln(artery.i18n.t(lang, "share.need_config"))
         return 1
     }
     let note = flag_value(args, "--note") ?? ""
     let link = artery.config.encode_share(cfg.domain, cfg.psk, cfg.resolvers, cfg.mode, note)
     std.sys.Stdio.write_out("$link\n")?
-    std.sys.Stdio.eprintln("send this link to your user; they run: artery import --link <link> --out client.json")
+    std.sys.Stdio.eprintln(artery.i18n.t(lang, "share.hint"))
+    if has_flag(args, "--qr") {
+        std.sys.Stdio.eprintln(qr_guidance(link, lang))
+    }
     0
 }
 
+/// Pure text for `share --qr`: local-rendering steps plus the leak warning.
+/// Pure (no effects) so tests can assert the guidance verbatim.
+fn qr_guidance(link: str, lang: str) -> str {
+    let mut_out = artery.i18n.t(lang, "share.qr.header").clone()
+    mut_out.push("\n")
+    mut_out.push(artery.i18n.t(lang, "share.qr.howto").replace("{link}", link))
+    mut_out.push("\n")
+    mut_out.push(artery.i18n.t(lang, "share.qr.warning"))
+    mut_out
+}
+
 /// Turns an artery:// share link into a ready-to-edit client.json.
-fn import_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+/// `--out -` prints the JSON to stdout instead of writing a file.
+fn import_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let lang = lang_from(args)
     let link = flag_value(args, "--link") ?? ""
     if link.len() == 0 {
-        std.sys.Stdio.eprintln("import needs --link artery://...")
+        std.sys.Stdio.eprintln(artery.i18n.t(lang, "import.need_link"))
         return 1
     }
-    let sc = artery.config.decode_share(link.clone())
+    let sc = artery.config.decode_share(link)
     if sc is .None {
-        std.sys.Stdio.eprintln("bad share link (expected artery://<base64url>)")
+        std.sys.Stdio.eprintln(artery.i18n.t(lang, "import.bad_link"))
         return 1
     }
     let share = match sc {
@@ -378,10 +430,16 @@ fn import_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { 
     mut_cfg.resolvers = share.resolvers.clone()
     let out_path = flag_value(args, "--out") ?? "client.json"
     let json = std.json.encode<artery.config.ClientConfig>(mut_cfg)
-    std.sys.Fs.write(out_path.clone(), std.bytes.of_str(json))?
-    std.sys.Stdio.write_out("wrote $out_path\n")?
-    std.sys.Stdio.eprintln("next: 1) artery scan --domain ${share.domain} --psk <psk> --resolvers your-resolvers.txt")
-    std.sys.Stdio.eprintln("      2) artery client --config $out_path")
+    if out_path == "-" {
+        std.sys.Stdio.write_out("$json\n")?
+        std.sys.Stdio.eprintln(artery.i18n.t(lang, "import.wrote_stdout"))
+    } else {
+        std.sys.Fs.write(out_path, std.bytes.of_str(json))?
+        let wrote_line = artery.i18n.t(lang, "import.wrote").replace("{path}", out_path)
+        std.sys.Stdio.write_out("$wrote_line\n")?
+    }
+    std.sys.Stdio.eprintln(artery.i18n.t(lang, "import.next_scan").replace("{domain}", share.domain))
+    std.sys.Stdio.eprintln(artery.i18n.t(lang, "import.next_client").replace("{path}", out_path))
     0
 }
 
@@ -389,38 +447,39 @@ fn import_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { 
 /// downloads or executes anything by itself (a censorware tool must not have a
 /// silent self-updater).
 fn update_cmd(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } {
-    std.sys.Stdio.eprintln("current: artery $ARTERY_VERSION")
+    let lang = lang_from(args)
+    std.sys.Stdio.eprintln(artery.i18n.t(lang, "update.current").replace("{version}", ARTERY_VERSION))
     let cmd = std.sys.command("curl -fsSL --max-time 20 https://api.github.com/repos/justbehrad/artery-dns/releases/latest")
     let out = std.sys.Process.run(cmd) catch {
         std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("update check failed (offline? curl missing?)")
+            std.sys.Stdio.eprintln(artery.i18n.t(lang, "update.check_failed"))
             return 1
         },
         std.sys.Nonzero { .. } => {
-            std.sys.Stdio.eprintln("update check failed (GitHub returned an error)")
+            std.sys.Stdio.eprintln(artery.i18n.t(lang, "update.github_error"))
             return 1
         },
     }
     let text = out.stdout
     let marker = "\"tag_name\": \""
     let at = text.find(marker) catch { std.NotFound {} => {
-        std.sys.Stdio.eprintln("could not parse the GitHub response (rate limit?)")
+        std.sys.Stdio.eprintln(artery.i18n.t(lang, "update.parse_error"))
         return 1
     } }
     let rest = text[at + marker.len()..text.len()].clone()
     let end = rest.find("\"") catch { std.NotFound {} => {
-        std.sys.Stdio.eprintln("could not parse the GitHub response")
+        std.sys.Stdio.eprintln(artery.i18n.t(lang, "update.parse_error"))
         return 1
     } }
     let latest = rest[0..end].clone()
     let mine = "v$ARTERY_VERSION"
     if latest == mine {
-        std.sys.Stdio.eprintln("you are on the latest release ($latest)")
+        std.sys.Stdio.eprintln(artery.i18n.t(lang, "update.latest").replace("{tag}", latest))
         0
     } else {
-        std.sys.Stdio.eprintln("latest release: $latest — download from:")
+        std.sys.Stdio.eprintln(artery.i18n.t(lang, "update.newer").replace("{tag}", latest))
         std.sys.Stdio.eprintln("  https://github.com/justbehrad/artery-dns/releases")
-        std.sys.Stdio.eprintln("verify the SHA256SUMS entry before replacing your binary")
+        std.sys.Stdio.eprintln(artery.i18n.t(lang, "update.verify_sums"))
         0
     }
 }
@@ -455,19 +514,35 @@ test "flag parsing" {
     assert flag_value(args, "--missing") is .None
 }
 
+test "numeric flag fallback" {
+    assert parse_u64_or("77", 10) == 77
+    assert parse_u64_or("zzz", 10) == 10
+}
+
+test "lang_from normalizes" {
+    assert lang_from(["--lang", "fa-IR"].to_vec()) == "fa"
+    assert lang_from(["--lang", "de"].to_vec()) == "en"
+    assert lang_from(Vec.new()) == "en"
+}
+
 test "client flag overrides" {
     provide { std.sys.Host } {
-        let args = ["--domain", "x.y", "--psk", "k", "--mode", "mirror", "--resolvers", "1.1.1.1,8.8.8.8", "--query-payload", "90", "--hud"].to_vec()
+        let args = ["--domain", "x.y", "--psk", "k", "--mode", "mirror", "--resolvers", "1.1.1.1,8.8.8.8", "--query-payload", "90", "--hud", "--lang", "fa"].to_vec()
         let cfg = apply_client_flags(artery.config.default_client_cfg(), args)
         assert cfg.domain == "x.y"
         assert cfg.mode == "mirror"
         assert cfg.resolvers.len() == 2
         assert cfg.query_payload == 90
         assert cfg.hud
+        assert cfg.lang == "fa"
     }
 }
 
-test "numeric flag fallback" {
-    assert parse_u64_or("77", 10) == 77
-    assert parse_u64_or("zzz", 10) == 10
+test "qr guidance prints local steps and the leak warning" {
+    let en = qr_guidance("artery://AAAA", "en")
+    assert en.contains("qrencode -t ANSIUTF8 \"artery://AAAA\"")
+    assert en.contains("never paste this link into a web QR generator")
+    let fa = qr_guidance("artery://AAAA", "fa")
+    assert fa.contains("هشدار")
+    assert fa.contains("qrencode")
 }
