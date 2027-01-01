@@ -1,9 +1,23 @@
 {
   "listen": "0.0.0.0:53",
+  "listen_tcp": "0.0.0.0:5353",
   "domain": "t.yourdomain.com",
   "psk": "REPLACE_WITH_output_of_artery_keygen",
+  "psks": [
+    { "name": "alice", "key": "REPLACE_WITH_output_of_artery_keygen" }
+  ],
   "upstream": "direct",
   "max_sessions": 256,
   "down_payload": 1100,
-  "verbose": false
+  "edns_size": 1232,
+  "window": 16,
+  "initial_window": 4,
+  "rto_min_ms": 300,
+  "rto_max_ms": 3000,
+  "max_qps_per_src": 20,
+  "pad_pow2": true,
+  "compress": false,
+  "allow_targets": [],
+  "blocked_targets": [],
+  "log_level": "info"
 }
