@@ -24,9 +24,17 @@ pub struct HttpTarget {
 }
 
 /// One parsed local request.
+/// `is_forward` marks a plain-HTTP proxy request (absolute-URI GET/POST/HEAD,
+/// the way every HTTP client actually talks to a proxy); `rewrite_head`
+/// carries the ORIGIN-FORM request head to forward through the tunnel — the
+/// client pushes it into the stream ahead of any pipelined body bytes. v2
+/// shipped without this, which left the HTTP listener useless for plain-HTTP
+/// traffic and, worse, spun the event loop on unparseable requests.
 pub struct HttpReq {
     pub is_connect: bool
     pub is_pac: bool
+    pub is_forward: bool
+    pub rewrite_head: str
     pub consumed: u64
     pub target: HttpTarget
 }
@@ -50,13 +58,58 @@ fn header_end(buf: [u8]) -> Option<u64> {
     }
 }
 
-/// Parses `CONNECT host:port HTTP/1.x` or `GET /pac HTTP/1.x` from the head of
-/// `buf`. Returns .None when more bytes are needed or the request is unsupported.
+/// True when the buffer holds a complete header block (\r\n\r\n seen).
+/// Lets the listener distinguish "wait for more bytes" from "unparseable but
+/// complete" — the latter must be answered and CLOSED, never spun on.
+pub fn is_complete(buf: [u8]) -> bool {
+    header_end(buf) is .Some
+}
+
+/// Rewrites an absolute-URI request head to origin form:
+///   "GET http://a.example/p?q HTTP/1.1\r\nX: y\r\n\r\n"
+/// becomes
+///   "GET /p?q HTTP/1.1\r\nX: y\r\n\r\n"
+/// plus a Host header when the original had none. Returns .None when the
+/// method is not one we forward or the URL is not an http:// absolute URI.
+pub fn forward_rewrite(method: str, url: str, rest_of_head: str) -> Option<(HttpTarget, str)> {
+    if !(method == "GET" || method == "POST" || method == "HEAD") {
+        return .None
+    }
+    if !url.starts_with("http://") {
+        return .None
+    }
+    let after = url[7..url.len()].clone()
+    let slash = after.find("/") catch { std.NotFound {} => std.u64.MAX }
+    let (authority, path) = if slash == std.u64.MAX {
+        (after.clone(), "/")
+    } else {
+        let a = after[0..slash].clone()
+        let p = after[slash..after.len()].clone()
+        (a, p)
+    }
+    if authority.len() == 0 {
+        return .None
+    }
+    let target = parse_host_port_pair(authority)?
+    let mut_head = "${method} ${path} HTTP/1.1\r\n"
+    mut_head.push(rest_of_head)
+    if !mut_head.contains("Host:") && !mut_head.contains("host:") {
+        mut_head.push("Host: ${authority}\r\n")
+    }
+    .Some((target, mut_head))
+}
+
+/// Parses `CONNECT host:port HTTP/1.x`, `GET /pac HTTP/1.x`, or a plain-HTTP
+/// forward request (absolute-URI GET/POST/HEAD) from the head of `buf`.
+/// Returns .None when more bytes are needed or the request is unsupported —
+/// callers MUST close the connection once `is_complete` is true and parsing
+/// still failed (a .None here is otherwise a hot busy-loop).
 pub fn parse_request(buf: [u8]) -> Option<HttpReq> {
     let end = header_end(buf)?
     let text = std.bytes.to_str(buf[0..end]) catch { std.Malformed { .. } => return .None }
     let line_end = text.find("\r\n") catch { std.NotFound {} => return .None }
     let line = text[0..line_end].clone()
+    let rest = text[line_end + 2..text.len()].clone()
     let parts = line.split(" ")
     if parts.len() < 3 {
         return .None
@@ -65,15 +118,18 @@ pub fn parse_request(buf: [u8]) -> Option<HttpReq> {
     if method == "CONNECT" {
         let hp = parts[1].clone()
         let target = parse_host_port_pair(hp)?
-        .Some(HttpReq { is_connect: true, is_pac: false, consumed: end, target: target })
+        .Some(HttpReq { is_connect: true, is_pac: false, is_forward: false, rewrite_head: "", consumed: end, target: target })
     } else if method == "GET" {
         let path = parts[1].clone()
         if path == "/pac" || path.starts_with("/pac?") {
-            .Some(HttpReq { is_connect: false, is_pac: true, consumed: end, target: HttpTarget { host: "", port: 0 } })
+            .Some(HttpReq { is_connect: false, is_pac: true, is_forward: false, rewrite_head: "", consumed: end, target: HttpTarget { host: "", port: 0 } })
         } else {
-            // Plain-HTTP forward proxying is not implemented in v2.
-            .None
+            let fwd = forward_rewrite(method, path, rest)?
+            .Some(HttpReq { is_connect: false, is_pac: false, is_forward: true, rewrite_head: fwd.1, consumed: end, target: fwd.0 })
         }
+    } else if method == "POST" || method == "HEAD" {
+        let fwd = forward_rewrite(method, parts[1].clone(), rest)?
+        .Some(HttpReq { is_connect: false, is_pac: false, is_forward: true, rewrite_head: fwd.1, consumed: end, target: fwd.0 })
     } else {
         .None
     }

@@ -346,6 +346,10 @@ pub fn pump(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, st
     if cl.established {
         let ids = stream_ids(cl)
         for sid in ids.view_of() {
+            let dbg_buf = match cl.streams.lookup(sid) {
+                .Some(st) => st.buf.len(),
+                .None => 999999,
+            }
             let got = cl.streams.remove(sid)
             let st = match got {
                 .Some(v) => v,
@@ -1700,7 +1704,15 @@ fn put_conn(mut cl: Client, move c: Conn, want_write: bool) needs { std.sys.Net,
         return ()
     }
     let open = c.outbox.len() > 0
+    let unwatched_eof = c.read_closed && !open
     cl.conns.push(c)
+    if unwatched_eof {
+        // App write side hit EOF: a level-triggered poll would report this fd
+        // readable forever (hot loop). Deregister it — push_to_conn still
+        // delivers the server's tail inline and finishes the connection.
+        drop_poll(mut cl, raw)
+        return ()
+    }
     watch_fd(mut cl, raw, raw + TOKEN_BASE, open) catch { std.sys.IoError { .. } => () }
 }
 
@@ -2077,7 +2089,18 @@ fn process_http(mut cl: Client, mut c: Conn) needs { std.sys.Net, std.sys.Stdio,
     let req = artery.httpproxy.parse_request(c.inbox.view_of())
     let r = match req {
         .Some(v) => v,
-        .None => return (),
+        .None => {
+            // Unparseable AND header-complete = garbage or unsupported method:
+            // answer 400 and close. Waiting would busy-loop (the socket stays
+            // readable with the same unconsumed bytes forever).
+            if artery.httpproxy.is_complete(c.inbox.view_of()) {
+                let err = artery.httpproxy.build_error(400, "Bad Request")
+                c.outbox.push_bytes(err.view_of())
+                c.read_closed = true
+                c.eof_pending = true
+            }
+            return ()
+        },
     }
     c.inbox.consume(r.consumed)
     if r.is_pac {
@@ -2094,6 +2117,37 @@ fn process_http(mut cl: Client, mut c: Conn) needs { std.sys.Net, std.sys.Stdio,
         c.outbox.push_bytes(body.view_of())
         c.read_closed = true
         c.eof_pending = true
+        return ()
+    }
+    if r.is_forward {
+        // Plain-HTTP proxy request (absolute-URI GET/POST/HEAD): same two
+        // paths as CONNECT, but NO 200 reply is spoken (the origin's response
+        // bytes flow straight back), and the rewritten ORIGIN-FORM head must
+        // be queued into the stream right away — no further read event will
+        // come, curl is already waiting for the response. (The shared
+        // consume above already emptied the raw head from the inbox.)
+        let tgt = target_from_http(r.target)
+        c.inbox.clear()
+        c.inbox.push_str(r.rewrite_head)
+        if artery.rules.decide(cl.rules, cl.rules_default, tgt.host, v4_of_target(tgt), v6_of_target(tgt)) {
+            let ok = connect_tunnel(mut cl, mut c, tgt)
+            if !ok {
+                c.read_closed = true
+                c.eof_pending = true
+                return ()
+            }
+            stream_app_bytes(mut cl, mut c)
+        } else {
+            artery.log.info("split: ${tgt.host} -> direct (http-forward)")
+            let ok = dial_into(mut cl, c.raw, tgt)
+            if !ok {
+                artery.log.warn("split: ${tgt.host} direct dial failed (http-forward)")
+                c.read_closed = true
+                c.eof_pending = true
+                return ()
+            }
+            // inbox (the rewritten head) rides into the DirectPair as a_to_b.
+        }
         return ()
     }
     if !r.is_connect {

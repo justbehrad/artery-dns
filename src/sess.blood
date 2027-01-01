@@ -133,21 +133,15 @@ pub fn new_ids() -> StreamIds {
     StreamIds { next: 1, free: Vec.new() }
 }
 
-/// Allocates a fresh stream id: from the free list when possible, otherwise from
-/// the monotonically increasing counter. Returns .None only when every id 1..65535
-/// is live (never in practice).
+/// Allocates a fresh stream id from the monotonically increasing counter.
+/// Closed ids are NOT recycled within a session: the peer's per-stream receive
+/// state can outlive our view of a stream (a client-side EOF can be pending or
+/// lost while the server still tracks the old life), and reusing the id makes
+/// the server drop the new stream's bytes as stale retransmissions — the
+/// second tunnel stream would silently never open (found by the e2e harness).
+/// u16 ids give 65535 streams per session epoch; on wrap .None is returned and
+/// the caller refuses the CONNECT with a clear error.
 pub fn alloc_id(mut ids: StreamIds) -> Option<u16> {
-    if ids.free.len() > 0 {
-        let last = ids.free.len() - 1
-        let got: Option<u16> = try {
-            Option.Some(ids.free.swap_remove(last)?)
-        } catch {
-            std.NotFound {} => Option.None
-        }
-        if got is .Some(v) {
-            return .Some(v)
-        }
-    }
     if ids.next == 0 {
         return .None
     }
@@ -640,19 +634,30 @@ fn mask_for(rs: RecvState) -> u64 {
 fn apply_datagram(mut rs: RecvState, move d: artery.wire.Datagram, mut out: RecvOutcome) {
     let artery.wire.Datagram { kind: kind, seq: seq, stream: sid, offset: off, flags: fl, payload: pay } = d
     if kind == artery.wire.KIND_DATA {
+        // Stream-id REINCARNATION check, before the payload is consumed: the
+        // client recycles closed stream ids through its free list, so data on a
+        // stream whose prior life already delivered its EOF is a NEW stream —
+        // the reassembler must start fresh. Without this the server drops the
+        // new target header as an "old retransmission" and never dials (found
+        // by the e2e harness: the SECOND tunnel stream usually broke).
+        let pay_len = pay.len()
         let got = rs.streams.lookup(sid)
         let mut_st = match got {
-            .Some(existing) => existing,
+            .Some(existing) => {
+                if existing.eof_delivered && pay_len > 0 {
+                    StreamRecv { id: sid, pieces: Map.new(), contig: 0, eof_seen: false, eof_offset: 0, eof_delivered: false, bytes_total: 0 }
+                } else {
+                    existing
+                }
+            },
             .None => StreamRecv { id: sid, pieces: Map.new(), contig: 0, eof_seen: false, eof_offset: 0, eof_delivered: false, bytes_total: 0 },
         }
         // An EOF-only packet (empty payload) carries no bytes: do not insert an
-        // empty piece, it would produce a spurious empty delivery.
-        let pay_len = pay.len()
+        // empty piece, it would produce a spurious empty delivery. A piece at
+        // an offset below the contiguous point is a retransmission of already
+        // delivered bytes: ignored (inserting would strand a stale piece).
         if pay_len > 0 && off >= mut_st.contig {
             mut_st.pieces.insert(off, pay)
-        } else if off < mut_st.contig {
-            // Retransmission of an offset we already delivered: ignore the bytes
-            // (inserting them would strand a stale piece in the map forever).
         }
         if fl & artery.wire.DATA_FLAG_EOF != 0 {
             mut_st.eof_seen = true
@@ -1260,7 +1265,34 @@ test "sack serial arithmetic across the u32 wrap" {
     assert !seq_lt(1u32, 0u32)
 }
 
-test "stream id free list never hands out a live id" {
+test "stream id reincarnation after delivered EOF resets reassembly" {
+    let rs = new_recv()
+    // First life of stream 2: bytes 0..2 then EOF, all delivered.
+    let a1 = artery.wire.Datagram { kind: artery.wire.KIND_DATA, seq: 1u32, stream: 2u16, offset: 0u32, flags: 0, payload: [9u8, 8u8].to_vec() }
+    let _ = recv_datagram(mut rs, a1)
+    let a2 = artery.wire.Datagram { kind: artery.wire.KIND_DATA, seq: 2u32, stream: 2u16, offset: 2u32, flags: artery.wire.DATA_FLAG_EOF, payload: Vec.new() }
+    let o2 = recv_datagram(mut rs, a2)
+    assert o2.deliveries.len() == 1 // the EOF marker (bytes went out with o1)
+    assert o2.deliveries[0].eof
+    // New life on the SAME id: offset 0 must NOT be treated as an old
+    // retransmission — the reassembler resets and delivers fresh.
+    let b1 = artery.wire.Datagram { kind: artery.wire.KIND_DATA, seq: 3u32, stream: 2u16, offset: 0u32, flags: 0, payload: [7u8, 6u8, 5u8].to_vec() }
+    let o3 = recv_datagram(mut rs, b1)
+    assert o3.deliveries.len() == 1
+    assert o3.deliveries[0].offset == 0u32
+    assert o3.deliveries[0].data.len() == 3
+    assert !o3.deliveries[0].eof
+    // Genuine retransmission of the OLD life while NOT eof-delivered is still
+    // ignored (fresh life check).
+    let rs2 = new_recv()
+    let c1 = artery.wire.Datagram { kind: artery.wire.KIND_DATA, seq: 1u32, stream: 3u16, offset: 0u32, flags: 0, payload: [1u8].to_vec() }
+    let _ = recv_datagram(mut rs2, c1)
+    let dup = artery.wire.Datagram { kind: artery.wire.KIND_DATA, seq: 4u32, stream: 3u16, offset: 0u32, flags: 0, payload: [1u8].to_vec() }
+    let o4 = recv_datagram(mut rs2, dup)
+    assert o4.deliveries.len() == 0
+}
+
+test "stream ids are monotonic and never reused in a session" {
     let mut_ids = new_ids()
     let a = alloc_id(mut mut_ids) ?? 0
     let b = alloc_id(mut mut_ids) ?? 0
@@ -1269,25 +1301,18 @@ test "stream id free list never hands out a live id" {
     assert b == 2u16
     assert c == 3u16
     release_id(mut mut_ids, b)
+    // Released ids are NOT handed out again within the session (see alloc_id).
     let d = alloc_id(mut mut_ids) ?? 0
-    assert d == 2u16 // recycled, and still distinct from live a and c
-    let mut_last: u16 = 0
-    loop {
-        let got = alloc_id(mut mut_ids)
-        if got is .None {
-            break ()
-        }
-        mut_last = got ?? 0
-    }
-    assert mut_last == 65535u16
+    assert d == 4u16
+    // The counter wraps to .None at 65535 without ever reusing an id.
+    mut_ids.next = 65535u16
+    let last = alloc_id(mut mut_ids) ?? 0
+    assert last == 65535u16
     let exhausted = alloc_id(mut mut_ids)
     assert exhausted is .None
-    release_id(mut mut_ids, 77)
-    let recycled = alloc_id(mut mut_ids) ?? 0
-    assert recycled == 77u16
     release_id(mut mut_ids, 0)
-    let no_sentinel = alloc_id(mut mut_ids)
-    assert no_sentinel is .None || (no_sentinel ?? 0) != 0u16
+    let still_exhausted = alloc_id(mut mut_ids)
+    assert still_exhausted is .None
 }
 
 test "aimd: window halves on loss and grows back to the cap" {

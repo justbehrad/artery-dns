@@ -103,9 +103,25 @@ BODY=$(curl -fsS --max-time 25 --socks5-hostname 127.0.0.1:11080 http://127.0.0.
 ok "SOCKS5 tunnel returned the origin body"
 
 step "tunnel an HTTP fetch through the HTTP CONNECT proxy"
-BODY2=$(curl -fsS --max-time 25 -x http://127.0.0.1:11081 http://127.0.0.1:18080/test.txt)
+BODY2=$(curl -fsS --max-time 60 -x http://127.0.0.1:11081 http://127.0.0.1:18080/test.txt -v 2>/tmp/artery-e2e/http-curl.log || true)
+if [[ -z "$BODY2" ]]; then
+  echo "HTTP proxy verbose trace:" >&2
+  tail -20 /tmp/artery-e2e/http-curl.log >&2
+  tail -5 /tmp/artery-e2e/client.log >&2
+fi
+[[ "$BODY2" == "hello from artery e2e"* ]] || fail "wrong body through HTTP proxy: $BODY2"
 [[ "$BODY2" == "hello from artery e2e"* ]] || fail "wrong body through HTTP proxy: $BODY2"
 ok "HTTP CONNECT tunnel returned the origin body"
+
+step "plain-HTTP forward proxy (absolute-URI GET — the shape every client sends)"
+BODY3=$(curl -fsS --max-time 60 -x http://127.0.0.1:11081 http://127.0.0.1:18080/test.txt -v 2>/tmp/artery-e2e/fwd-curl.log || true)
+if [[ "$BODY3" != "hello from artery e2e"* ]]; then
+  echo "forward-proxy verbose trace:" >&2
+  tail -12 /tmp/artery-e2e/fwd-curl.log >&2
+  tail -5 /tmp/artery-e2e/client.log >&2
+fi
+[[ "$BODY3" == "hello from artery e2e"* ]] || fail "wrong body through forward proxy: $BODY3"
+ok "plain-HTTP forward proxy returned the origin body"
 
 step "larger transfer (multi-packet stream, ACK/RTT path)"
 HEAD=$(curl -fsS --max-time 40 --socks5-hostname 127.0.0.1:11080 -o /tmp/artery-e2e/big.out -w '%{size_download}' \

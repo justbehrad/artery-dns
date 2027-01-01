@@ -86,8 +86,7 @@ pub fn ip_text(ip: std.sys.IpAddr) -> str {
             // Grouped lowercase hex (2001:0db8:...) — key text, never parsed back.
             let o = v6.octets()
             let h = std.enc.hex_str(o.to_vec())
-            let out = "".clone()
-            let mut_out = out
+            let mut_out = ""
             for i in 0..8 {
                 if i > 0 {
                     mut_out.push(":")

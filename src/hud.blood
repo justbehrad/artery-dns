@@ -146,7 +146,7 @@ pub fn render(h: HudState, cl_summary: str, established: bool) -> str {
 
 // ---- tests ----
 
-fn dead_sample() -> Sample {
+priv fn dead_sample() -> Sample {
     Sample { up_delta: 0, down_delta: 0, at_ns: 0 }
 }
 
