@@ -41,10 +41,18 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.S
         }
     }
     if cmd == "scan" {
-        return scan_cmd(args.slice(1, args.len()))?
+        // O-04: scan probes https:// / tls:// entries over their real
+        // transports, so it pays for the TLS layer init exactly like the
+        // client subcommand.
+        provide { tls.awslc.Sys, tls.awslc.Live } {
+            return scan_cmd(args.slice(1, args.len()))?
+        }
     }
     if cmd == "check" {
-        return check_cmd(args.slice(1, args.len()))?
+        // Same reasoning as scan: --resolvers may carry TLS entries.
+        provide { tls.awslc.Sys, tls.awslc.Live } {
+            return check_cmd(args.slice(1, args.len()))?
+        }
     }
     if cmd == "share" {
         return share_cmd(args.slice(1, args.len()))?
@@ -200,14 +208,6 @@ fn apply_client_flags(move cfg: artery.config.ClientConfig, args: Vec<str>) -> a
     if got_lang is .Some(v) {
         cfg.lang = artery.i18n.normalize_lang(v.clone())
     }
-    // C2 SNI family (HYBRID-TRANSPORTS §2), opt-in flags mirroring the config.
-    let got_sni = flag_value(args, "--tls-sni-override")
-    if got_sni is .Some(v) {
-        cfg.tls_sni_override = v.clone()
-    }
-    if has_flag(args, "--tls-insecure") {
-        cfg.tls_insecure = true
-    }
     let got_res = flag_value(args, "--resolvers")
     if got_res is .Some(v) {
         cfg.resolvers = Vec.new()
@@ -252,7 +252,7 @@ fn client_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.R
     let problems = artery.config.validate_client(cfg)
     if problems.len() > 0 {
         for p in problems.view_of() {
-            artery.log.error(p)
+            artery.log.error(p.clone())
         }
         return 1
     }
@@ -381,7 +381,7 @@ fn sample_stride(move list: Vec<str>, limit: u64) -> Vec<str> {
     out
 }
 
-fn scan_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
+fn scan_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Env, std.os.Libc, tls.Tls } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
     let lang = lang_from(args)
     let domain = flag_value(args, "--domain") ?? ""
     let psk = flag_value(args, "--psk") ?? ""
@@ -409,7 +409,7 @@ fn scan_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Ran
 /// the tunnel path actually works through at least one of them. Honors
 /// `--timeout MS` like scan does (default 1500, the historical hardcoded
 /// value).
-fn check_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
+fn check_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Env, std.os.Libc, tls.Tls } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
     let lang = lang_from(args)
     std.sys.Stdio.eprintln(artery.i18n.t(lang, "check.header"))
     let domain = flag_value(args, "--domain") ?? ""
@@ -439,7 +439,7 @@ fn share_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.En
         return 1
     }
     let note = flag_value(args, "--note") ?? ""
-    let link = artery.config.encode_share(cfg.domain, cfg.psk, cfg.resolvers, cfg.mode, note, cfg.tls_sni_override)
+    let link = artery.config.encode_share(cfg.domain, cfg.psk, cfg.resolvers, cfg.mode, note)
     std.sys.Stdio.write_out("$link\n")?
     std.sys.Stdio.eprintln(artery.i18n.t(lang, "share.hint"))
     if has_flag(args, "--qr") {
@@ -482,7 +482,6 @@ fn import_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { 
     mut_cfg.psk = share.psk.clone()
     mut_cfg.mode = share.mode.clone()
     mut_cfg.resolvers = share.resolvers.clone()
-    mut_cfg.tls_sni_override = share.tls_sni_override.clone()
     let out_path = flag_value(args, "--out") ?? "client.json"
     let json = std.json.encode<artery.config.ClientConfig>(mut_cfg)
     if out_path == "-" {

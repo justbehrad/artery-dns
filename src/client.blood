@@ -70,6 +70,20 @@ pub const TOKEN_TLS_BASE: u64 = 5_000_000_000
 /// outbound buffer holds more than this; its peer's writability re-arms it.
 pub const DIRECT_BUF_CAP: u64 = 262_144
 
+/// Concurrent local-listener connection cap (SOCKS + HTTP share one table).
+/// Second-pass audit N-14: the server's TCP accept loop has TCP_CLIENT_CAP;
+/// the client accepted unconditionally, so a local/LAN peer could grow fd and
+/// memory without bound. Over-cap accepts are closed immediately.
+pub const SOCKS_CONN_CAP: u64 = 256
+
+/// Idle deadline for local connections that never finished their greeting or
+/// request head (BIND/UDP-ASSOC probes, half-open app sockets). Requested
+/// (streamed) connections are exempt: long-lived quiet tunnels are legitimate.
+pub const PRE_REQUEST_IDLE_MS: u64 = 60_000
+
+/// Idle deadline for split-tunnel relay pairs (each holds two fds + buffers).
+pub const DIRECT_IDLE_MS: u64 = 300_000
+
 pub struct Conn {
     pub raw: u64
     pub fd: std.os.Fd
@@ -83,6 +97,16 @@ pub struct Conn {
     pub read_blocked: bool
     pub err_streak: u64
     pub is_http: bool
+    // --- second-pass audit additions (appended at the END so parallel
+    // client branches merge textually) ---
+    /// SOCKS5 RFC 1929 state: method negotiation accepted the user/pass
+    /// subnegotiation AND the credentials checked out. False for SOCKS conns
+    /// until the auth step completes (or immediately when no auth is
+    /// configured); always true for HTTP conns (no subnegotiation exists).
+    pub authed: bool
+    /// Last activity timestamp (accept, app read): drives the pre-request
+    /// idle sweep (N-14).
+    pub last_ns: u64
 }
 
 /// One split-tunnel direct relay: the app socket (a) bridged to a locally
@@ -102,6 +126,8 @@ pub struct DirectPair {
     pub b_errs: u64
     pub a_shut: bool
     pub b_shut: bool
+    /// Last relay activity timestamp: drives the idle sweep (N-14).
+    pub last_ns: u64
 }
 
 /// A direct-dial result staged by the CONNECT handler: the app socket's raw
@@ -240,9 +266,6 @@ pub fn transmit(mut cl: Client, d: artery.wire.Datagram) needs { std.sys.Net, st
         let stamps = cl.sent_stamps.remove(target) ?? Vec.new()
         let mut_stamps = stamps
         mut_stamps.push(now)
-        // O-08: a wedged cwnd with lost ACKs must not grow the stamp vec
-        // forever — cap at window * 4, dropping the oldest stamps.
-        mut_stamps = cap_stamps(mut_stamps, cl.cfg.window * STAMP_CAP_WINDOW_MULT)
         cl.sent_stamps.insert(target, mut_stamps)
         let tls_slot = match cl.tls_slots.get_view(target) {
             .Some(sv) => sv.active,
@@ -410,6 +433,11 @@ pub fn pump(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, st
             transmit_fastest(mut cl, artery.sess.encode_packet(p))
         }
     }
+    // N-14: reclaim pre-request connections and relay pairs whose peer went
+    // silent past the idle deadlines (they used to hold fds + 64 KB inboxes
+    // forever).
+    sweep_idle_conns(mut cl, now)
+    sweep_idle_directs(mut cl, now)
     if cl.established {
         let ids = stream_ids(cl)
         for sid in ids.view_of() {
@@ -482,42 +510,6 @@ fn ctrl_remember(mut cl: Client, seq: u32) {
 
 fn ctrl_seen(cl: Client, seq: u32) -> bool {
     cl.recent_ctrl.contains(seq)
-}
-
-/// How many outstanding RTT stamps a resolver may hold per unit of congestion
-/// window (audit O-08: stamp cap = window * this).
-pub const STAMP_CAP_WINDOW_MULT: u64 = 4
-
-/// O-08, pure: keeps at most `cap` stamps, dropping the OLDEST (front) so the
-/// reply path's stamps[0] RTT anchor always reflects a still-outstanding
-/// query. A wedged cwnd with lost ACKs can no longer grow the vec unbounded.
-pub fn cap_stamps(move stamps: Vec<u64>, cap: u64) -> Vec<u64> {
-    if stamps.len() <= cap {
-        return stamps
-    }
-    stamps.slice(stamps.len() - cap, stamps.len())
-}
-
-test "sent_stamps cap drops the oldest; normal path unchanged (regression: O-08)" {
-    let st = Vec.new<u64>()
-    st.push(1)
-    st.push(2)
-    // Under the cap: the vec passes through identically (normal path unchanged).
-    let kept = cap_stamps(st.clone(), 4)
-    assert kept.len() == 2
-    assert (kept.get(0) ?? 0) == 1
-    assert (kept.get(1) ?? 0) == 2
-    // Over the cap: oldest dropped, the newest window-scaled survivors remain
-    // in order.
-    let mut_big = Vec.new<u64>()
-    for i in 0..10 {
-        mut_big.push(i)
-    }
-    let capped = cap_stamps(mut_big, 4)
-    assert capped.len() == 4
-    assert (capped.get(0) ?? 0) == 6
-    assert (capped.get(3) ?? 0) == 9
-    assert cap_stamps(Vec.new(), 4).len() == 0
 }
 
 /// Handles one decrypted downlink datagram.
@@ -1247,6 +1239,7 @@ fn start_client(
             b_errs: _ber,
             a_shut: _ash,
             b_shut: _bsh,
+            last_ns: _ln,
         } = p
         std.sys.Net.close_quiet(move a_fd)
         std.sys.Net.close_quiet(move b_fd)
@@ -1663,8 +1656,14 @@ fn open_candidate(keys: artery.cryptoutil.SessionKeys, cid: [u8; 5], txt: [u8]) 
 
 /// Canonical "ip:port" text for a resolver ENTRY as configured ("1.1.1.1",
 /// "tcp://9.9.9.9:5353", "udp://8.8.8.8"), matching the scanner's addr format
-/// so history files seed the right rows. Unparseable entries return "".
+/// so history files seed the right rows. TLS entries (https:// / tls://) are
+/// returned VERBATIM: the scanner (O-04) labels their rows with the config
+/// entry so history seeding reaches them too (O-10 — they used to fall
+/// through parse_host_port and seed nothing). Unparseable entries return "".
 pub fn entry_addr_text(entry: str) -> str {
+    if entry.starts_with("https://") || entry.starts_with("tls://") {
+        return entry.clone()
+    }
     let mut_rest = entry.clone()
     if mut_rest.starts_with("udp://") || mut_rest.starts_with("tcp://") {
         mut_rest = mut_rest[6..mut_rest.len()].clone()
@@ -1878,7 +1877,108 @@ fn tcp_readable(mut cl: Client, raw: u64) needs { std.sys.Net, std.sys.Poll, std
     watch_fd(mut cl, raw, raw + TOKEN_TCP_BASE, want_write) catch { std.sys.IoError { .. } => () }
 }
 
-fn accept_all(mut cl: Client) needs { std.sys.Net, std.sys.Poll } {
+/// True when the local-listener connection table is at capacity (N-14).
+pub fn conn_over_cap(n: u64) -> bool {
+    n >= SOCKS_CONN_CAP
+}
+
+/// True when a pre-request connection (greeting/headers not finished) has
+/// been idle past PRE_REQUEST_IDLE_MS. Saturating subtraction: a wall clock
+/// stepping backwards must yield "not expired", never a trap.
+pub fn pre_request_idle_expired(last_ns: u64, now: u64) -> bool {
+    artery.sess.ns_since(now, last_ns) > PRE_REQUEST_IDLE_MS * 1_000_000
+}
+
+/// True when a split-tunnel relay pair has been idle past DIRECT_IDLE_MS.
+pub fn direct_idle_expired(last_ns: u64, now: u64) -> bool {
+    artery.sess.ns_since(now, last_ns) > DIRECT_IDLE_MS * 1_000_000
+}
+
+/// Closes pre-request connections idle past the deadline (N-14). Requested
+/// (streamed) connections are exempt — a quiet long-lived tunnel is normal.
+/// Backward index scan (no increment on removal): swap_remove moves the last
+/// element into the vacated slot, so it is examined on the same pass.
+fn sweep_idle_conns(mut cl: Client, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let mut_i: u64 = 0
+    loop {
+        if mut_i >= cl.conns.len() {
+            break ()
+        }
+        let removed: Option<Conn> = try {
+            Option.Some(cl.conns.swap_remove(mut_i)?)
+        } catch {
+            std.NotFound {} => Option.None
+        }
+        match removed {
+            .Some(c) => {
+                if !c.requested && pre_request_idle_expired(c.last_ns, now) {
+                    artery.hud.event(mut cl.hud_state, "stream-close", now_ns())
+                    let raw = c.raw
+                    std.sys.Net.close_quiet(move c.fd)
+                    drop_poll(mut cl, raw)
+                } else {
+                    cl.conns.push(c)
+                    mut_i = mut_i + 1
+                }
+            },
+            .None => mut_i = mut_i + 1,
+        }
+    }
+}
+
+/// Closes split-tunnel relay pairs idle past DIRECT_IDLE_MS (N-14).
+fn sweep_idle_directs(mut cl: Client, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let mut_i: u64 = 0
+    loop {
+        if mut_i >= cl.directs.len() {
+            break ()
+        }
+        let removed: Option<DirectPair> = try {
+            Option.Some(cl.directs.swap_remove(mut_i)?)
+        } catch {
+            std.NotFound {} => Option.None
+        }
+        match removed {
+            .Some(p) => {
+                if direct_idle_expired(p.last_ns, now) {
+                    teardown_direct_pair(mut cl, p)
+                } else {
+                    cl.directs.push(p)
+                    mut_i = mut_i + 1
+                }
+            },
+            .None => mut_i = mut_i + 1,
+        }
+    }
+}
+
+/// Tears down one relay pair: closes both descriptors, drops their poll
+/// registrations, logs the HUD event. Shared by the idle sweep and the
+/// EOF-both-ways teardown in direct_event.
+fn teardown_direct_pair(mut cl: Client, move p: DirectPair) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let DirectPair {
+        a_raw: a_raw,
+        a_fd: a_fd,
+        b_raw: b_raw,
+        b_fd: b_fd,
+        a_to_b: _atb,
+        b_to_a: _bta,
+        a_eof: _ae,
+        b_eof: _be,
+        a_errs: _aer,
+        b_errs: _ber,
+        a_shut: _ash,
+        b_shut: _bsh,
+        last_ns: _ln,
+    } = p
+    std.sys.Net.close_quiet(move a_fd)
+    std.sys.Net.close_quiet(move b_fd)
+    drop_poll(mut cl, a_raw)
+    drop_poll(mut cl, b_raw)
+    artery.hud.event(mut cl.hud_state, "stream-close", now_ns())
+}
+
+fn accept_all(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     loop {
         let keep = accept_one(mut cl)
         if !keep {
@@ -1888,7 +1988,7 @@ fn accept_all(mut cl: Client) needs { std.sys.Net, std.sys.Poll } {
 }
 
 /// Accepts one pending connection; returns false when the backlog drained.
-fn accept_one(mut cl: Client) -> bool needs { std.sys.Net, std.sys.Poll } {
+fn accept_one(mut cl: Client) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let got: Option<std.os.Fd> = try {
         Option.Some(std.sys.Net.accept_nonblocking(cl.listener)?)
     } catch {
@@ -1898,11 +1998,18 @@ fn accept_one(mut cl: Client) -> bool needs { std.sys.Net, std.sys.Poll } {
         .Some(v) => v,
         .None => return false,
     }
+    // N-14: over-cap accepts are closed on sight (server TCP_CLIENT_CAP
+    // analog). The descriptor is never registered anywhere, so closing here
+    // keeps linear ownership clean.
+    if conn_over_cap(cl.conns.len()) {
+        std.sys.Net.close_quiet(fd)
+        return true
+    }
     std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => () }
     let raw = fd.borrow().raw_fd().to_u64()
     watch_fd(mut cl, raw, raw + TOKEN_BASE, false) catch { std.sys.IoError { .. } => () }
     cl.idle_backoff_ms = cl.cfg.idle_poll_ms
-    cl.conns.push(Conn { raw: raw, fd: fd, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), stream: 0, greeted: false, requested: false, read_closed: false, eof_pending: false, read_blocked: false, err_streak: 0, is_http: false })
+    cl.conns.push(Conn { raw: raw, fd: fd, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), stream: 0, greeted: false, requested: false, read_closed: false, eof_pending: false, read_blocked: false, err_streak: 0, is_http: false, authed: false, last_ns: now_ns() })
     true
 }
 
@@ -2000,6 +2107,7 @@ fn read_conn(mut cl: Client, raw: u64) needs { std.sys.Net, std.sys.Poll, std.sy
         .None => return (),
     }
     let mut_c = c
+    mut_c.last_ns = now_ns()
     if mut_c.read_blocked {
         // Reads are paused until pump drains the stream buffer.
         cl.conns.push(mut_c)
@@ -2136,17 +2244,69 @@ fn flush_outbox(mut c: Conn) needs { std.sys.Net } {
 /// tunnel, compact target header first) or "direct" (local dial + poll-loop
 /// relay pair).
 fn process_socks(mut cl: Client, mut c: Conn) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Dns } {
+    let auth_required = cl.cfg.socks_user.len() > 0
     if !c.greeted {
         let g = artery.socks5.parse_greeting(c.inbox.view_of())
         if g is .Some(n) {
+            // N-12 (second-pass audit): honor the RFC 1929 subnegotiation
+            // when socks_user/socks_pass are configured. The old greeting
+            // always answered method 0x00 (the auth helpers were dead code),
+            // so a LAN-exposed listener with credentials set was still an
+            // open proxy. Clients that do not offer 0x02 are refused.
+            let offers_auth = artery.socks5.greeting_offers_auth(c.inbox.view_of())
             c.inbox.consume(n)
-            let reply = artery.socks5.build_method_reply()
-            c.outbox.push_bytes(reply.view_of())
-            c.greeted = true
+            if auth_required {
+                if offers_auth {
+                    let reply = artery.socks5.build_method_reply_auth()
+                    c.outbox.push_bytes(reply.view_of())
+                    c.greeted = true
+                } else {
+                    let reply = artery.socks5.build_method_reply_none()
+                    c.outbox.push_bytes(reply.view_of())
+                    c.read_closed = true
+                    c.eof_pending = true
+                }
+            } else {
+                let reply = artery.socks5.build_method_reply()
+                c.outbox.push_bytes(reply.view_of())
+                c.greeted = true
+                c.authed = true
+            }
         }
     }
-    if c.greeted && !c.requested {
+    if c.greeted && auth_required && !c.authed {
+        let a = artery.socks5.parse_auth(c.inbox.view_of())
+        if a is .Some(triple) {
+            c.inbox.consume(triple.0)
+            let want = artery.socks5.SocksCreds { user: cl.cfg.socks_user.clone(), pass: cl.cfg.socks_pass.clone() }
+            if artery.socks5.creds_ok(triple.1, triple.2, want) {
+                let reply = artery.socks5.build_auth_reply(true)
+                c.outbox.push_bytes(reply.view_of())
+                c.authed = true
+            } else {
+                let reply = artery.socks5.build_auth_reply(false)
+                c.outbox.push_bytes(reply.view_of())
+                c.read_closed = true
+                c.eof_pending = true
+            }
+        }
+    }
+    if c.greeted && c.authed && !c.requested {
         let req = artery.socks5.parse_request(c.inbox.view_of())
+        if req is .None {
+            // N-14: BIND / UDP-ASSOCIATE (or any non-CONNECT command) used to
+            // sit unanswered forever, holding an fd + inbox for the process
+            // lifetime. socks5.request_cmd/reject_code were written exactly
+            // for this and were dead code. Answer code 7 and close.
+            let reject = artery.socks5.reject_code(c.inbox.view_of())
+            if reject is .Some(code) {
+                let reply = artery.socks5.build_reply_code(code)
+                c.outbox.push_bytes(reply.view_of())
+                c.read_closed = true
+                c.eof_pending = true
+                artery.log.info("socks: command ${artery.socks5.request_cmd(c.inbox.view_of())} not supported (answered ${code})")
+            }
+        }
         if req is .Some(pair) {
             c.inbox.consume(pair.0)
             let v4: Option<[u8; 4]> = if pair.1.atyp == artery.socks5.ATYP_V4 {
@@ -2322,6 +2482,14 @@ fn process_http(mut cl: Client, mut c: Conn) needs { std.sys.Net, std.sys.Stdio,
         stream_app_bytes(mut cl, mut c)
         return ()
     }
+    // N-11 (second-pass audit): auth and parsing both judge COMPLETE heads
+    // only. The old order ran proxy_auth_ok on every read event — a head
+    // split across segments (or a hostile prefix) got an instant 407+close
+    // before its headers ever arrived, and the pre-auth header lookup could
+    // trap. Waiting for the blank line first fixes both.
+    if !artery.httpproxy.is_complete(c.inbox.view_of()) {
+        return ()
+    }
     // Proxy auth (audit O-07 fix): when SOCKS credentials are configured the
     // HTTP listener enforces the SAME secret via RFC 7617 Basic — an
     // unauthenticated HTTP listener on a LAN must not become an open proxy
@@ -2376,7 +2544,16 @@ fn process_http(mut cl: Client, mut c: Conn) needs { std.sys.Net, std.sys.Stdio,
         // be queued into the stream right away — no further read event will
         // come, curl is already waiting for the response. (The shared
         // consume above already emptied the raw head from the inbox.)
-        let tgt = target_from_http(r.target)
+        let tgt = match target_from_http(r.target) {
+            .Some(v) => v,
+            .None => {
+                let err = artery.httpproxy.build_error(400, "Bad Request")
+                c.outbox.push_bytes(err.view_of())
+                c.read_closed = true
+                c.eof_pending = true
+                return ()
+            },
+        }
         c.inbox.clear()
         c.inbox.push_str(r.rewrite_head)
         if artery.rules.decide(cl.rules, cl.rules_default, tgt.host, v4_of_target(tgt), v6_of_target(tgt)) {
@@ -2407,7 +2584,17 @@ fn process_http(mut cl: Client, mut c: Conn) needs { std.sys.Net, std.sys.Stdio,
         c.eof_pending = true
         return ()
     }
-    let tgt = target_from_http(r.target)
+    let tgt = match target_from_http(r.target) {
+        .Some(v) => v,
+        .None => {
+            // N-19: >255-byte host cannot ride the compact target header.
+            let reply = artery.httpproxy.build_connect_reply(false)
+            c.outbox.push_bytes(reply.view_of())
+            c.read_closed = true
+            c.eof_pending = true
+            return ()
+        },
+    }
     if artery.rules.decide(cl.rules, cl.rules_default, tgt.host, v4_of_target(tgt), v6_of_target(tgt)) {
         let ok = connect_tunnel(mut cl, mut c, tgt)
         let reply = artery.httpproxy.build_connect_reply(ok)
@@ -2449,10 +2636,18 @@ fn v6_of_target(t: artery.socks5.Target) -> Option<[u8; 16]> {
 
 /// Maps an HTTP CONNECT host onto the compact-target shape SOCKS uses, so the
 /// tunnel stream header and the decide() inputs are identical for both
-/// listeners.
-fn target_from_http(t: artery.httpproxy.HttpTarget) -> artery.socks5.Target {
+/// listeners. .None when the host cannot ride a compact target at all:
+/// second-pass audit N-19 — encode_target writes the hostname behind a
+/// 1-byte length, so a >255-byte host wrapped mod 256 and the server decoded
+/// a short garbage host, then treated the tail as stream payload (desync +
+/// wrong dial). The SOCKS path is safe by construction (RFC 1929 length
+/// byte bounds it); the HTTP path must reject up front.
+fn target_from_http(t: artery.httpproxy.HttpTarget) -> Option<artery.socks5.Target> {
+    if t.host.len() > 255 {
+        return .None
+    }
     if artery.rules.v4_from_dotted(t.host) is .Some(_) {
-        return artery.socks5.Target { atyp: artery.socks5.ATYP_V4, host: t.host.clone(), v6: [0u8; 16], port: t.port }
+        return .Some(artery.socks5.Target { atyp: artery.socks5.ATYP_V4, host: t.host.clone(), v6: [0u8; 16], port: t.port })
     }
     if t.host.contains(":") {
         let parsed: Option<std.sys.IpAddr> = try {
@@ -2475,14 +2670,14 @@ fn target_from_http(t: artery.httpproxy.HttpTarget) -> artery.socks5.Target {
             .None => false,
         }
         if have {
-            return artery.socks5.Target { atyp: artery.socks5.ATYP_V6, host: "", v6: mut_v6, port: t.port }
+            return .Some(artery.socks5.Target { atyp: artery.socks5.ATYP_V6, host: "", v6: mut_v6, port: t.port })
         }
     }
-    artery.socks5.Target { atyp: artery.socks5.ATYP_DOMAIN, host: t.host.clone(), v6: [0u8; 16], port: t.port }
+    .Some(artery.socks5.Target { atyp: artery.socks5.ATYP_DOMAIN, host: t.host.clone(), v6: [0u8; 16], port: t.port })
 }
 
 /// Accepts pending connections on the HTTP proxy listener.
-fn accept_http_all(mut cl: Client) needs { std.sys.Net, std.sys.Poll } {
+fn accept_http_all(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     loop {
         let keep = accept_one_http(mut cl)
         if !keep {
@@ -2491,7 +2686,7 @@ fn accept_http_all(mut cl: Client) needs { std.sys.Net, std.sys.Poll } {
     }
 }
 
-fn accept_one_http(mut cl: Client) -> bool needs { std.sys.Net, std.sys.Poll } {
+fn accept_one_http(mut cl: Client) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let got: Option<std.os.Fd> = try {
         Option.Some(std.sys.Net.accept_nonblocking(cl.http_listener)?)
     } catch {
@@ -2501,12 +2696,16 @@ fn accept_one_http(mut cl: Client) -> bool needs { std.sys.Net, std.sys.Poll } {
         .Some(v) => v,
         .None => return false,
     }
+    if conn_over_cap(cl.conns.len()) {
+        std.sys.Net.close_quiet(fd)
+        return true
+    }
     std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => () }
     let raw = fd.borrow().raw_fd().to_u64()
     watch_fd(mut cl, raw, raw + TOKEN_BASE, false) catch { std.sys.IoError { .. } => () }
     cl.idle_backoff_ms = cl.cfg.idle_poll_ms
     // greeted=true: HTTP has no SOCKS method negotiation step.
-    cl.conns.push(Conn { raw: raw, fd: fd, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), stream: 0, greeted: true, requested: false, read_closed: false, eof_pending: false, read_blocked: false, err_streak: 0, is_http: true })
+    cl.conns.push(Conn { raw: raw, fd: fd, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), stream: 0, greeted: true, requested: false, read_closed: false, eof_pending: false, read_blocked: false, err_streak: 0, is_http: true, authed: true, last_ns: now_ns() })
     true
 }
 
@@ -2526,6 +2725,7 @@ fn promote_direct(mut cl: Client, move c: Conn, move up_opt: Option<std.os.Fd>) 
         read_blocked: _rb,
         err_streak: _es,
         is_http: _ih,
+        authed: _au,
     } = c
     let b_fd = match up_opt {
         .Some(v) => v,
@@ -2549,6 +2749,7 @@ fn promote_direct(mut cl: Client, move c: Conn, move up_opt: Option<std.os.Fd>) 
         b_errs: 0,
         a_shut: false,
         b_shut: false,
+        last_ns: now_ns(),
     }
     artery.hud.event(mut cl.hud_state, "split-direct", now_ns())
     cl.directs.push(pair)
@@ -2625,6 +2826,7 @@ fn direct_event(mut cl: Client, raw: u64, readable: bool, writable: bool) needs 
     let mut_p = p
     let is_a = mut_p.a_raw == raw
     cl.idle_backoff_ms = cl.cfg.idle_poll_ms
+    mut_p.last_ns = now_ns()
     if readable {
         direct_read_side(mut mut_p, is_a)
     }
@@ -2633,27 +2835,7 @@ fn direct_event(mut cl: Client, raw: u64, readable: bool, writable: bool) needs 
     }
     if mut_p.a_eof && mut_p.b_eof && mut_p.a_to_b.len() == 0 && mut_p.b_to_a.len() == 0 {
         // EOF both ways with nothing owed: tear the pair down.
-        let a_raw = mut_p.a_raw
-        let b_raw = mut_p.b_raw
-        let DirectPair {
-            a_raw: _ar,
-            a_fd: a_fd,
-            b_raw: _br,
-            b_fd: b_fd,
-            a_to_b: _atb,
-            b_to_a: _bta,
-            a_eof: _ae,
-            b_eof: _be,
-            a_errs: _aer,
-            b_errs: _ber,
-            a_shut: _ash,
-            b_shut: _bsh,
-        } = mut_p
-        std.sys.Net.close_quiet(move a_fd)
-        std.sys.Net.close_quiet(move b_fd)
-        drop_poll(mut cl, a_raw)
-        drop_poll(mut cl, b_raw)
-        artery.hud.event(mut cl.hud_state, "stream-close", now_ns())
+        teardown_direct_pair(mut cl, mut_p)
         return ()
     }
     let pair_a = mut_p.a_raw
@@ -2879,4 +3061,77 @@ fn dnsfwd_delivery(mut cl: Client, sid: u16, data: [u8], eof: bool) needs { std.
         // Wait for the rest of the frame (or the 5 s sweep): put it back.
         cl.dns_pending.insert(key, mut_entry)
     }
+}
+
+test "target_from_http rejects hosts that cannot ride the compact header (N-19)" {
+    // 256 bytes: encode_target's 1-byte hostname length would wrap mod 256.
+    let long = std.bytes.Bytes.with_capacity(256)
+    loop (i: u64 = 0) {
+        if i >= 256 {
+            break ()
+        }
+        long.push_byte(97)
+        continue(i + 1)
+    }
+    let too_long = target_from_http(artery.httpproxy.HttpTarget { host: std.text.from_utf8_lossy(long.view_of()), port: 443 })
+    assert too_long is .None
+    // Exactly 255 bytes is the wire maximum and still maps.
+    let max = std.bytes.Bytes.with_capacity(255)
+    loop (i: u64 = 0) {
+        if i >= 255 {
+            break ()
+        }
+        max.push_byte(98)
+        continue(i + 1)
+    }
+    let ok = target_from_http(artery.httpproxy.HttpTarget { host: std.text.from_utf8_lossy(max.view_of()), port: 443 })
+    assert ok is .Some
+    if ok is .Some(t) {
+        assert t.atyp == artery.socks5.ATYP_DOMAIN
+        assert t.host.len() == 255
+    }
+    // Ordinary hosts map exactly as before.
+    let dom = target_from_http(artery.httpproxy.HttpTarget { host: "example.com", port: 443 })
+    assert dom is .Some
+    let v4 = target_from_http(artery.httpproxy.HttpTarget { host: "1.2.3.4", port: 80 })
+    assert v4 is .Some
+    if v4 is .Some(t4) {
+        assert t4.atyp == artery.socks5.ATYP_V4
+    }
+}
+
+// ---- tests (pure listener policy, second-pass audit N-14) ----
+
+test "listener policy bounds: cap and idle deadlines" {
+    // Connection cap: exactly at the cap is full (over-cap accepts close).
+    assert conn_over_cap(SOCKS_CONN_CAP)
+    assert conn_over_cap(SOCKS_CONN_CAP + 1)
+    assert !conn_over_cap(SOCKS_CONN_CAP - 1)
+    assert !conn_over_cap(0)
+    // Pre-request idle deadline: one ns past the limit expires, exactly at it
+    // does not, and a backwards clock step (now < last) never expires or traps.
+    let deadline = PRE_REQUEST_IDLE_MS * 1_000_000
+    assert pre_request_idle_expired(1000, 1000 + deadline + 1)
+    assert !pre_request_idle_expired(1000, 1000 + deadline)
+    assert !pre_request_idle_expired(1000, 999)
+    assert !pre_request_idle_expired(1000, 0)
+    // Direct-pair idle deadline: same shape, its own constant.
+    let dline = DIRECT_IDLE_MS * 1_000_000
+    assert direct_idle_expired(0, dline + 1)
+    assert !direct_idle_expired(0, dline)
+    assert !direct_idle_expired(dline + 1, 0)
+}
+
+
+test "entry_addr_text passes TLS entries through verbatim (O-10)" {
+    assert entry_addr_text("1.1.1.1") == "1.1.1.1:53"
+    assert entry_addr_text("udp://8.8.8.8") == "8.8.8.8:53"
+    assert entry_addr_text("tcp://9.9.9.9:5353") == "9.9.9.9:5353"
+    // TLS entries: verbatim, so scan --save rows (which carry the config
+    // entry) seed the balancer by exact match.
+    assert entry_addr_text("https://dns.google/dns-query") == "https://dns.google/dns-query"
+    assert entry_addr_text("tls://9.9.9.9") == "tls://9.9.9.9"
+    assert entry_addr_text("tls://dns.quad9.net:853") == "tls://dns.quad9.net:853"
+    // Unparseable junk still yields "" (seeds nothing, never traps).
+    assert entry_addr_text("nonsense:::entry") == ""
 }

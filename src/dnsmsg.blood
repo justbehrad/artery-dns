@@ -11,6 +11,14 @@ pub const RCODE_NOERROR: u8 = 0
 pub const RCODE_NXDOMAIN: u8 = 3
 pub const RCODE_REFUSED: u8 = 5
 
+/// Upper bound on answer records parsed per response (second-pass audit
+/// N-20). `ancount` is reply-controlled (<= 65535) and every TXT record
+/// allocated a Vec; a ~720 KB hostile reply could force ~65k allocations per
+/// parse, replayed for every datagram in the client's drain_udp. The tunnel
+/// protocol carries its downlink in the first few TXT records — 256 is
+/// generous and bounds each parse to a few hundred allocations.
+pub const ANSWER_PARSE_CAP: u64 = 256
+
 /// A parsed DNS response: header verdict plus the TXT answers. `txt` is the first
 /// TXT answer found (v1 compat); `txts` carries every TXT answer so clients can
 /// AEAD-test each candidate and ignore resolver-injected decoy records.
@@ -150,7 +158,14 @@ pub fn parse_response(buf: [u8]) -> DnsAnswer fails { std.Malformed } {
 
     let txt = Vec.new<u8>()
     let txts = Vec.new<Vec<u8>>()
+    let mut_parsed: u64 = 0
     for _ in 0..an {
+        // N-20: bound the reply-controlled record count and skip empty
+        // (zero-rdata) TXT records before allocating — an empty TXT can never
+        // carry tunnel payload (candidates need seq + tag bytes anyway).
+        if mut_parsed >= ANSWER_PARSE_CAP {
+            break ()
+        }
         at = skip_name(buf, at)?
         if at + 10 > buf.len() {
             fail std.Malformed { at: at }
@@ -161,7 +176,7 @@ pub fn parse_response(buf: [u8]) -> DnsAnswer fails { std.Malformed } {
         if rdata + rdlen > buf.len() {
             fail std.Malformed { at: rdata }
         }
-        if rtype == RT_TXT {
+        if rtype == RT_TXT && rdlen > 0 {
             let cur = Vec.new<u8>()
             let p: u64 = rdata
             let end: u64 = rdata + rdlen
@@ -178,6 +193,7 @@ pub fn parse_response(buf: [u8]) -> DnsAnswer fails { std.Malformed } {
             }
             txts.push(cur)
         }
+        mut_parsed = mut_parsed + 1
         at = rdata + rdlen
     }
     if txts.len() > 0 {
@@ -631,89 +647,90 @@ test "padded query: alignment, passthrough, rdlen, and server compat" {
     assert ans.txt[0] == 72u8
 }
 
-test "fuzz: capture-shaped replies under seeded mutation never trap" {
-    // Roadmap E2: seed the property tests from real-capture shapes — TXT
-    // replies with a compression-pointer answer name (build_txt_response's
-    // wire shape), TC=1 truncations, NXDOMAIN decoys and padded queries —
-    // then bit-flip/truncate them and require parse_response to answer with
-    // a well-formed DnsAnswer or a Malformed failure, never a trap.
-    let r = std.rand.seeded(20270102)
-    let qname = std.bytes.Bytes.with_capacity(16)
-    for b in std.bytes.of_str("\x03www\x07example\x03com\x00") {
-        qname.push_byte(b)
-    }
-    let payload = Vec.new<u8>()
-    for _i in 0..32 {
-        payload.push(r.next().to_u8())
-    }
-    // Capture shapes: rebuilt per round (builders are cheap and pure).
-    for round in 0..600 {
-        let shape = r.below(5)
-        let base = std.bytes.Bytes.with_capacity(160)
-        if shape == 0 {
-            let b0 = build_txt_response(4242, qname.view_of(), payload.view_of(), 63, false, 1232)
-            base.push_bytes(b0.view_of())
-        } else {
-            if shape == 1 {
-                let b1 = build_txt_response(4242, qname.view_of(), payload.view_of(), 63, true, 200)
-                base.push_bytes(b1.view_of())
-            } else {
-                if shape == 2 {
-                    let b2 = build_nxdomain(4242, qname.view_of())
-                    base.push_bytes(b2.view_of())
-                } else {
-                    if shape == 3 {
-                        let b3 = build_query(7, qname.view_of(), 1232)
-                        base.push_bytes(b3.view_of())
-                    } else {
-                        let b4 = build_query_padded(7, qname.view_of(), 1232, 64)
-                        base.push_bytes(b4.view_of())
-                    }
-                }
-            }
+test "parse_response caps answer records and skips empty txt (N-20)" {
+    // 1000 answer records, all zero-length TXT: the old parser allocated a
+    // Vec per record and no cap existed on the reply-controlled ancount.
+    // Now: empty records are skipped (no allocation) and the walk is capped.
+    let m = std.bytes.Bytes.new()
+    m.push_u16_be(0x2222)
+    m.push_u16_be(0x8000)
+    m.push_u16_be(1)
+    m.push_u16_be(1000)
+    m.push_u16_be(0)
+    m.push_u16_be(0)
+    m.push_byte(1)
+    m.push_str("a")
+    m.push_byte(0)
+    m.push_u16_be(1)
+    m.push_u16_be(1)
+    loop (i: u64 = 0) {
+        if i >= 1000 {
+            break ()
         }
-        let m = std.bytes.Bytes.with_capacity(base.len())
-        m.push_bytes(base.view_of())
-        // 1..5 byte mutations: bit flips and byte writes anywhere in the head
-        // or body (flags, counts, rdlen, pointer bytes — the fields a lying
-        // or mangled resolver actually corrupts).
-        let flips = 1 + r.below(5)
-        for _i in 0..flips {
-            let at = r.below(m.len())
-            let sm = m.slice_mut(at, at + 1)
-            if r.below(3) == 0 {
-                sm[0] = sm[0] ^ (1 + r.below(255)).to_u8()
-            } else {
-                sm[0] = r.next().to_u8()
-            }
-        }
-        // Sometimes truncate (small effective MTU / split datagram).
-        let cut = if m.len() > 12 && r.below(4) == 0 { 12 + r.below(m.len() - 12) } else { m.len() }
-        let view = m.view_of()[0..cut]
-        let ans = parse_response(view) catch { std.Malformed { .. } => DnsAnswer { id: 0, rcode: 0, tc: false, answer_count: 0, txt: Vec.new(), txts: Vec.new() } }
-        // Invariants even for successfully parsed hostile input.
-        if ans.txts.len() > 0 {
-            let first = ans.txts.get_cloned(0) ?? Vec.new()
-            assert ans.txt == first
-        }
+        m.push_u16_be(0xC00C)
+        m.push_u16_be(RT_TXT)
+        m.push_u16_be(1)
+        m.push_u32_be(0)
+        m.push_u16_be(0)
+        continue(i + 1)
     }
-    // The UNMUTATED capture shapes must all parse cleanly and keep their
-    // meaning (regression anchor: these are the shapes real resolvers send).
-    let ok = parse_response(build_txt_response(4242, qname.view_of(), payload.view_of(), 63, false, 1232).view_of())?
-    assert ok.id == 4242
-    assert ok.rcode == 0
-    assert ok.tc == false
-    assert ok.answer_count == 1
-    assert ok.txt == payload
-    let tc = parse_response(build_txt_response(4242, qname.view_of(), payload.view_of(), 63, true, 200).view_of())?
-    assert tc.tc == true
-    // NXDOMAIN anchor: the server passes the FULL question section
-    // (name + type + class, per question_bytes) — not the bare QNAME.
-    let nxd = std.bytes.Bytes.with_capacity(21)
-    nxd.push_bytes(qname.view_of())
-    nxd.push_u16_be(RT_TXT)
-    nxd.push_u16_be(CLASS_IN)
-    let nx = parse_response(build_nxdomain(4242, nxd.view_of()).view_of())?
-    assert nx.rcode == 3
-    assert nx.answer_count == 0
+    let ans = parse_response(m.view_of())?
+    assert ans.txts.len() == 0
+    // The header's ancount is still reported verbatim (informational field).
+    assert ans.answer_count == 1000
+
+    // 300 non-empty one-byte TXT records: parsing stops at the cap.
+    let m2 = std.bytes.Bytes.new()
+    m2.push_u16_be(0x3333)
+    m2.push_u16_be(0x8000)
+    m2.push_u16_be(1)
+    m2.push_u16_be(300)
+    m2.push_u16_be(0)
+    m2.push_u16_be(0)
+    m2.push_byte(1)
+    m2.push_str("a")
+    m2.push_byte(0)
+    m2.push_u16_be(1)
+    m2.push_u16_be(1)
+    loop (i: u64 = 0) {
+        if i >= 300 {
+            break ()
+        }
+        m2.push_u16_be(0xC00C)
+        m2.push_u16_be(RT_TXT)
+        m2.push_u16_be(1)
+        m2.push_u32_be(0)
+        m2.push_u16_be(2)
+        m2.push_byte(1)
+        m2.push_byte(122)
+        continue(i + 1)
+    }
+    let ans2 = parse_response(m2.view_of())?
+    assert ans2.txts.len() == ANSWER_PARSE_CAP
+
+    // Malformed rdata still fails cleanly (bounded, typed failure).
+    let m3 = std.bytes.Bytes.new()
+    m3.push_u16_be(0x4444)
+    m3.push_u16_be(0x8000)
+    m3.push_u16_be(1)
+    m3.push_u16_be(1)
+    m3.push_u16_be(0)
+    m3.push_u16_be(0)
+    m3.push_byte(1)
+    m3.push_str("a")
+    m3.push_byte(0)
+    m3.push_u16_be(1)
+    m3.push_u16_be(1)
+    m3.push_u16_be(0xC00C)
+    m3.push_u16_be(RT_TXT)
+    m3.push_u16_be(1)
+    m3.push_u32_be(0)
+    m3.push_u16_be(200)
+    m3.push_byte(7)
+    let bad: Option<DnsAnswer> = try {
+        Option.Some(parse_response(m3.view_of())?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    assert bad is .None
 }

@@ -1,65 +1,46 @@
 # Changelog
 
-## Unreleased
+## Unreleased — second-pass audit wave (client/scan)
 
-<<<<<<< HEAD
-+ `examples/cdn/worker.js` — an RFC 8484 Worker on your own domain relaying
-  `/dns-query` to the VPS over the existing RFC 7766 TCP-DNS path
-  (`listen_tcp`). Server-side infra only; the client gains one ordinary
-  `https://` resolver entry (L3, opt-in, additive).
-  stateless PONG, and the padded DATA query frozen byte-exact in
-  `src/wirevectors.blood` + PROTOCOL.md (same commit).
-  ubuntu-latest for every push/PR.
-  socks5.parse_request, httpproxy parse family, rules text/CIDR,
-  dnsfwd framing, and dnsmsg replies seeded from real-capture shapes
-  (pointer-answer TXT, TC truncation, NXDOMAIN decoys, padded queries),
-  bit-flipped and truncated by a fixed-seed PRNG — 2200+ hostile inputs
-  per run, none may trap.
-  before any length guard on DOMAIN-atyp requests — a 4-byte request
-  `05 01 00 03` trapped the parser (local DoS against the SOCKS
-  listener). Now guarded and fuzz-anchored.
-  `--tls-sni-override`, rides `artery://` share links): decoy SNI for
-  `tls://`/`https://` resolver entries. The ClientHello presents the override
-  (DNS name or bare IP literal — a literal sends NO SNI and verifies via
-  iPAddress SANs), the dial target and DoH `Host:` header keep the REAL
-  endpoint, and web-PKI validation runs against the override name. Resolved
-  before any socket is opened; a malformed value is a loud startup error
-  (`sni_override_ok`: RFC 9525-shaped names, strict whitespace rules, all-
-  digit last labels refused, mirrored from `tls.ServerName.parse` so config
-  validation is never looser than dial time). With the key unset, wire
-  behavior is byte-identical to 2.1 (default-config identity tests).
-  `tls.awslc` binding hard-wires SSL_VERIFY_PEER and exposes no verify bypass
-  (an unknown JSON key would otherwise be silently ignored). Re-enable the
-  design when upstream adds verify modes; the refusal message names the gap.
-  certificate DER is not exposed by the TLS API (a SHA-256 pin cannot be
-  evaluated), and the first ClientHello flight is generated into a private
-  `Wire.tx` drained all-or-nothing (no partial flush). Exact upstream needs
-  documented in docs/HYBRID-TRANSPORTS §2.1 API-check block.
-- **Non-blocking upstream dials on the server** (roadmap C4, audit O-01, first
-  half): upstream dials (`dial_target`) no longer block the event loop. The
-  socket is created with `std.sys.Net.connect_start`; an `InProgress` dial
-  parks in a bounded pending-dial queue (registered for writability,
-  FIFO-ordered) and completes via `connect_finish` on the writable event. A
-  dial that misses `dial_timeout_ms` (new knob, default 4000, validated
-  100..60000) fails exactly like a refused connect: the app sees OPEN_ERR 2
-  through the normal path. Data arriving while a dial runs is buffered on the
-  pending dial (one dial per stream). The connect itself no longer stalls every
-  app connection; the remaining stall is the blocking `std.sys.Dns.resolve`
-  for a fresh domain target (no async resolver in std.sys — documented).
-- New pure dial-queue policy module `src/dialq.blood` (deadline math,
-  admission cap, FIFO expiry sweep) unit-tested in the VM engine; regression
-  tests named for the O-01 symptom.
-=======
-### Correctness / hygiene
+No wire-format change.
 
-- **Per-source rate-limit flood resilience** (audit O-07): when the tracked
-  source cap (65536) overflows, the server now evicts a small fixed batch of
-  the OLDEST tracked sources instead of wiping every token bucket — one
-  spoofed flood no longer resets everyone's budget.
-- **Bounded outstanding RTT stamps** (audit O-08): per-resolver `sent_stamps`
-  is capped at `window * 4` (oldest dropped), so a wedged congestion window
-  with lost ACKs can no longer grow client memory unbounded.
->>>>>>> fd438b37cc2f37e4f2fd0ed83e93a7ed25fa56d3
+### Client hardening (second-pass audit N-fixes)
+
+- **N-11 (High)** — HTTP proxy pre-auth UTF-8 trap: header lookup and Basic
+  auth judge complete heads on RAW bytes (no fixed-offset str slices of
+  attacker text); auth is checked only after `is_complete` (also fixes the
+  split-segment 407+close bug).
+- **N-12 (High)** — SOCKS5 now honors RFC 1929 when `socks_user`/`socks_pass`
+  are configured (the subnegotiation helpers were dead code and a
+  LAN-exposed listener was an open proxy); non-offering clients are refused.
+- **N-13 (High)** — split-tunnel `domain_suffix_match` goes byte-wise (the
+  server's A-04 fix ported); multibyte CONNECT hosts can no longer trap the
+  client when `rules_file` is set.
+- **N-14 (High)** — local listeners bound: 256-conn cap, pre-request idle
+  sweep (60 s), relay-pair idle sweep (300 s), and BIND/UDP-ASSOCIATE are
+  answered with reply code 7 and closed instead of hanging forever.
+- **N-16 (Medium)** — the last raw elapsed-time subtraction (`on_ack` RTT
+  sample) goes through the saturating `ns_since` helper.
+- **N-19 (Low)** — HTTP CONNECT hosts > 255 bytes are rejected (the compact
+  target header's 1-byte length would wrap mod 256).
+- **N-20 (Low)** — `parse_response` caps answer-record parsing at 256 and
+  skips empty TXT records before allocating (reply-controlled allocation
+  storm bounded).
+- **N-23 (Low)** — DoH reply path: absurd `Content-Length` values (> 65535)
+  fail cleanly instead of trapping; close-delimited DoH bodies (no
+  Content-Length) now dispatch at close_notify; chunked transfer coding is
+  rejected explicitly.
+
+### Scanner (first-pass audit O-04 / O-10)
+
+- `artery scan` / `artery check` verify `https://` and `tls://` entries over
+  their real transports (RFC 8484 GET / RFC 7766 framed DoT, same encrypted
+  tunnel probe with timestamp-echo freshness); every result row carries a
+  `transport` field (`udp`/`dot`/`doh`) in the table, CSV, and
+  `resolvers.json` (the field defaults to `udp`, so old history files keep
+  parsing). TLS rows keep the config entry verbatim, so `--save` history
+  seeds balancer health for TLS resolvers too. TLS probing needs a CA bundle;
+  without one TLS entries are reported unverified, never silently downgraded.
 
 ## 2.1.0 — 2027-01-02 (v2 protocol unchanged; big survivability + product release)
 

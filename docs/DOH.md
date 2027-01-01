@@ -48,14 +48,30 @@ Behavior:
   after 5 s and the resolver is struck so the pool rotates.
 - Requires the `tls.awslc` backend (AWS-LC, statically linked). The binary
   must be built natively; the pure-VM test engine cannot execute FFI.
-- SNI hardening (roadmap C2, HYBRID-TRANSPORTS §2): `tls_sni_override`
-  (default off) lets a client present a decoy SNI while dialing the real
-  endpoint — the `Host:` header keeps the real hostname, IP-literal
-  endpoints keep the audit-A-08 no-SNI/iPAddress behavior when the override
-  is unset, and web-PKI validation still applies (the server cert must cover
-  the override name). `tls_insecure` is validated but refused: the TLS
-  binding exposes no verify bypass. The 2027-01-02 API check (what exists,
-  what is blocked, exact upstream needs) lives in docs/HYBRID-TRANSPORTS §2.
+
+## Scanner verification (O-04)
+
+`artery scan` and `artery check` verify `https://` / `tls://` entries over
+their real transports, not just UDP:
+
+- **DoH** entries get an RFC 8484 `GET /dns-query?dns=…` probe (request built
+  by the same `dotransport.build_request` the client uses; replies are
+  Content-Length bounded, or read-to-end for close-delimited responses).
+- **DoT** entries get an RFC 7766 length-prefixed probe over TLS.
+- Both run the same two-stage pipeline as the UDP path: a plain TXT probe
+  (rcode + RTT prove the resolver forwards to your NS), then the encrypted
+  probe HELLO whose verified, timestamp-echoing HELLO_ACK proves the tunnel
+  path end-to-end. The per-resolver `max_query` binary search stays UDP-only
+  (the tunnel uplink budget is set by config/domain, not by TLS — TLS rows
+  show `0` there).
+- Rows are tagged with a `transport` field (`udp` / `dot` / `doh`) in the
+  table, `--csv` output, and `resolvers.json`; TLS rows keep the config entry
+  verbatim, so `--save` history seeds the client balancer for TLS resolvers
+  too (pre-O-04 history files keep parsing — the field defaults to `udp`).
+- TLS probing requires a CA bundle (`ca-certificates` or `$SSL_CERT_FILE`);
+  without one, TLS entries are reported unverified rather than silently
+  judged. TLS exchanges are blocking (the scanner is sequential by design)
+  and each probe exchange opens one fresh TLS session.
 
 ## What this buys — and what it does not
 

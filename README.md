@@ -78,7 +78,10 @@ lives in [docs/PROTOCOL.md](docs/PROTOCOL.md) and [CHANGELOG.md](CHANGELOG.md):
 - **End-to-end verified resolver scanner** (`artery scan`): per-resolver RTT,
   forwarding check with rcode, an encrypted tunnel probe whose freshness is
   proven by a timestamp echo (no clock trust needed), and a binary-searched
-  MTU probe that measures the real per-query budget. `--csv` for scripts.
+  MTU probe that measures the real per-query budget. `https://`/`tls://`
+  entries are verified over their real transports (RFC 8484 GET / RFC 7766
+  framed DoT) and every row is tagged with its transport in the table, CSV,
+  and `resolvers.json`. `--csv` for scripts.
 - **Resolver pool with four strategies**: `failover` (watchdog + strikes +
   cooldown, strikes only resolvers actually outstanding), `roundrobin`,
   `mirror` (send to K, first reply wins), `aggregate` (spread the window
@@ -198,15 +201,26 @@ serving you a dead tunnel (the v1 failure mode).
 ```
 
 ```
-resolver                     rtt   rcode  tunnel  max_query
-1.1.1.1:53                   42    3      yes     117
-8.8.8.8:53                   38    3      yes     117
+resolver                     trans   rtt   rcode  tunnel  max_query
+1.1.1.1:53                   udp     42    3      yes     117
+8.8.8.8:53                   udp     38    3      yes     117
+https://dns.google/dns-query doh     61    3      yes     0
+tls://9.9.9.9                dot     55    3      yes     0
 ```
 
 `tunnel=yes` means the *encrypted tunnel path* through that resolver was
 verified end-to-end (timestamp-echo freshness — replay-proof). Keep
 `query_payload` at or below the smallest `max_query`. `--csv` for scripts;
 `artery check` runs the same probes as a pass/fail self-test.
+
+`https://` and `tls://` entries are probed over their real transports (RFC
+8484 GET / RFC 7766 framed DoT, with the same encrypted tunnel probe) —
+`max_query` is measured on the UDP path only (the uplink budget is set by
+your config/domain, not by TLS), so TLS rows show `0` there. TLS probing
+needs a CA bundle (`ca-certificates` or `$SSL_CERT_FILE`); without one, TLS
+entries are reported unverified instead of silently downgraded. `--save`
+rows carry a `transport` field, and `artery check` verifies TLS entries the
+same way.
 
 ### 5. Use it
 
@@ -268,13 +282,10 @@ files. Key v2 knobs:
 | `poll_ms` / `idle_poll_ms` / `idle_backoff_max_ms` | `100`/`2000`/`60000` | poll cadence with idle backoff |
 | `timeout_ms` | `900` | watchdog: silence → failover, 3 silent rounds → re-HELLO |
 | `max_qps_per_src` | `20` | per-source token bucket (server, pre-auth) |
-| `dial_timeout_ms` | `4000` | deadline for one non-blocking dial (client relays/resolvers, server upstreams); expiry = normal connect failure |
 | `allow_targets` / `blocked_targets` | empty | server egress filter (domain suffixes) |
 | `scan_interval_ms` | `0` | background e2e re-scan of the resolver pool |
 | `history_file` | empty | `resolvers.json` from `scan --save`; seeds pool health |
 | `rules_file` | empty | split-tunnel rules (DOMAIN-SUFFIX / IP-CIDR → direct\|tunnel) |
-| `tls_sni_override` | empty | decoy SNI for `tls://`/`https://` resolvers (opt-in; Host header keeps the real name; cert must cover the override — docs/HYBRID-TRANSPORTS §2) |
-| `tls_insecure` | `false` | reserved: refused at startup — the TLS binding exposes no verify bypass yet (docs/HYBRID-TRANSPORTS §2 API check) |
 | `dns_listen` / `dns_forward` | off / `1.1.1.1:53` | local DNS answered through the tunnel |
 | `edns_pad` / `pacing` | off / on | EDNS0 query padding / RTT-spread sending |
 | `lang` | `en` | CLI strings language (`en` \| `fa`) |
@@ -300,10 +311,6 @@ files. Key v2 knobs:
   AEAD-open with cid+seq-bound AAD; hijacked resolvers fail the tag and are
   answered with NXDOMAIN.
 
-When even your VPS IP is blocked: CDN-front the authoritative hop on your
-own domain (L3) — recipe in [docs/DEPLOY.md §8](docs/DEPLOY.md) with the
-relay Worker in `examples/cdn/worker.js`.
-
 Protocol details: [docs/PROTOCOL.md](docs/PROTOCOL.md).
 Comparison with the tools that inspired it: [docs/COMPARISON.md](docs/COMPARISON.md).
 Troubleshooting the top failures: [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
@@ -323,7 +330,7 @@ src/socks5.blood      SOCKS5 handshake (+ auth), compact target header
 src/httpproxy.blood   HTTP CONNECT + PAC for the optional HTTP listener
 src/client.blood      client event loop (proxies + pump + pool + HUD)
 src/server.blood      server event loop (UDP+TCP :53, sessions, upstream)
-src/scan.blood        resolver scanner (plain / e2e / binary-search MTU)
+src/scan.blood        resolver scanner (plain / e2e / binary-search MTU; DoT/DoH transport probes)
 src/config.blood      config structs, exact budget math, validation, share links
 src/setup.blood       `artery setup` wizard (pure plan builder + thin shell)
 src/i18n.blood        en/fa CLI string table (`--lang`)

@@ -28,6 +28,11 @@ pub struct ScanResult {
     pub rcode: u8
     pub tunnel_ok: bool
     pub max_ping: u64
+    /// Which transport the probes rode (first-pass audit O-04): "udp" for
+    /// plain entries, "dot" for tls://, "doh" for https://. TLS rows carry
+    /// the CONFIG entry verbatim in `addr` so history seeding matches
+    /// client.entry_addr_text.
+    pub transport: str
 }
 
 /// One per-resolver row of `resolvers.json` (written by `run_with_save` /
@@ -41,6 +46,10 @@ pub struct SavedScan {
     pub rcode: u64
     pub tunnel_ok: bool
     pub max_ping: u64
+    /// Defaults to "udp": resolvers.json files written before O-04 carry no
+    /// transport field and must keep parsing (the std.json struct default
+    /// fills it), and plain entries are probed over UDP exactly as before.
+    pub transport: str = "udp"
 }
 
 /// Whole saved scan file: the `saved_unix_ms` timestamp plus one row per
@@ -196,7 +205,7 @@ fn open_reply(keys: artery.cryptoutil.SessionKeys, cid: [u8; 5], reply: [u8], ex
 
 /// Scans every resolver sequentially; prints findings. Exit code: 0 when at
 /// least one resolver verified end-to-end, 1 otherwise (CI/check friendly).
-pub fn run(move domain: str, psk_b64: str, resolvers: Vec<str>, timeout_ms: u64, csv: bool) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { std.Malformed, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.sys.IoError } {
+pub fn run(move domain: str, psk_b64: str, resolvers: Vec<str>, timeout_ms: u64, csv: bool) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Dns, std.os.Libc, tls.Tls } fails { std.Malformed, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.sys.IoError } {
     run_with_save(move domain, psk_b64, resolvers, timeout_ms, csv, "")?
 }
 
@@ -204,7 +213,7 @@ pub fn run(move domain: str, psk_b64: str, resolvers: Vec<str>, timeout_ms: u64,
 /// `resolvers.json` (one SavedScan row per result under a top-level
 /// `saved_unix_ms`) so the client seeder can reseed balancer health via
 /// `load_history`. A failed write is reported but never changes the exit code.
-pub fn run_with_save(move domain: str, psk_b64: str, resolvers: Vec<str>, timeout_ms: u64, csv: bool, save_path: str) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { std.Malformed, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.sys.IoError } {
+pub fn run_with_save(move domain: str, psk_b64: str, resolvers: Vec<str>, timeout_ms: u64, csv: bool, save_path: str) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Dns, std.os.Libc, tls.Tls } fails { std.Malformed, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.sys.IoError } {
     if !artery.config.domain_ok(domain) {
         artery.log.error("invalid domain")
         return 1
@@ -213,17 +222,19 @@ pub fn run_with_save(move domain: str, psk_b64: str, resolvers: Vec<str>, timeou
     let key_id = artery.cryptoutil.key_id(psk.view_of())?
     // Defensive clamp: a 0 timeout would make every probe time out instantly.
     let tmo = if timeout_ms < 100 { 100 } else { timeout_ms }
-    // Bind one UDP socket; its family must match every resolver we probe.
+    // Bind one UDP socket for the PLAIN entries; its family must match every
+    // resolver we probe over UDP. TLS entries (O-04) dial their own TCP
+    // sockets per probe and never ride this socket, so mixed lists can still
+    // verify their https:// / tls:// members.
     let parsed = Vec.new<(std.sys.IpAddr, u16)>()
-    let mut_bad: u64 = 0
     for r in resolvers.view_of() {
-        let hp = artery.config.parse_host_port(r.clone(), 53)
+        if artery.dotransport.parse_endpoint(r) is .Some(_) {
+            continue ()
+        }
+        let hp = artery.config.parse_host_port(r, 53)
         match hp {
             .Some(pair) => parsed.push(pair),
-            .None => {
-                mut_bad = mut_bad + 1
-                artery.log.warn("skip bad resolver: ${r}")
-            },
+            .None => artery.log.warn("skip bad resolver: ${r}"),
         }
     }
     let mut_v6: u64 = 0
@@ -237,17 +248,30 @@ pub fn run_with_save(move domain: str, psk_b64: str, resolvers: Vec<str>, timeou
     let udp = std.sys.Net.socket(family, std.sys.SockKind.Datagram)?
     std.sys.Net.set_nonblocking(udp, true) catch { std.sys.IoError { .. } => () }
     let results = Vec.new<ScanResult>()
-    for pair in parsed.view_of() {
-        let skip = !all_v6 && pair.0 is std.sys.IpAddr.V6
-        if skip {
-            // Mixed lists ride the v4 socket; a v6-only path needs its own run.
-            let res = ScanResult { addr: show_addr(pair.0, pair.1), rtt_ms: 0, reachable: false, rcode: 0, tunnel_ok: false, max_ping: 0 }
-            results.push(res)
+    for r in resolvers.view_of() {
+        let ep_got = artery.dotransport.parse_endpoint(r)
+        if ep_got is .Some(ep) {
+            // O-04: https:// / tls:// entries get real transport probes (RFC
+            // 8484 GET / RFC 7766 framed DoT) instead of being skipped.
+            results.push(probe_tls_entry(ep, r.clone(), domain, psk.view_of(), key_id, tmo))
             continue ()
         }
-        let addr = std.sys.SocketAddr.from_ip(pair.0, pair.1)
-        let res: ScanResult = probe_one(udp, addr, show_addr(pair.0, pair.1), domain, psk.view_of(), key_id, tmo)
-        results.push(res)
+        let hp = artery.config.parse_host_port(r, 53)
+        match hp {
+            .None => continue (),
+            .Some(pair) => {
+                let skip = !all_v6 && pair.0 is std.sys.IpAddr.V6
+                if skip {
+                    // Mixed lists ride the v4 socket; a v6-only path needs its own run.
+                    let res = ScanResult { addr: show_addr(pair.0, pair.1), rtt_ms: 0, reachable: false, rcode: 0, tunnel_ok: false, max_ping: 0, transport: "udp" }
+                    results.push(res)
+                    continue ()
+                }
+                let addr = std.sys.SocketAddr.from_ip(pair.0, pair.1)
+                let res: ScanResult = probe_one(udp, addr, show_addr(pair.0, pair.1), domain, psk.view_of(), key_id, tmo)
+                results.push(res)
+            },
+        }
     }
     std.sys.Net.close_quiet(move udp)
     print_results(results, csv)
@@ -269,7 +293,7 @@ pub fn run_with_save(move domain: str, psk_b64: str, resolvers: Vec<str>, timeou
 fn encode_history(results: Vec<ScanResult>, saved_unix_ms: u64) -> str {
     let rows = Vec.new<SavedScan>()
     for r in results.view_of() {
-        rows.push(SavedScan { addr: r.addr.clone(), rtt_ms: r.rtt_ms, reachable: r.reachable, rcode: r.rcode.to_u64(), tunnel_ok: r.tunnel_ok, max_ping: r.max_ping })
+        rows.push(SavedScan { addr: r.addr.clone(), rtt_ms: r.rtt_ms, reachable: r.reachable, rcode: r.rcode.to_u64(), tunnel_ok: r.tunnel_ok, max_ping: r.max_ping, transport: r.transport.clone() })
     }
     std.json.encode<SavedHistory>(SavedHistory { saved_unix_ms: saved_unix_ms, results: rows })
 }
@@ -311,10 +335,11 @@ fn show_addr(ip: std.sys.IpAddr, port: u16) -> str {
     }
 }
 
-fn probe_one(udp: std.os.Fd, addr: std.sys.SocketAddr, move addr_str: str, domain: str, psk: [u8], key_id: u8, timeout_ms: u64) -> ScanResult needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
-    let res = ScanResult { addr: addr_str, rtt_ms: 0, reachable: false, rcode: 0, tunnel_ok: false, max_ping: 0 }
-    let mut_res = res
-    // 1. plain probe: random name under the domain -> NXDOMAIN proves forwarding.
+/// Builds the plain (reachable) probe query: a TXT lookup for a random label
+/// under the tunnel domain; the authoritative server answers NXDOMAIN, which
+/// proves the resolver forwards to your NS. Shared by the UDP path and the
+/// TLS transport probes (O-04).
+pub fn plain_probe_query(domain: str) -> std.bytes.Bytes needs { std.sys.Random } {
     let rnd = artery.cryptoutil.random_bytes(6) catch { _ => Vec.filled<u8>(6, 1u8) }
     let rnd_label = artery.b32.encode(rnd.view_of())
     let name = std.bytes.Bytes.new()
@@ -327,7 +352,14 @@ fn probe_one(udp: std.os.Fd, addr: std.sys.SocketAddr, move addr_str: str, domai
         }
     }
     name.push_byte(0)
-    let plain_q = artery.dnsmsg.build_query(0x1111, name.view_of(), 1232)
+    artery.dnsmsg.build_query(0x1111, name.view_of(), 1232)
+}
+
+fn probe_one(udp: std.os.Fd, addr: std.sys.SocketAddr, move addr_str: str, domain: str, psk: [u8], key_id: u8, timeout_ms: u64) -> ScanResult needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let res = ScanResult { addr: addr_str, rtt_ms: 0, reachable: false, rcode: 0, tunnel_ok: false, max_ping: 0, transport: "udp" }
+    let mut_res = res
+    // 1. plain probe: random name under the domain -> NXDOMAIN proves forwarding.
+    let plain_q = plain_probe_query(domain)
     let plain = exchange(udp, addr, plain_q.view_of(), timeout_ms)
     if plain.0 {
         mut_res.reachable = true
@@ -410,9 +442,253 @@ fn probe_parse_fail() -> artery.dnsmsg.DnsAnswer {
     artery.dnsmsg.DnsAnswer { id: 0, rcode: 0, tc: false, answer_count: 0, txt: Vec.new(), txts: Vec.new() }
 }
 
+/// Which transport a resolver entry rides ("udp" | "dot" | "doh"). Pure.
+pub fn transport_of(entry: str) -> str {
+    match artery.dotransport.parse_endpoint(entry) {
+        .Some(ep) => if ep.dot { "dot" } else { "doh" },
+        .None => "udp",
+    }
+}
+
+/// Pure extraction of one DoT probe reply from the buffered TLS plaintext
+/// (O-04): the RFC 7766 frame. .None means "not complete yet"; the caller's
+/// deadline turns a reply that never completes into a failed probe.
+fn probe_extract_dot(inbox: [u8]) -> Option<Vec<u8>> {
+    let total_got = artery.dnstransport.complete_frame(inbox)
+    match total_got {
+        .Some(total) => {
+            if total == 0 {
+                return .None
+            }
+            .Some(artery.dnstransport.frame_payload(inbox, total).into_vec())
+        },
+        .None => .None,
+    }
+}
+
+/// Pure extraction of one DoH probe reply (O-04): the RFC 8484 body —
+/// Content-Length bounded, or read-to-end once the peer closed
+/// (Connection: close). .None means "not complete yet" (the caller's
+/// deadline turns a reply that never completes into a failed probe) or a
+/// head that will never yield a body (non-200/garbage).
+fn probe_extract_doh(inbox: [u8], ended: bool) -> Option<Vec<u8>> {
+    let head_got = artery.dotransport.parse_doh_response_head(inbox)
+    let head = match head_got {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if head.2 {
+        if inbox.len() >= head.0 + head.1 {
+            return .Some(inbox[head.0..head.0 + head.1].to_vec())
+        }
+        return .None
+    }
+    // No Content-Length: the body ends at the peer's close (ended).
+    if ended && inbox.len() > head.0 {
+        return .Some(inbox[head.0..inbox.len()].to_vec())
+    }
+    .None
+}
+
+/// One blocking probe exchange over TLS (O-04): TCP connect (the scanner is
+/// sequential/blocking by design, same documented limitation as the client's
+/// startup dials), a non-blocking handshake driven by a small sleep loop, one
+/// request (RFC 7766 framed query for DoT, RFC 8484 GET for DoH built by
+/// dotransport.build_request), one reply. Mirrors dotransport's event-loop
+/// state machine in blocking form; compile-checked only — the VM cannot
+/// execute the TLS backend.
+fn tls_exchange(ep: artery.dotransport.DohEndpoint, addr: std.sys.SocketAddr, q: [u8], move roots: tls.TrustStore, timeout_ms: u64) -> Option<Vec<u8>> needs { std.sys.Net, tls.Tls, std.sys.Clock } {
+    let t0 = std.time.wall_ns().to_u64()
+    let deadline = t0 + timeout_ms * 1_000_000
+    let got: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.connect(addr, Option.None)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let fd = match got {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => () }
+    let seed = artery.dotransport.handshake_seed()
+    let now = std.time.Timestamp { ns: std.time.wall_ns() }
+    let cfg = artery.dotransport.client_config_for(ep, move roots)
+    let hs_got: Option<tls.io.Handshake> = try {
+        Option.Some(tls.io.Handshake.client(cfg, fd, seed, now, (std.time.wall_ns() / 1_000_000).to_u64(), artery.dotransport.TLS_TIMEOUT_MS)?)
+    } catch {
+        _ => Option.None
+    }
+    let hs0 = match hs_got {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    // Drive the handshake to completion (it enforces its own deadline inside
+    // TLS_TIMEOUT_MS; our wall deadline bounds the whole exchange).
+    let mut_hs = hs0
+    let stream_opened: Option<tls.io.Stream> = loop {
+        if std.time.wall_ns().to_u64() > deadline {
+            tls.io.Handshake.close(mut_hs)
+            break .None
+        }
+        let now_ms = (std.time.wall_ns() / 1_000_000).to_u64()
+        let driven: Option<tls.io.Drive> = try {
+            Option.Some(tls.io.Handshake.drive(mut_hs, now_ms)?)
+        } catch {
+            _ => Option.None
+        }
+        match driven {
+            .Some(.Open { stream }) => break .Some(stream),
+            .Some(.Waiting { hs: hs2 }) => {
+                mut_hs = hs2
+                std.time.sleep(std.time.millis(2))
+            },
+            .None => break .None,
+        }
+    }
+    let stream0 = match stream_opened {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    // Write the request until the stream accepts it whole.
+    let req = artery.dotransport.build_request(ep, q)
+    let mut_stream = stream0
+    let written: bool = loop {
+        let wr = tls.io.Stream.write(mut_stream, req.view_of())
+        mut_stream = wr.0
+        match wr.1 {
+            .Moved { .. } => break true,
+            .Blocked => {
+                if std.time.wall_ns().to_u64() > deadline {
+                    break false
+                }
+                std.time.sleep(std.time.millis(2))
+            },
+            .Ended => break false,
+            .Failed { .. } => break false,
+        }
+    }
+    if !written {
+        tls.io.Stream.close(mut_stream)
+        return .None
+    }
+    // Read until one reply is extractable, the peer closes, or the deadline.
+    let inbox = std.bytes.Bytes.new()
+    let mut_msg: Option<Vec<u8>> = .None
+    loop {
+        let got_now = if ep.dot {
+            probe_extract_dot(inbox.view_of())
+        } else {
+            probe_extract_doh(inbox.view_of(), false)
+        }
+        if got_now is .Some(m) {
+            mut_msg = .Some(m)
+            break ()
+        }
+        let rd = tls.io.Stream.read(mut_stream, mut inbox)
+        mut_stream = rd.0
+        let mut_ended = false
+        match rd.1 {
+            .Moved { .. } => (),
+            .Blocked => std.time.sleep(std.time.millis(1)),
+            .Ended => mut_ended = true,
+            .Failed { .. } => break (),
+        }
+        if mut_ended || tls.io.Stream.peer_closed(mut_stream) {
+            // Close-delimited body (DoH without Content-Length) completes here.
+            let got_end = if ep.dot {
+                probe_extract_dot(inbox.view_of())
+            } else {
+                probe_extract_doh(inbox.view_of(), true)
+            }
+            if got_end is .Some(m2) {
+                mut_msg = .Some(m2)
+            }
+            break ()
+        }
+        if inbox.len() > artery.dotransport.INBOX_LIMIT {
+            break ()
+        }
+        if std.time.wall_ns().to_u64() > deadline {
+            break ()
+        }
+    }
+    tls.io.Stream.close(mut_stream)
+    mut_msg
+}
+
+/// Probes one https:// / tls:// entry end-to-end (O-04): the same two-stage
+/// pipeline as the UDP path — plain probe (rcode/RTT prove the resolver
+/// forwards to your NS) then the encrypted probe HELLO whose verified
+/// HELLO_ACK proves the tunnel path — carried over the entry's TLS
+/// transport. `addr` keeps the CONFIG entry verbatim so `resolvers.json`
+/// rows seed the client balancer through client.entry_addr_text (O-10).
+/// MTU binary search is deliberately UDP-only: it costs ~10 fresh TLS
+/// sessions per resolver and the tunnel uplink budget is governed by
+/// config/domain, not by the TLS transport (max_ping stays 0 for TLS rows).
+fn probe_tls_entry(ep: artery.dotransport.DohEndpoint, move entry: str, domain: str, psk: [u8], key_id: u8, timeout_ms: u64) -> ScanResult needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Stdio, tls.Tls } {
+    let transport = if ep.dot { "dot" } else { "doh" }
+    let res = ScanResult { addr: entry, rtt_ms: 0, reachable: false, rcode: 0, tunnel_ok: false, max_ping: 0, transport: transport }
+    let mut_res = res
+    // A TLS entry without a CA bundle cannot be verified — refuse loudly, no
+    // silent downgrade to a plain-DNS verdict.
+    let roots_got = artery.dotransport.load_trust()
+    let roots = match roots_got {
+        .Some(v) => v,
+        .None => {
+            artery.log.warn("scan: ${mut_res.addr}: no CA bundle found (tried /etc/ssl/certs/ca-certificates.crt, /etc/pki/tls/certs/ca-bundle.crt, /etc/ssl/cert.pem, SSL_CERT_FILE); TLS entry left unverified")
+            return mut_res
+        },
+    }
+    let ip_got = artery.dotransport.resolve_endpoint_host(ep.host)
+    let addr = match ip_got {
+        .Some(ip) => std.sys.SocketAddr.from_ip(ip, ep.port),
+        .None => {
+            artery.log.warn("scan: cannot resolve ${ep.host}; entry left unverified")
+            return mut_res
+        },
+    }
+    // 1. plain probe over the TLS transport.
+    let plain_q = plain_probe_query(domain)
+    let t0 = std.time.wall_ns().to_u64()
+    let plain = tls_exchange(ep, addr, plain_q.view_of(), move roots.clone(), timeout_ms)
+    if plain is .Some(reply) {
+        mut_res.reachable = true
+        mut_res.rtt_ms = artery.sess.ns_since(std.time.wall_ns().to_u64(), t0) / 1_000_000
+        let ans = artery.dnsmsg.parse_response(reply.view_of()) catch { std.Malformed { .. } => probe_parse_fail() }
+        mut_res.rcode = ans.rcode
+    }
+    // 2. e2e probe: encrypted probe HELLO; the HELLO_ACK must echo our
+    // timestamp (open_reply's freshness check) — same bar as the UDP path.
+    let mut_probe = artery.sess.new_send(16)
+    let cid_bytes = artery.cryptoutil.new_cid() catch { _ => [1u8; 5] }
+    let cid = cid_bytes
+    let keys = artery.cryptoutil.derive_keys(psk, cid) catch { _ => return mut_res }
+    let cid_label = artery.b32.encode(cid)
+    let now_ms = (std.time.wall_ns() / 1_000_000).to_u64()
+    let hello = artery.wire.make_hello(artery.sess.alloc_seq(mut mut_probe), now_ms, artery.wire.HELLO_FLAG_PROBE, 1232)
+    let e2e_q = build_tunnel_query(key_id, cid, cid_label, keys, hello, domain, artery.config.uplink_budget(domain))
+    if e2e_q is .Some(q) {
+        let e2e = tls_exchange(ep, addr, q.view_of(), move roots, timeout_ms)
+        if e2e is .Some(reply) {
+            let dg = open_reply(keys, cid, reply.view_of(), now_ms)
+            if dg is .Some(d) {
+                if d.kind == artery.wire.KIND_HELLO_ACK {
+                    mut_res.tunnel_ok = true
+                    if mut_res.rtt_ms == 0 {
+                        mut_res.rtt_ms = artery.sess.ns_since(std.time.wall_ns().to_u64(), now_ms * 1_000_000) / 1_000_000
+                    }
+                }
+            }
+        }
+    }
+    mut_res
+}
+
 fn print_results(results: Vec<ScanResult>, csv: bool) needs { std.sys.Stdio } {
     if csv {
-        std.sys.Stdio.write_out("resolver,reachable,rtt_ms,rcode,tunnel_ok,max_ping\n") catch { std.sys.IoError { .. } => () }
+        // transport is the LAST column so existing scripts reading the
+        // prefix columns keep working (O-04).
+        std.sys.Stdio.write_out("resolver,reachable,rtt_ms,rcode,tunnel_ok,max_ping,transport\n") catch { std.sys.IoError { .. } => () }
         for r in results.view_of() {
             let line = std.bytes.Bytes.new()
             line.push_str(r.addr)
@@ -426,14 +702,17 @@ fn print_results(results: Vec<ScanResult>, csv: bool) needs { std.sys.Stdio } {
             line.push_str(std.text.show<bool>(r.tunnel_ok))
             line.push_str(",")
             line.push_str(std.text.show<u64>(r.max_ping))
+            line.push_str(",")
+            line.push_str(r.transport)
             line.push_str("\n")
             std.sys.Stdio.write_out(line.view_of()) catch { std.sys.IoError { .. } => () }
         }
     } else {
-        std.sys.Stdio.write_out("resolver                     rtt   rcode  tunnel  max_query\n") catch { std.sys.IoError { .. } => () }
+        std.sys.Stdio.write_out("resolver                     trans   rtt   rcode  tunnel  max_query\n") catch { std.sys.IoError { .. } => () }
         for r in results.view_of() {
             let line = std.bytes.Bytes.new()
-            line.push_str(pad_right(r.addr.clone(), 28))
+            line.push_str(pad_right(r.addr, 28))
+            line.push_str(pad_right(r.transport, 8))
             line.push_str(pad_right(std.text.show<u64>(r.rtt_ms), 6))
             line.push_str(pad_right(std.text.show<u64>(r.rcode.to_u64()), 7))
             line.push_str(pad_right(if r.tunnel_ok { "yes" } else { "no" }, 8))
@@ -475,16 +754,26 @@ fn count_usable(results: Vec<ScanResult>) -> u64 {
 }
 
 test "scan result csv line" {
-    let r = ScanResult { addr: "8.8.8.8", rtt_ms: 42, reachable: true, rcode: 3, tunnel_ok: true, max_ping: 105 }
+    let r = ScanResult { addr: "8.8.8.8", rtt_ms: 42, reachable: true, rcode: 3, tunnel_ok: true, max_ping: 105, transport: "udp" }
     assert r.addr == "8.8.8.8"
     assert r.tunnel_ok
     assert r.rcode == 3
 }
 
+test "transport dispatch follows the entry scheme (O-04)" {
+    assert transport_of("https://dns.google/dns-query") == "doh"
+    assert transport_of("https://1.1.1.1") == "doh"
+    assert transport_of("tls://9.9.9.9") == "dot"
+    assert transport_of("tls://dns.quad9.net:853") == "dot"
+    assert transport_of("1.1.1.1") == "udp"
+    assert transport_of("udp://8.8.8.8") == "udp"
+    assert transport_of("tcp://9.9.9.9:5353") == "udp"
+}
+
 priv fn two_results() -> Vec<ScanResult> {
     let results = Vec.new<ScanResult>()
-    results.push(ScanResult { addr: "8.8.8.8:53", rtt_ms: 42, reachable: true, rcode: 3, tunnel_ok: true, max_ping: 180 })
-    results.push(ScanResult { addr: "9.9.9.9:53", rtt_ms: 0, reachable: false, rcode: 0, tunnel_ok: false, max_ping: 0 })
+    results.push(ScanResult { addr: "8.8.8.8:53", rtt_ms: 42, reachable: true, rcode: 3, tunnel_ok: true, max_ping: 180, transport: "udp" })
+    results.push(ScanResult { addr: "tls://dns.quad9.net", rtt_ms: 0, reachable: false, rcode: 0, tunnel_ok: false, max_ping: 0, transport: "dot" })
     results
 }
 
@@ -503,10 +792,19 @@ test "saved history json roundtrips rows and fields" {
     assert first.rcode == 3
     assert first.tunnel_ok
     assert first.max_ping == 180
+    assert first.transport == "udp"
     let second = got.get(1) ?? SavedScan { addr: "", rtt_ms: 0, reachable: false, rcode: 0, tunnel_ok: false, max_ping: 0 }
-    assert second.addr == "9.9.9.9:53"
+    assert second.addr == "tls://dns.quad9.net"
+    assert second.transport == "dot"
     assert !second.reachable
     assert !second.tunnel_ok
+    // O-04/O-10: a pre-O-04 file (no transport field) still parses and the
+    // defaulted field reads as "udp".
+    let legacy = "{\"saved_unix_ms\":1,\"results\":[{\"addr\":\"8.8.8.8:53\",\"rtt_ms\":42,\"reachable\":true,\"rcode\":3,\"tunnel_ok\":true,\"max_ping\":180}]}"
+    let rows = parse_history(legacy) ?? Vec.new()
+    assert rows.len() == 1
+    assert (rows.get(0) ?? SavedScan { addr: "", rtt_ms: 0, reachable: false, rcode: 0, tunnel_ok: false, max_ping: 0 }).transport == "udp"
+    assert (rows.get(0) ?? SavedScan { addr: "", rtt_ms: 0, reachable: false, rcode: 0, tunnel_ok: false, max_ping: 0 }).addr == "8.8.8.8:53"
     // Garbage of every shape yields .None, never a trap or partial rows.
     assert parse_history("") is .None
     assert parse_history("not json at all") is .None
@@ -525,7 +823,53 @@ test "save then load through the filesystem layer" {
         let first = rows.get(0) ?? SavedScan { addr: "", rtt_ms: 0, reachable: false, rcode: 0, tunnel_ok: false, max_ping: 0 }
         assert first.addr == "8.8.8.8:53"
         assert first.max_ping == 180
+        assert first.transport == "udp"
         // Missing or unreadable files yield .None instead of failing startup.
         assert load_history("/never-written.json") is .None
     }
+}
+
+
+test "probe reply extraction is transport-aware (O-04)" {
+    // DoT: RFC 7766 frame = 2-byte length + DNS message.
+    let dot_reply = std.bytes.Bytes.new()
+    dot_reply.push_u16_be(12)
+    dot_reply.push_u16_be(0x2222)
+    dot_reply.push_u16_be(0x8000)
+    dot_reply.push_u16_be(0)
+    dot_reply.push_u16_be(0)
+    dot_reply.push_u16_be(0)
+    dot_reply.push_u16_be(0)
+    let dot_got = probe_extract_dot(dot_reply.view_of())
+    assert dot_got is .Some
+    if dot_got is .Some(m) {
+        assert m.len() == 12
+    }
+    // Incomplete frame: keep waiting.
+    assert probe_extract_dot(dot_reply.view_of()[0..8]) is .None
+    // Zero-length prefix = corruption: never completes (caller's deadline fails it).
+    assert probe_extract_dot([0u8, 0u8, 1u8, 2u8]) is .None
+    // DoH with Content-Length: body is the exact CL-bounded slice.
+    let doh = std.bytes.Bytes.new()
+    doh.push_str("HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n")
+    doh.push_str("0123456789AB")
+    let doh_got = probe_extract_doh(doh.view_of(), false)
+    assert doh_got is .Some
+    if doh_got is .Some(b) {
+        assert b.len() == 12
+        let first_body = b.get(0) ?? 0u8
+        assert first_body == 48u8
+    }
+    // Body still short of Content-Length: waiting.
+    assert probe_extract_doh(doh.view_of()[0..20], false) is .None
+    // Close-delimited (no Content-Length): the body completes only at the close.
+    let cd = std.bytes.Bytes.new()
+    cd.push_str("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+    cd.push_str("12345678")
+    let cd_got = probe_extract_doh(cd.view_of(), true)
+    assert cd_got is .Some
+    if cd_got is .Some(b2) {
+        assert b2.len() == 8
+    }
+    assert probe_extract_doh(cd.view_of(), false) is .None
 }

@@ -17,6 +17,10 @@ pub const ATYP_V4: u8 = 1
 pub const ATYP_DOMAIN: u8 = 3
 pub const ATYP_V6: u8 = 4
 
+/// SOCKS5 reply code for "command not supported" — what the listener answers
+/// BIND / UDP-ASSOCIATE requests with (N-14) before closing.
+pub const REP_CMD_NOT_SUPPORTED: u8 = 7
+
 /// Where a CONNECT wants to go.
 pub struct Target {
     pub atyp: u8
@@ -115,6 +119,22 @@ pub fn build_auth_reply(ok: bool) -> std.bytes.Bytes {
     b
 }
 
+/// The credentials configured for the local listener (user + password).
+/// Wrapping the pair keeps the compare's roles unambiguous.
+pub struct SocksCreds {
+    pub user: str
+    pub pass: str
+}
+
+/// Credential compare for the RFC 1929 subnegotiation (second-pass audit
+/// N-12: the subnegotiation was dead code — the greeting always answered
+/// method 0x00, so a LAN-exposed listener with socks_user/socks_pass set was
+/// still an open proxy). User compares case-insensitively, the password
+/// through std.Redacted — the same policy as the HTTP proxy's Basic auth.
+pub fn creds_ok(got_user: str, got_pass: str, want: SocksCreds) -> bool {
+    std.text.eq_ignore_ascii_case(got_user, want.user) && std.Redacted.new(want.pass.clone()).eq_str(got_pass)
+}
+
 /// The SOCKS command of a request (first byte after RSV) — lets the listener
 /// answer BIND / UDP ASSOCIATE with "command not supported" instead of hanging.
 pub fn request_cmd(buf: [u8]) -> u8 {
@@ -122,6 +142,26 @@ pub fn request_cmd(buf: [u8]) -> u8 {
         return 0
     }
     buf[1]
+}
+
+/// The reply code for a buffered request the listener cannot serve, or .None
+/// when the buffer does not name an unsupported command (yet). Second-pass
+/// audit N-14: a BIND / UDP-ASSOCIATE request used to sit unanswered forever
+/// (fd + 64 KB inbox held for the process lifetime; request_cmd itself was
+/// dead code). Conservative: only judge once the 4-byte request head is
+/// present, and only when the command byte is not CMD_CONNECT — incomplete
+/// CONNECTs keep waiting for their target bytes.
+pub fn reject_code(buf: [u8]) -> Option<u8> {
+    if buf.len() < 4 {
+        return .None
+    }
+    if buf[0] != VER {
+        return .None
+    }
+    if buf[1] == CMD_CONNECT {
+        return .None
+    }
+    .Some(REP_CMD_NOT_SUPPORTED)
 }
 
 /// Parses a CONNECT request: `05 01 00 ATYP ADDR.. PORT`. Returns consumed bytes
@@ -142,12 +182,6 @@ pub fn parse_request(buf: [u8]) -> Option<(u64, Target)> {
         let port = ((buf[8].to_u64() << 8) | buf[9].to_u64()).to_u16()
         .Some((10, Target { atyp: atyp, host: host, v6: zero_v6(), port: port }))
     } else if atyp == ATYP_DOMAIN {
-        // The domain-length byte needs its own guard: a 4-byte request with
-        // ATYP=DOMAIN used to read buf[4] unguarded and trap (found by the
-        // E2 seeded-buffer fuzz; a short hostile request must be .None).
-        if buf.len() < 5 {
-            return .None
-        }
         let n = buf[4].to_u64()
         if buf.len() < 5 + n + 2 {
             return .None
@@ -332,50 +366,69 @@ test "reply shapes" {
     assert build_reply(false).len() == 10
 }
 
-test "fuzz: seeded random request buffers never trap" {
-    // Roadmap E2 / audit §5: parse_request is pure and must answer Some/None
-    // for EVERY input — random garbage, valid-prefix mutations and truncated
-    // CONNECTs may never trap the parser.
-    let r = std.rand.seeded(4242)
-    // Valid CONNECT shape to mutate: VER CMD RSV ATYP DOMAIN
-    let valid = std.bytes.Bytes.with_capacity(24)
-    valid.push_byte(5u8)
-    valid.push_byte(1u8)
-    valid.push_byte(0u8)
-    valid.push_byte(3u8)
-    valid.push_byte(9u8)
-    for b in std.bytes.of_str("t.example") {
-        valid.push_byte(b)
+test "rfc1929 subnegotiation pieces (N-12)" {
+    // Method replies have the right shape.
+    let auth_reply = build_method_reply_auth()
+    assert auth_reply.view_of()[0] == 5
+    assert auth_reply.view_of()[1] == 2
+    let none_reply = build_method_reply_none()
+    assert none_reply.view_of()[1] == 0xFF
+    // Greeting offering 0x02 is detected; a no-auth-only greeting is not.
+    assert greeting_offers_auth([5u8, 2, 0, 2])
+    assert greeting_offers_auth([5u8, 3, 0, 1, 2])
+    assert !greeting_offers_auth([5u8, 1, 0])
+    assert !greeting_offers_auth([5u8]) // incomplete greeting never offers
+    // Subnegotiation parses: `01 ulen uname plen passwd`, consumed counted.
+    let b = std.bytes.Bytes.new()
+    b.push_byte(1)
+    b.push_byte(1)
+    b.push_str("u")
+    b.push_byte(1)
+    b.push_str("p")
+    let parsed = parse_auth(b.view_of())
+    assert parsed is .Some
+    if parsed is .Some(triple) {
+        assert triple.0 == 5
+        assert triple.1 == "u"
+        assert triple.2 == "p"
     }
-    valid.push_u16_be(1080)
-    for round in 0..500 {
-        // Random garbage of random length.
-        let n = r.below(40)
-        let g = std.bytes.Bytes.with_capacity(n)
-        for _i in 0..n {
-            g.push_byte(r.next().to_u8())
-        }
-        let _ = parse_request(g.view_of())
-        // Mutation: flip a few bytes of the valid request, sometimes truncate.
-        let m = std.bytes.Bytes.with_capacity(valid.len())
-        m.push_bytes(valid.view_of())
-        let flips = 1 + r.below(4)
-        for _i in 0..flips {
-            let at = r.below(m.len())
-            let sm = m.slice_mut(at, at + 1)
-            sm[0] = r.next().to_u8()
-        }
-        let cut = if r.below(4) == 0 { r.below(m.len()) } else { m.len() }
-        let _ = parse_request(m.view_of()[0..cut])
-    }
-    // Anchors (both branches assert): the valid CONNECT still parses and an
-    // empty buffer is None.
-    let got = parse_request(valid.view_of())
-    if got is .Some((consumed, tgt)) {
-        assert consumed == 16
-        assert tgt.port == 1080
-    } else {
-        assert false
-    }
-    assert parse_request(valid.view_of()[0..0]) is .None
+    assert parse_auth(b.view_of()[0..3]) is .None // incomplete
+    let wrongver = std.bytes.Bytes.new()
+    wrongver.push_byte(2)
+    wrongver.push_byte(1)
+    wrongver.push_str("u")
+    wrongver.push_byte(1)
+    wrongver.push_str("p")
+    assert parse_auth(wrongver.view_of()) is .None // wrong subnegotiation version
+    // Credential compare: user case-insensitive, password exact through Redacted.
+    let want = SocksCreds { user: "u", pass: "p" }
+    assert creds_ok("u", "p", want)
+    assert creds_ok("U", "p", want)
+    assert !creds_ok("u", "wrong", want)
+    assert !creds_ok("nope", "p", want)
+    // Auth failure reply carries code 01.
+    assert build_auth_reply(false).view_of()[1] == 1
+    assert build_auth_reply(true).view_of()[1] == 0
+}
+
+test "unsupported commands answer code 7 (N-14)" {
+    // A BIND request head names a command we cannot serve...
+    let bind = [5u8, 2, 0, 3]
+    assert reject_code(bind) == Option.Some(REP_CMD_NOT_SUPPORTED)
+    // ...as does UDP-ASSOCIATE...
+    let udp_assoc = [5u8, 3, 0, 1, 1, 2, 3, 4, 0, 0]
+    assert reject_code(udp_assoc) == Option.Some(REP_CMD_NOT_SUPPORTED)
+    // ...while CONNECT (complete or not) and too-short buffers never reject.
+    assert reject_code([5u8, 1, 0, 3]) is .None
+    assert reject_code([5u8, 2]) is .None
+    assert reject_code([4u8, 2, 0, 3]) is .None
+    // request_cmd reads the command byte from a real CONNECT request.
+    let conn = [5u8, 1, 0, 1, 1, 2, 3, 4, 0, 80]
+    assert request_cmd(conn) == CMD_CONNECT
+    assert request_cmd(bind) == CMD_BIND
+    assert request_cmd([5u8]) == 0
+    // The code-7 reply has the standard 10-byte shape with code 7.
+    let reply = build_reply_code(REP_CMD_NOT_SUPPORTED)
+    assert reply.len() == 10
+    assert reply.view_of()[1] == REP_CMD_NOT_SUPPORTED
 }

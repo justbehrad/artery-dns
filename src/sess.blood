@@ -746,7 +746,10 @@ pub fn on_ack(mut ss: SendState, ack_base: u32, mask: u64, now_ns: u64) {
                 let tries = pv.tries
                 let first = pv.first_ns
                 if pseq == sample_seq && tries == 1 {
-                    let sample_ms = (now_ns - first) / 1_000_000
+                    // A-06/N-16: the one remaining raw subtraction — a wall
+                    // clock stepping backwards between queueing and the ACK
+                    // trapped here. Saturating helper like every other site.
+                    let sample_ms = ns_since(now_ns, first) / 1_000_000
                     update_rtt(mut ss, sample_ms)
                     break true
                 }
@@ -1101,6 +1104,25 @@ test "acks free packets and update rtt" {
     assert ss.srtt_ms == 50
     on_ack(mut ss, 3, 0, 1_000_000_000 + 120_000_000)
     assert ss.in_flight.len() == 0
+}
+
+test "rtt sample survives a backwards clock step (N-16)" {
+    // A-06 bug class, N-16 evidence: on_ack held the LAST raw elapsed-time
+    // subtraction in the codebase. Queueing at t=1s and ACKing at t=0.5s (an
+    // NTP correction / VM pause stepping the wall clock back) used to trap
+    // `now - first` and kill the client. The saturating ns_since helper must
+    // keep the exchange alive and simply not sample a nonsense RTT.
+    let ss = new_send(8)
+    let st = StreamSend { id: 1, buf: Vec.filled<u8>(20, 1u8), base_off: 0, acked_to: 0, eof_pending: false, eof_sent: false, total_bytes: 0 }
+    let _ = next_data_packet(mut ss, mut st, 10, 1_000_000_000)
+    assert ss.in_flight.len() == 1
+    on_ack(mut ss, 2, 0, 500_000_000)
+    assert ss.in_flight.len() == 0
+    assert ss.srtt_ms == 0
+    // A forward clock still samples normally afterwards.
+    let _ = next_data_packet(mut ss, mut st, 10, 1_000_000_000)
+    on_ack(mut ss, 3, 0, 1_000_000_000 + 40_000_000)
+    assert ss.srtt_ms == 40
 }
 
 test "sack mask covers base+1 and base+64" {

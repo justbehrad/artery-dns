@@ -150,22 +150,6 @@ priv fn split_authority(authority: str, default_port: u16) -> Option<(str, u16)>
     .None
 }
 
-/// Picks the name the TLS handshake presents and verifies against (C2,
-/// docs/HYBRID-TRANSPORTS §2.1): the `tls_sni_override` when set (the user's
-/// explicit choice — a permitted-looking DNS name or a bare IP literal), else
-/// the endpoint host (today's behavior, unchanged byte for byte). A
-/// whitespace-padded override is .None so a malformed value can never
-/// silently dial under a name the user did not configure. Pure; unit-tested.
-pub fn effective_sni(ep_host: str, sni_override: str) -> Option<str> {
-    if sni_override.len() == 0 {
-        return .Some(ep_host.clone())
-    }
-    if sni_override != sni_override.trim() {
-        return .None
-    }
-    .Some(sni_override.clone())
-}
-
 /// Resolves an endpoint host to its first A/AAAA record via the system
 /// resolver. Startup-only (blocking); runtime code must never call this.
 pub fn resolve_endpoint_host(host: str) -> Option<std.sys.IpAddr> needs { std.sys.Dns } {
@@ -340,6 +324,11 @@ pub fn parse_doh_response_head(buf: [u8]) -> Option<(u64, u64, bool)> {
     if code != 200 {
         return .None
     }
+    // N-23b (second-pass audit): a body framed with chunked transfer coding
+    // would be decoded as raw DNS bytes — reject it explicitly instead.
+    if lower.contains("transfer-encoding:") {
+        return .None
+    }
     let have_len = false
     let body_len: u64 = 0
     // Byte-scan the head for Content-Length (case-insensitive value already
@@ -361,6 +350,12 @@ pub fn parse_doh_response_head(buf: [u8]) -> Option<(u64, u64, bool)> {
         }
         if mut_end > val_at {
             let n = std.num.parse_u64(lower[val_at..mut_end].trim()) catch { std.Malformed { .. } => 0, std.Overflow {} => 0 }
+            // N-23a (second-pass audit): a legal u64 like 18446744073709551615
+            // used to trap `head_len + body_len` in reply_state. A DNS message
+            // can never exceed 65535 — anything larger is a failed exchange.
+            if n > 65535 {
+                return .None
+            }
             if n > 0 {
                 have_len = true
                 body_len = n
@@ -560,9 +555,45 @@ priv fn tls_unwatch(mut cl: artery.client.Client, raw: u64) needs { std.sys.Poll
 
 /// ClientHello seed. AWS-LC's Live ignores it (it seeds from its own
 /// OS-backed DRBG); the API demands 32 bytes, so a constant avoids pulling
-/// std.sys.Random into the whole client needs chain.
-priv fn handshake_seed() -> [u8; 32] {
+/// std.sys.Random into the whole client needs chain. Pub so the scanner
+/// (O-04) drives the identical handshake without re-deriving the seed rule.
+pub fn handshake_seed() -> [u8; 32] {
     [7u8; 32]
+}
+
+/// Builds the TLS ClientConfig for one endpoint. Shared by the client's
+/// tls_open and the scanner's transport probes (O-04) so both honor the same
+/// SNI rules: RFC 9525 — an IP literal must match via iPAddress SANs and is
+/// never sent as a Dns SNI (AWS-LC rejects an IP in the Dns variant
+/// outright); DoH negotiates ALPN http/1.1, DoT negotiates none.
+pub fn client_config_for(ep: DohEndpoint, move roots: tls.TrustStore) -> tls.ClientConfig {
+    let alpn = if ep.dot {
+        Vec.new<str>()
+    } else {
+        ["http/1.1"].to_vec()
+    }
+    let parsed_ip: Option<std.sys.IpAddr> = try {
+        Option.Some(std.sys.IpAddr.parse(ep.host.clone())?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    let name = match parsed_ip {
+        .Some(ip) => match ip {
+            .V4(v4) => {
+                let o = v4.octets()
+                let u32be = ((o[0].to_u64() << 24) | (o[1].to_u64() << 16) | (o[2].to_u64() << 8) | o[3].to_u64()).to_u32()
+                tls.ServerName.Ip4 { addr: u32be }
+            },
+            .V6(v6) => {
+                let o = v6.octets()
+                let hi = (o[0].to_u64() << 56) | (o[1].to_u64() << 48) | (o[2].to_u64() << 40) | (o[3].to_u64() << 32) | (o[4].to_u64() << 24) | (o[5].to_u64() << 16) | (o[6].to_u64() << 8) | o[7].to_u64()
+                let lo = (o[8].to_u64() << 56) | (o[9].to_u64() << 48) | (o[10].to_u64() << 40) | (o[11].to_u64() << 32) | (o[12].to_u64() << 24) | (o[13].to_u64() << 16) | (o[14].to_u64() << 8) | o[15].to_u64()
+                tls.ServerName.Ip6 { hi: hi, lo: lo }
+            },
+        },
+        .None => tls.ServerName.Dns(ep.host.clone()),
+    }
+    tls.ClientConfig { server_name: name, roots: roots, alpn: alpn, sig_schemes: Vec.new(), groups: Vec.new() }
 }
 
 /// Sends one tunnel DNS query to TLS resolver `idx` (the caller already
@@ -624,34 +655,6 @@ priv fn tls_open(mut cl: artery.client.Client, idx: u64, q: [u8], now_ms: u64) n
         return ()
     }
     let ep = slot_got.ep
-    // C2 SNI override (HYBRID-TRANSPORTS §2.1): read once, off when empty.
-    // The override name is resolved BEFORE any socket is opened, so a
-    // malformed value strikes the resolver and returns without touching the
-    // network; with no override everything below is byte-identical to 2.1.
-    let sni_override = cl.cfg.tls_sni_override.clone()
-    let over_name: Option<tls.ServerName> = if sni_override.len() > 0 {
-        let picked = match effective_sni(ep.host, sni_override) {
-            .Some(v) => v,
-            .None => {
-                artery.balancer.on_timeout(mut cl.bal, idx, artery.client.now_ns())
-                return ()
-            },
-        }
-        let parsed: Option<tls.ServerName> = try {
-            Option.Some(tls.ServerName.parse(picked)?)
-        } catch {
-            tls.BadServerName { .. } => Option.None
-        }
-        match parsed {
-            .Some(v) => Option.Some(v),
-            .None => {
-                artery.balancer.on_timeout(mut cl.bal, idx, artery.client.now_ns())
-                return ()
-            },
-        }
-    } else {
-        Option.None
-    }
     let addr = cl.resolver_addrs.get(idx) catch { std.NotFound {} => dead_addr() }
     let got: Option<std.os.Fd> = try {
         Option.Some(std.sys.Net.connect(addr, Option.None)?)
@@ -669,51 +672,12 @@ priv fn tls_open(mut cl: artery.client.Client, idx: u64, q: [u8], now_ms: u64) n
     let raw = fd.borrow().raw_fd().to_u64()
     let seed32 = handshake_seed()
     let now = std.time.Timestamp { ns: std.time.wall_ns() }
-    let alpn = if ep.dot {
-        Vec.new<str>()
-    } else {
-        ["http/1.1"].to_vec()
-    }
     let roots = match cl.tls_roots {
         .Some(v) => v.clone(),
         .None => tls.TrustStore.new(),
     }
     let req = build_request(ep, q)
-    // RFC 9525: an IP literal must match via iPAddress SANs, never be sent as
-    // a Dns SNI (AWS-LC rejects an IP in the Dns variant outright). The C2
-    // override replaces the name wholesale when set (already resolved above);
-    // the DoH Host header still names the REAL endpoint (§2.1).
-    let parsed_ip: Option<std.sys.IpAddr> = try {
-        Option.Some(std.sys.IpAddr.parse(ep.host.clone())?)
-    } catch {
-        std.Malformed { .. } => Option.None
-    }
-    let name = match over_name {
-        .Some(v) => v,
-        .None => match parsed_ip {
-            .Some(ip) => match ip {
-                .V4(v4) => {
-                    let o = v4.octets()
-                    let u32be = ((o[0].to_u64() << 24) | (o[1].to_u64() << 16) | (o[2].to_u64() << 8) | o[3].to_u64()).to_u32()
-                    tls.ServerName.Ip4 { addr: u32be }
-                },
-                .V6(v6) => {
-                    let o = v6.octets()
-                    let hi = (o[0].to_u64() << 56) | (o[1].to_u64() << 48) | (o[2].to_u64() << 40) | (o[3].to_u64() << 32) | (o[4].to_u64() << 24) | (o[5].to_u64() << 16) | (o[6].to_u64() << 8) | o[7].to_u64()
-                    let lo = (o[8].to_u64() << 56) | (o[9].to_u64() << 48) | (o[10].to_u64() << 40) | (o[11].to_u64() << 32) | (o[12].to_u64() << 24) | (o[13].to_u64() << 16) | (o[14].to_u64() << 8) | o[15].to_u64()
-                    tls.ServerName.Ip6 { hi: hi, lo: lo }
-                },
-            },
-            .None => tls.ServerName.Dns(ep.host.clone()),
-        },
-    }
-    let cfg = tls.ClientConfig {
-        server_name: name,
-        roots: roots,
-        alpn: alpn,
-        sig_schemes: Vec.new(),
-        groups: Vec.new(),
-    }
+    let cfg = client_config_for(ep, move roots)
     let hs_got: Option<tls.io.Handshake> = try {
         Option.Some(tls.io.Handshake.client(cfg, fd, seed32, now, now_ms, TLS_TIMEOUT_MS)?)
     } catch {
@@ -797,7 +761,13 @@ pub fn tls_readable(mut cl: artery.client.Client, raw: u64) needs { std.sys.Net,
             tls_fail(mut cl, move cur2, raw)
             return ()
         }
-        let rep = take_reply(mut cl, move cur2)
+        // N-23b: check the close state BEFORE judging the inbox — a
+        // close-delimited DoH body completes exactly here, instead of Ended
+        // being treated as a transport failure with the full body buffered.
+        let pc_got = conn_peer_closed(move cur2)
+        let cur3 = pc_got.0
+        let peer_closed = pc_got.1 || out is ReadOutcome.Ended
+        let rep = take_reply(mut cl, move cur3, peer_closed)
         let cur3 = rep.0
         if rep.1 is ReplyState.Done {
             tls_done(mut cl, move cur3, raw)
@@ -812,7 +782,8 @@ pub fn tls_readable(mut cl: artery.client.Client, raw: u64) needs { std.sys.Net,
             return ()
         }
         if out is ReadOutcome.Ended {
-            // Graceful close but no dispatchable reply arrived: failure.
+            // Graceful close and STILL no dispatchable reply: failure (a
+            // close-delimited body that had bytes was dispatched above).
             tls_fail(mut cl, move cur3, raw)
             return ()
         }
@@ -935,9 +906,9 @@ priv fn finish_event(mut cl: artery.client.Client, move c: TlsDnsConn, raw: u64)
 /// DoT: RFC 7766 frames. DoH: HTTP head + Content-Length-bounded body, or
 /// read-to-end of a body without Content-Length (Connection: close).
 /// Whole-value: returns (conn, reply state).
-priv fn take_reply(mut cl: artery.client.Client, move c: TlsDnsConn) -> (TlsDnsConn, ReplyState) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
+priv fn take_reply(mut cl: artery.client.Client, move c: TlsDnsConn, peer_closed: bool) -> (TlsDnsConn, ReplyState) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
     let TlsDnsConn { state, idx, raw, ep, outbox, inbox, await_reply, head_len, body_len, have_len, sent_ms } = c
-    let reply = reply_state(idx, ep.dot, mut inbox, mut head_len, mut body_len, mut have_len)
+    let reply = reply_state(idx, ep.dot, mut inbox, mut head_len, mut body_len, mut have_len, peer_closed)
     if reply is ReplyState.Done {
         let body = pending_body(idx, ep.dot, inbox.view_of(), head_len, body_len, have_len)
         match body {
@@ -950,8 +921,13 @@ priv fn take_reply(mut cl: artery.client.Client, move c: TlsDnsConn) -> (TlsDnsC
 
 /// Pure-ish core of [[take_reply]] over the inbox fields: is a complete DNS
 /// message buffered (Done), a failed exchange (Failed), or more bytes needed
-/// (Waiting)? Mutates the head-parse fields in place.
-priv fn reply_state(idx: u64, dot: bool, mut inbox: std.bytes.Bytes, mut head_len: u64, mut body_len: u64, mut have_len: bool) -> ReplyState {
+/// (Waiting)? Mutates the head-parse fields in place. `peer_closed` is the
+/// TLS stream's close_notify state (N-23b: without it, a DoH reply without
+/// Content-Length could NEVER dispatch — reply_state sat Waiting forever and
+/// the read loop treated Ended as a transport failure even with the complete
+/// body buffered, starving resolvers behind fronting proxies that omit the
+/// header).
+priv fn reply_state(idx: u64, dot: bool, mut inbox: std.bytes.Bytes, mut head_len: u64, mut body_len: u64, mut have_len: bool, peer_closed: bool) -> ReplyState {
     if dot {
         let view = inbox.view_of()
         let total_got = artery.dnstransport.complete_frame(view)
@@ -991,8 +967,15 @@ priv fn reply_state(idx: u64, dot: bool, mut inbox: std.bytes.Bytes, mut head_le
         }
         return ReplyState.Waiting
     }
-    // No Content-Length: the body ends at the peer's close_notify. The caller
-    // (which owns the TLS state) supplies peer-closed via `have_len` reuse.
+    // No Content-Length: the body ends at the peer's close_notify. Once the
+    // peer is closed, whatever followed the head IS the whole body.
+    if peer_closed {
+        if view2.len() > head_len {
+            return ReplyState.Done
+        }
+        // Close arrived with nothing after the head: no DNS message exists.
+        return ReplyState.Failed
+    }
     ReplyState.Waiting
 }
 
@@ -1168,63 +1151,8 @@ test "extract_dns_message validation" {
     assert extract_dns_message(big.view_of()) is .None
 }
 
-test "effective sni selection" {
-    // C2: no override -> the endpoint host (today's behavior, byte-identical).
-    assert (effective_sni("cloudflare-dns.com", "") ?? "") == "cloudflare-dns.com"
-    assert (effective_sni("1.1.1.1", "") ?? "") == "1.1.1.1"
-    assert (effective_sni("[2606:4700:4700::1111]", "") ?? "") == "[2606:4700:4700::1111]"
-    // Override set -> the override wins verbatim (user's explicit choice,
-    // including on IP-literal endpoints — audit A-08's Ip4/Ip6 path is for
-    // the default only).
-    assert (effective_sni("1.1.1.1", "permitted.example.com") ?? "") == "permitted.example.com"
-    assert (effective_sni("dns.google", "permitted.example.com") ?? "") == "permitted.example.com"
-    // Whitespace-padded overrides never dial a name the user did not set.
-    assert effective_sni("dns.google", " permitted.example.com") is .None
-    assert effective_sni("dns.google", "permitted.example.com ") is .None
-}
-
-test "override builds a valid ServerName" {
-    // The exact construction tls_open performs for an override: DNS names
-    // ride ServerName.Dns, IP literals the iPAddress variants — anything the
-    // validator accepts must parse here (RFC 9525 §6.1).
-    let dns = tls.ServerName.parse("permitted.example.com") catch { tls.BadServerName {} => tls.ServerName.Ip4 { addr: 0 } }
-    match dns {
-        tls.ServerName.Dns { name } => assert name == "permitted.example.com",
-        _ => assert false,
-    }
-    let v4 = tls.ServerName.parse("1.2.3.4") catch { tls.BadServerName {} => tls.ServerName.Ip4 { addr: 0 } }
-    match v4 {
-        tls.ServerName.Ip4 { addr } => assert addr != 0,
-        _ => assert false,
-    }
-    let refused = try {
-        let _ = tls.ServerName.parse("192.0.2")?
-        false
-    } catch {
-        tls.BadServerName {} => true
-    }
-    assert refused
-}
-
-test "default config keeps request bytes identical (C2 identity)" {
-    // HYBRID-TRANSPORTS §6.1: with none of the new keys set, today's wire
-    // encoding is untouched — build_request has no override parameter at all
-    // (Host stays the REAL endpoint even when an override is configured), and
-    // the empty override selects the endpoint host for SNI.
+test "build_request shapes" {
     let doh = parse_endpoint("https://cloudflare-dns.com/dns-query") ?? dead_endpoint()
-    let q = [1u8, 2, 3]
-    let req = build_request(doh, q)
-    let text = req.to_str() catch { std.Malformed { .. } => "" }
-    assert text.contains("Host: cloudflare-dns.com\r\n")
-    assert text.starts_with("GET /dns-query?dns=")
-    assert (effective_sni(doh.host, "") ?? "") == doh.host
-    let dot = parse_endpoint("tls://9.9.9.9") ?? dead_endpoint()
-    let framed = build_request(dot, q)
-    assert framed.len() == 5
-    assert (effective_sni(dot.host, "") ?? "") == dot.host
-}
-
-test "build_request shapes" {    let doh = parse_endpoint("https://cloudflare-dns.com/dns-query") ?? dead_endpoint()
     let q = [1u8, 2, 3]
     let req = build_request(doh, q)
     let text = req.to_str() catch { std.Malformed { .. } => "" }
@@ -1254,4 +1182,55 @@ test "build_request shapes" {    let doh = parse_endpoint("https://cloudflare-dn
     let decoded = artery.config.b64url_decode(tok) catch { std.Malformed { .. } => Vec.new() }
     assert decoded.len() == 3
     assert (decoded.get(2) ?? 0u8) == 3u8
+}
+
+test "hostile DoH heads fail cleanly (N-23a)" {
+    // Legal u64 Content-Length that overflowed head_len + body_len and
+    // trapped the next reply_state: now rejected as an unusable head.
+    let big = "HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n"
+    assert parse_doh_response_head(std.bytes.of_str(big).view_of()) is .None
+    // Chunked transfer coding is rejected explicitly (would decode as raw
+    // DNS bytes otherwise).
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    assert parse_doh_response_head(std.bytes.of_str(chunked).view_of()) is .None
+    // Bounded and sane heads keep working.
+    let ok = "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n"
+    let got = parse_doh_response_head(std.bytes.of_str(ok).view_of())
+    assert got is .Some
+    if got is .Some(t) {
+        assert t.1 == 12
+        assert t.2
+    }
+}
+
+test "close-delimited DoH bodies dispatch (N-23b)" {
+    // Build the inbox fields the reply_state loop maintains.
+    let head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
+    let inbox = std.bytes.Bytes.new()
+    inbox.push_str(head)
+    let head_end = doh_head_end(inbox.view_of()) ?? 0
+    // Before the close: Waiting forever (the old, starved behavior).
+    assert reply_state(0, false, mut inbox.clone(), mut 0, mut 0, mut false, false) is ReplyState.Waiting
+    // Body bytes + no close yet: still Waiting.
+    inbox.push_str("0123456789AB")
+    let waiting = reply_state(0, false, mut inbox.clone(), mut 0, mut 0, mut false, false)
+    assert waiting is ReplyState.Waiting
+    // Close arrives (close_notify / Ended): the buffered body dispatches.
+    let done = reply_state(0, false, mut inbox.clone(), mut 0, mut 0, mut false, true)
+    assert done is ReplyState.Done
+    // ...and pending_body extracts exactly the body (head excluded).
+    let body = pending_body(0, false, inbox.view_of(), head_end, 0, false)
+    assert body is .Some
+    if body is .Some(b) {
+        assert b.len() == 12
+    }
+    // Close with an empty body: no DNS message exists -> Failed.
+    let empty = std.bytes.Bytes.new()
+    empty.push_str(head)
+    assert reply_state(0, false, mut empty, mut 0, mut 0, mut false, true) is ReplyState.Failed
+    // Content-Length-bounded bodies dispatch as before, without a close.
+    let cl12 = std.bytes.Bytes.new()
+    cl12.push_str("HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n")
+    cl12.push_str("0123456789AB")
+    assert reply_state(0, false, mut cl12, mut 0, mut 0, mut false, false) is ReplyState.Done
 }

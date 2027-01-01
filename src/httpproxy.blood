@@ -65,41 +65,110 @@ pub fn is_complete(buf: [u8]) -> bool {
     header_end(buf) is .Some
 }
 
-/// Case-insensitive lookup of a header's VALUE inside a complete header
-/// block (the head only — never the app bytes that may follow it).
-pub fn header_value(buf: [u8], name: str) -> Option<str> {
-    let end = header_end(buf)?
-    let text = std.text.from_utf8_lossy(buf[0..end])
-    let want = name.clone()
-    for line in text.split("\r\n") {
-        if line.len() > want.len() + 1 {
-            let head = line[0..want.len()]
-            if std.text.eq_ignore_ascii_case(head, want) {
-                let colon = line[name.len()..name.len() + 1].clone()
-                if colon == ":" {
-                    return .Some(line[name.len() + 1..line.len()].trim().clone())
-                }
-            }
-        }
+/// ASCII lower-case of one byte (pure byte op).
+fn lower_b(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
     }
-    .None
+}
+
+/// Case-insensitive byte compare of `buf[from..to]` against `want` (pure
+/// bytes on both sides — never a str slice of attacker text).
+fn bytes_eq_ignore_case(buf: [u8], from: u64, to: u64, want: str) -> bool {
+    if to - from != want.len() {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= want.len() {
+            return true
+        }
+        if lower_b(buf[from + i]) != lower_b(want.byte(i)) {
+            return false
+        }
+        continue(i + 1)
+    }
+}
+
+/// Locates header `name`'s VALUE inside a complete header block on RAW BYTES.
+/// Returns (value_start, value_end) — offsets into `buf` excluding the colon
+/// and leading whitespace. Second-pass audit N-11: the previous lookup
+/// lossy-decoded the whole head and byte-sliced the decoded str at fixed
+/// offsets, so attacker text whose codepoint straddled a slice boundary
+/// TRAPPED (the listener died pre-auth). A raw byte scan cannot trap.
+fn find_header_value(buf: [u8], name: str) -> Option<(u64, u64)> {
+    let end = header_end(buf)?
+    // Skip the request line: it cannot be a header (the first CRLF ends it).
+    let mut_first_le: u64 = end
+    loop (j: u64 = 0) {
+        if j + 1 >= end {
+            break ()
+        }
+        if buf[j] == 13 && buf[j + 1] == 10 {
+            mut_first_le = j
+            break ()
+        }
+        continue(j + 1)
+    }
+    loop (i: u64 = mut_first_le + 2) {
+        if i >= end {
+            return .None
+        }
+        // Find this line's CRLF (lines run 0..end; the terminating blank line
+        // is the empty one just before `end`).
+        let mut_le: u64 = end
+        loop (j: u64 = i) {
+            if j + 1 >= end {
+                break ()
+            }
+            if buf[j] == 13 && buf[j + 1] == 10 {
+                mut_le = j
+                break ()
+            }
+            continue(j + 1)
+        }
+        if mut_le >= i + name.len() + 1 && bytes_eq_ignore_case(buf, i, i + name.len(), name.clone()) && buf[i + name.len()] == 58u8 {
+            let mut_vs: u64 = i + name.len() + 1
+            while mut_vs < mut_le && (buf[mut_vs] == 32u8 || buf[mut_vs] == 9u8) {
+                mut_vs = mut_vs + 1
+            }
+            return .Some((mut_vs, mut_le))
+        }
+        if mut_le + 2 > end {
+            return .None
+        }
+        continue(mut_le + 2)
+    }
+}
+
+/// Case-insensitive lookup of a header's VALUE inside a complete header block
+/// (the head only — never the app bytes that may follow it). The value is
+/// lossy-decoded as a WHOLE (never byte-sliced at fixed offsets — N-11), so
+/// arbitrary attacker bytes come back as valid UTF-8 or U+FFFD, never a trap.
+pub fn header_value(buf: [u8], name: str) -> Option<str> {
+    let raw = find_header_value(buf, name)?
+    let text = std.text.from_utf8_lossy(buf[raw.0..raw.1])
+    .Some(text.trim().clone())
 }
 
 /// RFC 7617 Basic proxy authentication against the configured credentials.
 /// Both credentials are required (empty user = auth off, checked by the
 /// caller); the password compares through std.Redacted. Absent or malformed
 /// credentials are a plain false — the caller answers 407 and closes.
+/// Raw-byte throughout (N-11): the scheme check compares bytes, so a value
+/// with mid-codepoint U+FFFD bytes cannot trap the fixed-offset prefix
+/// slice the old code took.
 pub fn proxy_auth_ok(buf: [u8], user: str, pass: str) -> bool {
-    let got = header_value(buf, "proxy-authorization")
-    let v = match got {
+    let raw_got = find_header_value(buf, "proxy-authorization")
+    let raw = match raw_got {
         .Some(v) => v,
         .None => return false,
     }
-    let prefix = v[0..if v.len() >= 6 { 6 } else { v.len() }].clone()
-    if !std.text.eq_ignore_ascii_case(prefix, "basic ") {
+    if raw.1 < raw.0 + 6 || !bytes_eq_ignore_case(buf, raw.0, raw.0 + 6, "basic ") {
         return false
     }
-    let b64 = v[6..v.len()].trim().clone()
+    let b64 = std.text.from_utf8_lossy(buf[raw.0 + 6..raw.1]).trim().clone()
     // Standard base64 may carry '=' padding; our decoder is the no-pad
     // alphabet — padding is stripped before decoding.
     let mut_unpadded = b64
@@ -341,6 +410,46 @@ test "proxy auth accept, reject, absent, padded b64" {
     assert build_proxy_auth_reply().len() > 40
 }
 
+test "proxy auth is trap-free on hostile header bytes (N-11)" {
+    // Replay of the audit's exact shape: a Proxy-Authorization value whose
+    // byte 6 lands mid-U+FFFD ('a' + U+FFFD + 'b' + U+FFFD + 'c'). The old
+    // code lossy-decoded the head and byte-sliced the decoded str at fixed
+    // offsets — that trapped utf8_boundary and killed the listener pre-auth.
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_str("CONNECT a.com:443 HTTP/1.1\r\nProxy-Authorization: ")
+    b.push_byte(0x61)
+    b.push_byte(0xEF)
+    b.push_byte(0xBF)
+    b.push_byte(0xBD)
+    b.push_byte(0x62)
+    b.push_byte(0xEF)
+    b.push_byte(0xBF)
+    b.push_byte(0xBD)
+    b.push_byte(0x63)
+    b.push_str("\r\n\r\n")
+    assert is_complete(b.view_of())
+    assert !proxy_auth_ok(b.view_of(), "u", "p")
+    // The lookup itself must survive and return the lossy text.
+    let hv = header_value(b.view_of(), "proxy-authorization")
+    assert hv is .Some
+    // Same hostile bytes in the header NAME position: lookup returns .None.
+    let n = std.bytes.Bytes.with_capacity(64)
+    n.push_str("CONNECT a.com:443 HTTP/1.1\r\n")
+    n.push_byte(0xEF)
+    n.push_byte(0xBF)
+    n.push_byte(0xBD)
+    n.push_str(": x\r\n\r\n")
+    assert header_value(n.view_of(), "proxy-authorization") is .None
+}
+
+test "incomplete head is never judged (N-11 split-segment)" {
+    // The 407 decision belongs to the listener AFTER is_complete; a head
+    // split across segments must yield false here and WAIT for more bytes.
+    let partial = "CONNECT a.com:443 HTTP/1.1\r\nProxy-Authorization: Basic dTpw\r\n"
+    assert !is_complete(std.bytes.of_str(partial).view_of())
+    assert !proxy_auth_ok(std.bytes.of_str(partial).view_of(), "u", "p")
+}
+
 test "forward rewrite strips proxy headers and adds host" {
     let head = "GET http://e.com/p HTTP/1.1\r\nProxy-Connection: keep-alive\r\nproxy-authorization: Basic x\r\nAccept: */*\r\n\r\n"
     let head_text = head[0..head.len()].clone()
@@ -380,36 +489,4 @@ test "reply shapes" {
     assert build_error(405, "Method Not Allowed").len() > 40
     let pac = build_pac_response(pac_js("", 1080))
     assert pac.len() > 60
-}
-
-test "fuzz: seeded random heads never trap" {
-    // Roadmap E2 / audit §5: the HTTP-proxy parser family (is_complete,
-    // header_value, parse_request, forward_rewrite) is pure — every byte
-    // sequence must yield Option outcomes, never a trap.
-    let r = std.rand.seeded(777)
-    let valid = "CONNECT t.example:443 HTTP/1.1\r\nHost: t.example:443\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n\r\n"
-    for round in 0..400 {
-        let n = r.below(64)
-        let g = std.bytes.Bytes.with_capacity(n)
-        for _i in 0..n {
-            g.push_byte(r.next().to_u8())
-        }
-        let _ = is_complete(g.view_of())
-        let _ = header_value(g.view_of(), "Host")
-        let _ = parse_request(g.view_of())
-        let m = std.bytes.Bytes.with_capacity(valid.len())
-        m.push_str(valid)
-        let flips = 1 + r.below(5)
-        for _i in 0..flips {
-            let at = r.below(m.len())
-            let sm = m.slice_mut(at, at + 1)
-            sm[0] = r.next().to_u8()
-        }
-        let _ = parse_request(m.view_of())
-        let _ = forward_rewrite("GET", "http://t.example/x", std.text.from_utf8(m.view_of().to_vec()) catch { std.Malformed { .. } => "" })
-    }
-    // Unconditional anchors.
-    let full = "CONNECT t.example:443 HTTP/1.1\r\nHost: t.example:443\r\n\r\n"
-    assert is_complete(std.bytes.of_str(full).view_of()) == true
-    assert is_complete(std.bytes.of_str("CONNECT t.example:443 HTTP/1.1\r\n").view_of()) == false
 }

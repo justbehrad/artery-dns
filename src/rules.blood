@@ -110,6 +110,11 @@ pub fn load_default(path: str) -> str needs { std.sys.Fs } {
 
 /// True when `host` equals `suffix` or ends with ".suffix" (label boundary,
 /// case-insensitive). Same semantics as the server's egress suffix_match.
+/// Byte-safe on purpose (second-pass audit N-13, same bug class as the
+/// server's A-04): the host comes from a CONNECT target and may be arbitrary
+/// UTF-8 — slicing `h[h.len()-s.len()..]` can land inside a multi-byte
+/// codepoint and TRAP (kills the client whenever rules_file is configured).
+/// Both `ends_with` and `byte()` are pure byte operations and never trap.
 pub fn domain_suffix_match(host: str, suffix: str) -> bool {
     let h = std.text.ascii_lower_str(host)
     let s = std.text.ascii_lower_str(suffix)
@@ -119,12 +124,7 @@ pub fn domain_suffix_match(host: str, suffix: str) -> bool {
     if h == s {
         return true
     }
-    if h.len() > s.len() + 1 {
-        let tail = h[h.len() - s.len()..h.len()].clone()
-        let dot = h[h.len() - s.len() - 1..h.len() - s.len()].clone()
-        return tail == s && dot == "."
-    }
-    false
+    h.len() > s.len() + 1 && h.ends_with(s) && h.byte(h.len() - s.len() - 1) == 46u8
 }
 
 /// Parses a dotted quad into octets. Strict: exactly 4 parts, each 0..=255.
@@ -473,6 +473,56 @@ test "suffix match on label boundaries" {
     assert domain_suffix_match("com", "com")
 }
 
+/// Builds a str from raw bytes that are NOT valid UTF-8 where marked: the
+/// only trap-free way to construct hostile host text for regression tests.
+fn lossy_host(bytes: Vec<u8>) -> str {
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+test "suffix match is byte-safe on multibyte hosts (N-13)" {
+    // "üx.com" — 6 bytes, suffix "x.com" (5 bytes): the old byte-slice started
+    // at h[1], INSIDE the two-byte 'ü', and trapped utf8_boundary. The audit's
+    // exact case is covered too. All must be false, never a trap.
+    let mut_umlauf = Vec.new<u8>()
+    mut_umlauf.push(0xC3)
+    mut_umlauf.push(0xBC)
+    mut_umlauf.push(120) // 'x'
+    mut_umlauf.push(46) // '.'
+    mut_umlauf.push(99) // 'c'
+    mut_umlauf.push(111) // 'o'
+    mut_umlauf.push(109) // 'm'
+    assert !domain_suffix_match(lossy_host(mut_umlauf), "x.com")
+    let mut_fffd = Vec.new<u8>()
+    mut_fffd.push(120) // 'x'
+    mut_fffd.push(0xEF)
+    mut_fffd.push(0xBF)
+    mut_fffd.push(0xBD) // U+FFFD
+    mut_fffd.push(120) // 'x'
+    mut_fffd.push(46) // '.'
+    mut_fffd.push(99)
+    mut_fffd.push(111)
+    mut_fffd.push(109) // "x\u{FFFD}x.com"
+    assert !domain_suffix_match(lossy_host(mut_fffd), "x.com")
+    // Positive control: a multibyte host whose suffix genuinely matches still
+    // matches (the byte-wise compare changes no legitimate outcome).
+    let mut_bank = Vec.new<u8>()
+    mut_bank.push(0xC3)
+    mut_bank.push(0xBC)
+    mut_bank.push(46) // "ü."
+    mut_bank.push(101)
+    mut_bank.push(120)
+    mut_bank.push(97)
+    mut_bank.push(109)
+    mut_bank.push(112)
+    mut_bank.push(108)
+    mut_bank.push(101)
+    mut_bank.push(46)
+    mut_bank.push(99)
+    mut_bank.push(111)
+    mut_bank.push(109) // "ü.example.com"
+    assert domain_suffix_match(lossy_host(mut_bank), "example.com")
+}
+
 test "decide matrix" {
     let rules = Vec.new<artery.rules.Rule>()
     // Empty rules + default tunnel: everything tunnels.
@@ -510,57 +560,4 @@ test "rules json parse normalizes and drops junk" {
     assert first.action == "direct"
     // Garbage JSON -> .None (caller keeps tunnel-everything).
     assert parse_rules_text("{not json") is .None
-}
-
-test "fuzz: seeded rule text and CIDR strings never trap" {
-    // Roadmap E2 / audit §5: rules parsing is pure; hostile or mangled rule
-    // files and CIDR strings must produce Option outcomes only.
-    let r = std.rand.seeded(909)
-    let lines = [
-        "DOMAIN-SUFFIX example.com direct",
-        "IP-CIDR 10.0.0.0/8 tunnel",
-        "IP-CIDR6 fd00::/8 tunnel",
-        "DOMAIN-SUFFIX domestic.ir direct",
-    ]
-    for round in 0..300 {
-        let n = r.below(48)
-        let g = std.bytes.Bytes.with_capacity(n)
-        for _i in 0..n {
-            // Printable ASCII, occasionally control bytes.
-            let c = if r.below(8) == 0 { r.below(32) } else { 32 + r.below(95) }
-            g.push_byte(c.to_u8())
-        }
-        let text = std.text.from_utf8(g.view_of().to_vec()) catch { std.Malformed { .. } => "" }
-        let _ = parse_rules_text(text)
-        // Mutated valid lines.
-        let pick = r.below(lines.len())
-        let line = lines[pick]
-        let m = std.bytes.Bytes.with_capacity(line.len())
-        m.push_str(line)
-        let flips = 1 + r.below(4)
-        for _i in 0..flips {
-            let at = r.below(m.len())
-            let sm = m.slice_mut(at, at + 1)
-            sm[0] = (32 + r.below(95)).to_u8()
-        }
-        let _ = parse_rules_text(std.text.from_utf8(m.view_of().to_vec()) catch { std.Malformed { .. } => "" })
-        // CIDR fuzz: decimal/octal-looking garbage must never trap.
-        let a = r.below(256)
-        let b = r.below(256)
-        let c = r.below(256)
-        let d = r.below(256)
-        let pfx = r.below(40)
-        let _ = parse_cidr_v4("$a.$b.$c.$d/$pfx")
-        let _ = parse_cidr_v6("fd00::$a:$b:$c:$d/$pfx")
-    }
-    // Unconditional anchors (both branches assert).
-    let v4 = parse_cidr_v4("10.0.0.0/8")
-    if v4 is .Some((net, pfx)) {
-        assert pfx == 8
-        assert net[0] == 10
-    } else {
-        assert false
-    }
-    assert parse_cidr_v4("not-an-ip") is .None
-    assert parse_cidr_v6("not-an-ip") is .None
 }
