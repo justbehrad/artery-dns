@@ -12,9 +12,11 @@
 | Asset | Status |
 |---|---|
 | `--hud` one-line status (throughput, sparkline, events) | shipped (v2.1), `src/hud.blood` |
-| **Full-screen TUI dashboard prototype** (4 tabs, real pkg/tui rendering, 5 tests, screenshots in `gui/screenshots/`) | **this track, done — `gui/prototype`** |
+| **status.json v1 contract (GUI-0)** | **shipped — `src/status.blood`, `gui/STATUS-CONTRACT.md`; opt-in `status_json_path`** |
+| **Full-screen TUI dashboard** (4 tabs, real pkg/tui rendering, live status.json) | **shipped as `artery hud` — `src/hud_tui.blood`** |
+| `gui/prototype` (demo-data twin, teaching artifact) | kept green — `gui/prototype` |
 | `admin_listen`/`control_token` config (loopback, token ≥ 16) | config validated; the control protocol itself is Track D1 |
-| Windows GUI | none (console app + planned tray in W6) |
+| Windows GUI | none (TUI + planned tray in W6/GUI-3) |
 | Android GUI | none (Termux + third-party VPN apps, per A1) |
 
 **The one big rule:** every GUI is a *client* of the engine through a small,
@@ -173,3 +175,63 @@ is pasted into its PR.
   rasterizer output.
 - `gui/TUTORIAL-GUI.fa.md` — Persian tutorial: build/run the prototype on
   Windows/Linux/Termux + how the Blood GUI stack works.
+
+### GUI-0 — delivered (2027-01-02)
+
+- `src/status.blood` + `gui/STATUS-CONTRACT.md`: the frozen v1 status.json
+  contract, written by the CLIENT engine. Opt-in config
+  `status_json_path` (default "" = zero writes) + `status_json_interval_ms`
+  (1000, validated 100..600000), flags `--status-json` /
+  `--status-json-interval`. Written via `std.sys.Fs.write_atomic`; a failed
+  write logs a warning and retries — it cannot crash the loop.
+- `psk_fingerprint` = first 8 hex of unkeyed BLAKE2b over the raw PSK —
+  never the PSK (roundtrip + leak tests).
+- Wiring: one gated dump call in `serve()` next to the HUD render
+  (`src/client.blood`, marked GUI-0 block; snapshot builder appended at
+  file end). VM-tested: roundtrip, caps (120/8), fingerprint derivations,
+  resolver/listener rows, validation bounds; the filesystem write executes
+  natively in CI (MemFs idiom).
+
+### GUI-1 — delivered (2027-01-02)
+
+- The prototype moved into the engine as `artery hud`
+  (`src/hud_tui.blood`): 4 tabs over REAL status.json data (demo data
+  removed), keyboard 1-4 / ↑↓ / r / p / q unchanged, `--hud` one-line mode
+  untouched. `--snapshot N` renders one real frame headlessly.
+- Architecture: engine package module (deps `tui`/`terminal`/`ui.tokens`
+  added to `package.blood`, same pins as the prototype); terminal layers
+  provided only in the `hud` dispatch; decision documented in
+  `gui/README.md`.
+- Theme: deep arterial red (#8A0303 family accents on near-black, dim gray
+  text), EST badge red pulse, screenshots' layout kept as the spec.
+- Acceptance test shipped: renders all four tabs from a snapshot that
+  carries a fake PSK in every string field and asserts the full PSK never
+  appears (native in CI; the VM refuses frame tests, so the pure
+  scrub/clip/redaction logic is additionally VM-tested).
+- **Honest gaps:** the "live failover within 5 s" e2e acceptance was NOT
+  verified here — this environment has no clang, so no binary/e2e run
+  exists; `tests/e2e/e2e.sh` + a native `artery hud` session must confirm
+  it before release. Screenshots were not regenerated (prototype renders
+  remain the design reference); `artery hud --status-interval` floor is
+  250 ms.
+
+### GUI-2 — delivered (script + docs; 2027-01-02)
+
+- `scripts/install-hud.ps1` — per-user Windows distribution of the TUI
+  (extends PLAN-WINDOWS W3's `shell:startup` autostart + W6's zip /
+  checksum-verified installer pattern): verifies SHA256s against the
+  release's `SHA256SUMS.txt` (W7 checklist; hard-fails on mismatch),
+  copies `artery.exe` + the HUD launcher, adds a Windows Terminal profile
+  (stable GUID, idempotent), a Start-Menu shortcut, and optional autostart
+  of the headless client + HUD window.
+- Because v2.x ships the dashboard INSIDE `artery.exe` (single entry
+  package), the installer creates an `arteryhud.cmd` shim running
+  `artery.exe hud --config …` — a future `arteryhud.exe` entry build is
+  preferred by the script when present. Documented in `docs/DEPLOY.md`
+  ("Windows in full": SHA256/SmartScreen verification, `status_json_path`
+  requirement, reboot-survival via `shell:startup`).
+- **Honest gaps:** no Windows VM was available — the script is unexecuted
+  (PowerShell not present in this sandbox, so not even syntax-checked);
+  the "clean Windows 11 VM → install → TUI connects → survives reboot →
+  SmartScreen/SHA256 verify" acceptance needs one real VM pass. No
+  Authenticode signing (W6 policy: maintainer decision).

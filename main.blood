@@ -40,6 +40,15 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.S
             return client_cmd(args.slice(1, args.len()))?
         }
     }
+    if cmd == "hud" {
+        // GUI-1: the full-screen pkg/tui dashboard (src/hud_tui.blood) — a
+        // read-only client of the GUI-0 status.json contract. The terminal
+        // layers are provided ONLY here; the tunnel paths are untouched and
+        // a dead HUD can never affect a running client.
+        provide { std.os.Libc, std.sys.Host, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+            return hud_cmd(args.slice(1, args.len()))?
+        }
+    }
     if cmd == "scan" {
         return scan_cmd(args.slice(1, args.len()))?
     }
@@ -234,6 +243,16 @@ fn apply_client_flags(move cfg: artery.config.ClientConfig, args: Vec<str>) -> a
     if has_flag(args, "--verbose") {
         cfg.verbose = true
     }
+    // --- GUI-0 status contract flags (gui/STATUS-CONTRACT.md). Appended as a
+    // --- separate block so parallel main.blood flag work merges cleanly.
+    let got_status = flag_value(args, "--status-json")
+    if got_status is .Some(v) {
+        cfg.status_json_path = v.clone()
+    }
+    let got_status_ms = flag_value(args, "--status-json-interval")
+    if got_status_ms is .Some(v) {
+        cfg.status_json_interval_ms = parse_u64_or(v, cfg.status_json_interval_ms)
+    }
     cfg
 }
 
@@ -245,6 +264,52 @@ fn parse_u64_or(s: str, fallback: u64) -> u64 {
         std.Overflow {} => fallback,
     }
     parsed
+}
+
+// ============================================================================
+// GUI-1: `artery hud` — the full-screen dashboard (src/hud_tui.blood) over
+// the GUI-0 status.json contract (gui/STATUS-CONTRACT.md). Appended as a
+// self-contained region so parallel main.blood work merges cleanly.
+// ============================================================================
+
+/// A read-only client of status.json: it does NOT validate the tunnel config
+/// (a dashboard must render even with a minimal/incomplete client.json), it
+/// never opens the tunnel, and it never shows the PSK (redaction is
+/// test-enforced in src/hud_tui.blood).
+///
+///   artery hud --config client.json              interactive dashboard
+///   artery hud --status-json PATH                read a specific status file
+///   artery hud --snapshot 2                      one headless frame (tab 3)
+///
+/// Status path resolution: --status-json wins, then client.json's
+/// status_json_path, then "status.json" in the working directory. Reload
+/// cadence: --status-interval MS (floor 250 ms, default from config / 1000).
+fn hud_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Host, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let cfg = load_client_cfg(args)?
+    let mut_path = flag_value(args, "--status-json") ?? ""
+    if mut_path.len() == 0 {
+        mut_path = cfg.status_json_path.clone()
+    }
+    if mut_path.len() == 0 {
+        mut_path = "status.json"
+    }
+    let psk = flag_value(args, "--psk") ?? cfg.psk.clone()
+    let rules_text = if cfg.rules_file.len() > 0 {
+        std.sys.Fs.read_text(cfg.rules_file) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    } else {
+        ""
+    }
+    let mut_ms = parse_u64_or(flag_value(args, "--status-interval") ?? "", cfg.status_json_interval_ms)
+    if mut_ms < 250 {
+        mut_ms = 250
+    }
+    if has_flag(args, "--snapshot") {
+        // Headless one-frame mode (screenshots/golden tests): no terminal.
+        // `--snapshot N` picks tab N; bare `--snapshot` renders tab 0.
+        let snap_tab = parse_u64_or(flag_value(args, "--snapshot") ?? "", 0)
+        return artery.hud_tui.run_snapshot(mut_path, psk, rules_text, snap_tab)
+    }
+    artery.hud_tui.run_interactive(mut_path, psk, rules_text, mut_ms)
 }
 
 fn client_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Env, std.os.Libc, tls.Tls } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {

@@ -92,6 +92,11 @@ and the acceptance checklist every hybrid PR must pass).
    scripts, tun2socks-based TUN, signing policy).
 4. **Desktop tray/GUI phase 2** (P2, M) — spawn/manage the client, configs in
    `~/.artery/`.
+   *GUI note (2027-01-02):* the GUI track has its own contract and plan in
+   [`gui/ROADMAP-GUI.md`](../gui/ROADMAP-GUI.md). GUI-0's `status.json`
+   contract (written by the client engine, schema in
+   `gui/STATUS-CONTRACT.md`) is D1's file-first deliverable — the loopback
+   control protocol builds on it; D4's tray consumes the same document.
 5. **Reproducible release attestation** (P2, S) — publish the toolchain hash
    + build recipe next to SHA256SUMS so third parties can reproduce.
 

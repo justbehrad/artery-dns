@@ -20,7 +20,7 @@ pub const ATYP_V6: u8 = 4
 /// Where a CONNECT wants to go.
 pub struct Target {
     pub atyp: u8
-    pub host: str        // dotted quad, domain name, or ""
+    pub host: str        // dotted quad, domain name, or the textual v6 (never "" for ATYP_V6)
     pub v6: [u8; 16]
     pub port: u16
 }
@@ -267,7 +267,13 @@ pub fn decode_target(buf: [u8]) -> Option<Target> {
             v6[i] = buf[1 + i]
         }
         let port = ((buf[17].to_u64() << 8) | buf[18].to_u64()).to_u16()
-        .Some(Target { atyp: atyp, host: "", v6: v6, port: port })
+        // N-03: surface the address TEXTUALLY in `host`. The server reads
+        // `host` both for the egress filter (target_allowed) and the dial
+        // (IpAddr.parse): an empty host made every IPv6 CONNECT dial
+        // 0.0.0.0:port — the server itself (localhost SSRF) — while slipping
+        // past the target filter entirely.
+        let ip6 = std.sys.Ipv6Addr.from_octets(v6)
+        .Some(Target { atyp: atyp, host: std.sys.Ipv6Addr.text(ip6), v6: v6, port: port })
     } else {
         .None
     }
@@ -325,6 +331,34 @@ test "target header roundtrip" {
     let assert .Some(t5) = decode_target(enc4.view_of())
     assert t5.host == "10.0.0.1"
     assert t5.port == 22
+}
+
+test "v6 target header decodes to the textual address (N-03)" {
+    // 2001:db8::1 port 443 — the compact server-side target header.
+    let hdr = std.bytes.Bytes.with_capacity(19)
+    hdr.push_byte(ATYP_V6)
+    for i in 0..16 {
+        hdr.push_byte([0x20u8, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1][i])
+    }
+    hdr.push_u16_be(443)
+    let assert .Some(t) = decode_target(hdr.view_of())
+    assert t.host == "2001:db8::1"
+    assert t.host != ""
+    assert t.port == 443
+    // All-zero v6 must NOT decode to an empty host either ("::").
+    let zero = std.bytes.Bytes.with_capacity(19)
+    zero.push_byte(ATYP_V6)
+    for i in 0..16 {
+        zero.push_byte(0u8)
+    }
+    zero.push_u16_be(80)
+    let assert .Some(t0) = decode_target(zero.view_of())
+    assert t0.host == "::"
+    // encode/decode roundtrip still carries the raw bytes.
+    let enc = encode_target(t)
+    let assert .Some(t2) = decode_target(enc.view_of())
+    assert t2.host == "2001:db8::1"
+    assert t2.port == 443
 }
 
 test "reply shapes" {

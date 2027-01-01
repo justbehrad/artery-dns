@@ -2,7 +2,6 @@
 
 ## Unreleased
 
-<<<<<<< HEAD
 + `examples/cdn/worker.js` — an RFC 8484 Worker on your own domain relaying
   `/dns-query` to the VPS over the existing RFC 7766 TCP-DNS path
   (`listen_tcp`). Server-side infra only; the client gains one ordinary
@@ -49,9 +48,6 @@
 - New pure dial-queue policy module `src/dialq.blood` (deadline math,
   admission cap, FIFO expiry sweep) unit-tested in the VM engine; regression
   tests named for the O-01 symptom.
-=======
-### Correctness / hygiene
-
 - **Per-source rate-limit flood resilience** (audit O-07): when the tracked
   source cap (65536) overflows, the server now evicts a small fixed batch of
   the OLDEST tracked sources instead of wiping every token bucket — one
@@ -59,7 +55,77 @@
 - **Bounded outstanding RTT stamps** (audit O-08): per-resolver `sent_stamps`
   is capped at `window * 4` (oldest dropped), so a wedged congestion window
   with lost ACKs can no longer grow client memory unbounded.
->>>>>>> fd438b37cc2f37e4f2fd0ed83e93a7ed25fa56d3
+- **GUI-0 — the status contract** (`status_json_path`, `status_json_interval_ms`):
+  opt-in `status.json` v1 written by the client engine (schema frozen in
+  `gui/STATUS-CONTRACT.md`): est/mode/domain/uptime/window, throughput rates +
+  120-sample ring, 8-event ring, per-resolver health, split-tunnel rules
+  summary, listeners, and an 8-hex `psk_fingerprint` (first 8 hex of unkeyed
+  BLAKE2b over the raw PSK — never the PSK itself). Written atomically
+  (`std.sys.Fs.write_atomic`) on the configured interval; a failed write is a
+  logged warning, never a loop crash. Default is **off** — with the path unset
+  the engine performs zero status writes. Flags: `--status-json PATH`,
+  `--status-json-interval MS` (validated 100..600000, fails loudly at startup).
+  Pure snapshot/derivation logic is VM-tested (roundtrip, caps, fingerprint,
+  health derivations); the filesystem write is native-only per repo idiom.
+- **GUI-1 — the TUI ships as `artery hud`**: the `gui/prototype` dashboard
+  moved into the engine package (`src/hud_tui.blood`) as the full-screen
+  `artery hud` subcommand; it renders the REAL status.json written by GUI-0
+  (demo data removed; keyboard 1–4 / ↑↓ / r / p / q unchanged; `--hud`
+  one-line mode untouched; `artery hud --snapshot N` renders one headless
+  frame). New deep-arterial-red theme (EST badge red pulse, red
+  bars/sparkline, dim gray text). Acceptance test: all four tabs rendered
+  from a PSK-seeded snapshot must not contain the full PSK (native in CI;
+  scrub/redaction logic additionally VM-tested). Honest gaps: the live
+  failover-within-5 s e2e check needs a native run (no clang in the
+  sandbox); screenshots not regenerated (prototype renders stay the design
+  reference). Architecture documented in gui/README.md: engine module
+  (package.blood gains tui/terminal/ui.tokens deps), prototype kept as the
+  standalone teaching artifact.
+- **GUI-2 — Windows distribution of the TUI (script + docs)**:
+  `scripts/install-hud.ps1` — per-user, no-admin installer following
+  PLAN-WINDOWS W3/W6/W7: SHA256 verification against the release's
+  SHA256SUMS.txt (hard-fail on mismatch), binaries + client.json into
+  `%LOCALAPPDATA%\Programs\artery`, Windows Terminal profile (idempotent,
+  stable GUID), Start-Menu shortcut, optional `shell:startup` autostart of
+  the headless client + HUD window; `docs/DEPLOY.md` gains the full
+  "Windows in full" walkthrough (SmartScreen/hash verification,
+  `status_json_path` wiring, reboot survival). Honest: the dashboard ships
+  inside `artery.exe` (single entry), so the installer creates an
+  `arteryhud.cmd` shim (preferring a future dedicated `arteryhud.exe`
+  entry build when present); the script was NOT executed on a Windows VM
+  (none available here) — first real VM pass is the outstanding acceptance.
+No wire-format change: 2.x clients and the hardened server interoperate
+byte-exactly.
+- **N-01 (High)** per-source rate limiting (`max_qps_per_src`) is keyed by
+  source IP, not ip:port — a fresh source port no longer mints a fresh token
+  bucket, so a host is actually constrained (and the qps map stops growing
+  per-connection).
+- **N-02 (High)** `max_sessions` is enforced regardless of `log_level` (the
+  eviction used to sit inside the info-log gate and silently disappear under
+  `quiet`/`error`); only the log line is level-gated now.
+- **N-03 (High)** IPv6 CONNECT targets dial their textual address instead of
+  `0.0.0.0:port` (localhost SSRF), and the egress filter sees the real host
+  instead of an empty string.
+- **N-04 (High)** `listen_tcp` closes connections whose inbox exceeds
+  2 + 65535 bytes (a legal DNS-over-TCP frame can never exceed that) and no
+  longer severs frames that arrive split across TCP segments.
+- **N-05 (Med)** key_id collisions (1-byte id, 1/256 per pair) fall back to
+  the remaining PSK rows on AEAD-open failure — a colliding second PSK is no
+  longer silently bricked; the fallback is logged once.
+- **N-07 (Med)** each `listen_tcp` connection carries its own rate bucket;
+  one abusive TCP client can no longer drain the shared quota of everyone
+  (over-quota frames are dropped silently, like the UDP path).
+- **`artery admin` loopback JSON control socket** (`admin_listen` +
+  `control_token`, previously validated but unused): one connection at a
+  time, line-delimited JSON, every request authenticated by the control
+  token (constant-time compare). Ops: `stats` (live sessions, per-PSK
+  session counts and byte counters, uptime), `psk.list` (names only — never
+  secrets), `psk.add` (runtime-only; the config file is NOT rewritten) and
+  `psk.remove` (future auths only; existing sessions live until they
+  re-HELLO). Protocol-level errors (malformed JSON, bad token, unknown op)
+  answer + close; op-level errors answer + keep the connection. Spec:
+  docs/ADMIN.md. This socket is the control seam for the GUI track
+  (gui/ROADMAP-GUI.md).
 
 ## 2.1.0 — 2027-01-02 (v2 protocol unchanged; big survivability + product release)
 

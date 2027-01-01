@@ -39,5 +39,7 @@
   "dns_forward": "1.1.1.1:53",
   "tls_sni_override": "",
   "tls_insecure": false,
-  "dial_timeout_ms": 4000
+  "dial_timeout_ms": 4000,
+  "status_json_path": "",
+  "status_json_interval_ms": 1000
 }
