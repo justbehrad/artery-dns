@@ -2283,6 +2283,20 @@ fn process_http(mut cl: Client, mut c: Conn) needs { std.sys.Net, std.sys.Stdio,
         stream_app_bytes(mut cl, mut c)
         return ()
     }
+    // Proxy auth (audit O-07 fix): when SOCKS credentials are configured the
+    // HTTP listener enforces the SAME secret via RFC 7617 Basic — an
+    // unauthenticated HTTP listener on a LAN must not become an open proxy
+    // just because the app speaks HTTP instead of SOCKS.
+    if cl.cfg.socks_user.len() > 0 {
+        let ok = artery.httpproxy.proxy_auth_ok(c.inbox.view_of(), cl.cfg.socks_user.clone(), cl.cfg.socks_pass.clone())
+        if !ok {
+            let reply = artery.httpproxy.build_proxy_auth_reply()
+            c.outbox.push_bytes(reply.view_of())
+            c.read_closed = true
+            c.eof_pending = true
+            return ()
+        }
+    }
     let req = artery.httpproxy.parse_request(c.inbox.view_of())
     let r = match req {
         .Some(v) => v,

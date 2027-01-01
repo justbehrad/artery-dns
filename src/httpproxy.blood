@@ -65,6 +65,66 @@ pub fn is_complete(buf: [u8]) -> bool {
     header_end(buf) is .Some
 }
 
+/// Case-insensitive lookup of a header's VALUE inside a complete header
+/// block (the head only — never the app bytes that may follow it).
+pub fn header_value(buf: [u8], name: str) -> Option<str> {
+    let end = header_end(buf)?
+    let text = std.text.from_utf8_lossy(buf[0..end])
+    let want = name.clone()
+    for line in text.split("\r\n") {
+        if line.len() > want.len() + 1 {
+            let head = line[0..want.len()]
+            if std.text.eq_ignore_ascii_case(head, want) {
+                let colon = line[name.len()..name.len() + 1].clone()
+                if colon == ":" {
+                    return .Some(line[name.len() + 1..line.len()].trim().clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// RFC 7617 Basic proxy authentication against the configured credentials.
+/// Both credentials are required (empty user = auth off, checked by the
+/// caller); the password compares through std.Redacted. Absent or malformed
+/// credentials are a plain false — the caller answers 407 and closes.
+pub fn proxy_auth_ok(buf: [u8], user: str, pass: str) -> bool {
+    let got = header_value(buf, "proxy-authorization")
+    let v = match got {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let prefix = v[0..if v.len() >= 6 { 6 } else { v.len() }].clone()
+    if !std.text.eq_ignore_ascii_case(prefix, "basic ") {
+        return false
+    }
+    let b64 = v[6..v.len()].trim().clone()
+    // Standard base64 may carry '=' padding; our decoder is the no-pad
+    // alphabet — padding is stripped before decoding.
+    let mut_unpadded = b64
+    loop {
+        if mut_unpadded.len() == 0 || !mut_unpadded.ends_with("=") {
+            break ()
+        }
+        mut_unpadded = mut_unpadded[0..mut_unpadded.len() - 1].clone()
+    }
+    let decoded = artery.config.b64_decode(mut_unpadded) catch { std.Malformed { .. } => return false }
+    let text = std.text.from_utf8_lossy(decoded.view_of())
+    let colon = text.find(":") catch { std.NotFound {} => return false }
+    let got_user = text[0..colon].clone()
+    let got_pass = text[colon + 1..text.len()].clone()
+    std.text.eq_ignore_ascii_case(got_user, user.clone()) && std.Redacted.new(pass.clone()).eq_str(got_pass)
+}
+
+/// 407 response telling the client we want Basic auth.
+pub fn build_proxy_auth_reply() -> std.bytes.Bytes {
+    let head = "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"artery\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    let b = std.bytes.Bytes.with_capacity(head.len())
+    b.push_str(head)
+    b
+}
+
 /// Rewrites an absolute-URI request head to origin form:
 ///   "GET http://a.example/p?q HTTP/1.1\r\nX: y\r\n\r\n"
 /// becomes
@@ -92,10 +152,27 @@ pub fn forward_rewrite(method: str, url: str, rest_of_head: str) -> Option<(Http
     }
     let target = parse_host_port_pair(authority)?
     let mut_head = "${method} ${path} HTTP/1.1\r\n"
-    mut_head.push(rest_of_head)
+    // Strip hop-by-hop proxy headers: they describe OUR hop, not the origin's,
+    // and leaking them forwards what the client told its proxy to a third party.
+    for line in rest_of_head.split("\r\n") {
+        if line.len() == 0 {
+            continue ()
+        }
+        let take = if line.len() < 6 { line.len() } else { 6 }
+        let head6 = line[0..take].clone()
+        if std.text.eq_ignore_ascii_case(head6, "proxy-") {
+            continue ()
+        }
+        mut_head.push(line)
+        mut_head.push("\r\n")
+    }
     if !mut_head.contains("Host:") && !mut_head.contains("host:") {
         mut_head.push("Host: ${authority}\r\n")
     }
+    // The split dropped the terminating blank line that ends the header
+    // block — without it the origin waits forever (caught by the e2e
+    // harness: forward fetches hung after the Proxy-* strip landed).
+    mut_head.push("\r\n")
     .Some((target, mut_head))
 }
 
@@ -235,6 +312,52 @@ test "parse pac request" {
 test "incomplete headers need more bytes" {
     let partial = parse_request(std.bytes.of_str("CONNECT a.com:443 HTTP/1.1\r\n").view_of())
     assert partial is .None
+}
+
+test "header value lookup is case-insensitive" {
+    let req = "CONNECT a.com:443 HTTP/1.1\r\nPROXY-AUTHORIZATION: Basic abc\r\nX-O: y\r\n\r\n"
+    let got = header_value(std.bytes.of_str(req).view_of(), "proxy-authorization")
+    assert got is .Some
+    if got is .Some(v) {
+        assert v == "Basic abc"
+    }
+    let miss = header_value(std.bytes.of_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n").view_of(), "proxy-authorization")
+    assert miss is .None
+}
+
+priv fn mk_auth_req(cred: str) -> Vec<u8> {
+    let req = "CONNECT a.com:443 HTTP/1.1\r\nProxy-Authorization: Basic ${cred}\r\n\r\n"
+    std.bytes.of_str(req)
+}
+
+test "proxy auth accept, reject, absent, padded b64" {
+    // "u:p" -> standard b64 "dTpw" ; with padding "dTpw=="
+    assert proxy_auth_ok(mk_auth_req("dTpw").view_of(), "u", "p")
+    assert proxy_auth_ok(mk_auth_req("dTpw==").view_of(), "u", "p")
+    assert !proxy_auth_ok(mk_auth_req("dTpw").view_of(), "u", "wrong")
+    assert !proxy_auth_ok(mk_auth_req("dTpw").view_of(), "nope", "p")
+    assert !proxy_auth_ok(std.bytes.of_str("CONNECT a.com:443 HTTP/1.1\r\n\r\n").view_of(), "u", "p")
+    assert !proxy_auth_ok(mk_auth_req("!!!not-b64").view_of(), "u", "p")
+    assert build_proxy_auth_reply().len() > 40
+}
+
+test "forward rewrite strips proxy headers and adds host" {
+    let head = "GET http://e.com/p HTTP/1.1\r\nProxy-Connection: keep-alive\r\nproxy-authorization: Basic x\r\nAccept: */*\r\n\r\n"
+    let head_text = head[0..head.len()].clone()
+    let line_end = head_text.find("\r\n") catch { std.NotFound {} => return () }
+    let rest = head_text[line_end + 2..head_text.len()].clone()
+    let fwd = forward_rewrite("GET", "http://e.com/p", rest)
+    assert fwd is .Some
+    if fwd is .Some(pair) {
+        let h = pair.1
+        assert !h.contains("Proxy-")
+        assert !h.contains("proxy-")
+        assert h.contains("Accept: */*")
+        assert h.contains("Host: e.com")
+        // The header block MUST end with its blank-line terminator, or the
+        // origin waits forever (this exact bug shipped once — e2e caught it).
+        assert h.ends_with("\r\n\r\n")
+    }
 }
 
 test "host port pair variants" {

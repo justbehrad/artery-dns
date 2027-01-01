@@ -57,6 +57,11 @@ pub const PONG_CAP: u64 = 4096
 /// TCP client connection idle timeout for the garbage collector.
 pub const TCP_IDLE_MS: u64 = 30_000
 
+/// Hard cap on concurrent TCP-client (listen_tcp) connections. The idle GC
+/// reaps at 30 s, but a flood of unauthenticated TCP opens would otherwise
+/// grow fds without bound; over-cap accepts are closed immediately.
+pub const TCP_CLIENT_CAP: u64 = 256
+
 pub struct UpConn {
     pub fd: std.os.Fd
     pub stream: u16
@@ -586,6 +591,11 @@ fn tcp_accept(mut sv: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
         let fd = match got {
             .Some(v) => v,
             .None => break (),
+        }
+        if sv.tcp_conns.len() >= TCP_CLIENT_CAP {
+            // Over capacity: refuse (close) instead of growing fds unbounded.
+            std.sys.Net.close_quiet(move fd)
+            break ()
         }
         std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => () }
         let raw = fd.borrow().raw_fd().to_u64()
