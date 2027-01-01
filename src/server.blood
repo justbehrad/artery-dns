@@ -1296,6 +1296,24 @@ fn close_stream_sess(mut sv: Server, mut sess: Sess, sid: u16) needs { std.sys.N
     }
     let _ = sess.pending.remove(sid)
     let _ = sess.streams.remove(sid)
+    // C4 async dial: a stream closed (BYE) while its dial is still parked must
+    // cancel that dial, or the completion would wire a conn for a dead stream
+    // (the old synchronous path dialled inside the lock and could not race).
+    let dix = dial_index_for(mut sv, sess.label, sid)
+    if dix != std.u64.MAX {
+        let removed_d: Option<PendDial> = try {
+            Option.Some(sv.dials.swap_remove(dix)?)
+        } catch {
+            std.NotFound {} => Option.None
+        }
+        let pend = match removed_d {
+            .Some(v) => v,
+            .None => return (),
+        }
+        let PendDial { fd: pdfd, raw: praw, deadline_ns: _dl, label: _lb, sid: _s, cid: _c, qid: _q, via_tcp: _v, tcp_raw: _tr, addr: _a, head: _h, eof: _e } = pend
+        drop_poll(mut sv, praw)
+        std.sys.Net.close_quiet(move pdfd)
+    }
 }
 
 /// Whether `host` matches a domain-suffix list entry (case-insensitive, on
@@ -1525,26 +1543,37 @@ fn dial_event(mut sv: Server, raw: u64) needs { std.sys.Net, std.sys.Poll, std.s
         ship_open_result(mut sv, label, sid, cid, qid, via_tcp, tcp_raw, addr, artery.wire.KIND_OPEN_ERR, 2)
         return ()
     }
-    dial_complete(mut sv, praw, move pfd, move head, label.clone(), sid, eof)
-    ship_open_result(mut sv, label, sid, cid, qid, via_tcp, tcp_raw, addr, artery.wire.KIND_OPEN_OK, 0)
+    let opened = dial_complete(mut sv, praw, move pfd, move head, label.clone(), sid, eof)
+    if opened {
+        ship_open_result(mut sv, label, sid, cid, qid, via_tcp, tcp_raw, addr, artery.wire.KIND_OPEN_OK, 0)
+    } else {
+        // The session/stream died while the dial was in flight; OPEN_ERR is
+        // the honest signal (ship_open_result no-ops into a dead session).
+        ship_open_result(mut sv, label, sid, cid, qid, via_tcp, tcp_raw, addr, artery.wire.KIND_OPEN_ERR, 2)
+    }
 }
 
 /// Wires a finished dial fd into its session as an UpConn (the old dial-then-
 /// register tail of upstream_feed). A session or stream that died while the
 /// dial ran just closes the fd.
-fn dial_complete(mut sv: Server, raw: u64, move fd: std.os.Fd, move head: std.bytes.Bytes, label: str, sid: u16, eof: bool) needs { std.sys.Net, std.sys.Poll } {
+/// Returns TRUE when the fd was wired into its session (caller ships OPEN_OK);
+/// FALSE when the session vanished while the dial ran (fd closed; the caller
+/// ships OPEN_ERR, which silently no-ops into a dead session).
+///
+/// NOTE: there is deliberately NO per-stream liveness check here. The stream
+/// entry in `sess.streams` is created lazily on the reply path
+/// (`read_upstream`/`mark_stream_eof`) — it does not exist yet for a fresh
+/// async dial, so a `streams.contains` guard could never pass (the e2e SOCKS
+/// timeout regression). A stream closed by BYE while its dial was parked is
+/// handled by `close_stream_sess` cancelling the parked dial itself.
+fn dial_complete(mut sv: Server, raw: u64, move fd: std.os.Fd, move head: std.bytes.Bytes, label: str, sid: u16, eof: bool) -> bool needs { std.sys.Net, std.sys.Poll } {
     let got = sess_take(mut sv, label)
     let mut_sess = match got {
         .Some(v) => v,
         .None => {
             std.sys.Net.close_quiet(move fd)
-            return ()
+            return false
         },
-    }
-    if !mut_sess.streams.contains(sid) {
-        std.sys.Net.close_quiet(move fd)
-        sess_put(mut sv, mut_sess)
-        return ()
     }
     std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => () }
     watch_fd(mut sv.poll, raw, raw + 16, false) catch { std.sys.IoError { .. } => () }
@@ -1556,6 +1585,7 @@ fn dial_complete(mut sv: Server, raw: u64, move fd: std.os.Fd, move head: std.by
     }
     mut_sess.conns.push(mut_conn)
     sess_put(mut sv, mut_sess)
+    true
 }
 
 /// Ships the deferred OPEN_OK/OPEN_ERR for a finished (or expired) dial through

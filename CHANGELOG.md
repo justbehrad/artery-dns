@@ -34,6 +34,17 @@
 
 ### Correctness / resilience (roadmap E1/E2/E3 + audit O-01/O-07/O-08)
 
+- **Async-dial completion regression fixed (e2e SOCKS timeout)** — the C4
+  rewrite's `dial_complete` guarded on `sess.streams.contains(sid)`, an entry
+  that is created lazily on the reply path, so the FIRST dial of every stream
+  aborted, `dial_event` still shipped OPEN_OK, and all follow-up stream bytes
+  wedged in `sess.pending` — every proxied fetch timed out (the live e2e job
+  caught it in CI). Now: the guard is gone (session-liveness is the abort
+  condition), `dial_complete` returns whether the fd was wired and OPEN_OK is
+  shipped only then (OPEN_ERR otherwise), and a BYE while a dial is parked
+  cancels that dial (`close_stream_sess`). Regression test = the e2e harness
+  itself (8/8 live checks); full native suite 161/161.
+
 - **Non-blocking upstream dials on the server** (C4, audit O-01, first half):
   upstream dials (`dial_target`) no longer block the event loop. The socket
   is created with `std.sys.Net.connect_start`; an `InProgress` dial parks in
