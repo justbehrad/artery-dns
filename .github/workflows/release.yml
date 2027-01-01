@@ -1,0 +1,49 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: linux-x86_64 }
+          - { os: macos-latest, target: macos-arm64 }
+          - { os: windows-latest, target: windows-x86_64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh -o install-blood.sh
+          sh install-blood.sh
+          echo "$HOME/.blood/bin" >> $GITHUB_PATH
+        shell: bash
+      - name: Build
+        run: blood build -o artery-${{ matrix.target }}
+      - name: Checksum
+        run: |
+          FILE=artery-${{ matrix.target }}
+          FILE_EXE=artery-${{ matrix.target }}.exe
+          if [ -f "$FILE_EXE" ]; then FILE="$FILE_EXE"; fi
+          sha256sum "$FILE" >> SHA256SUMS.txt
+          echo "ARTIFACT=$FILE" >> $GITHUB_ENV
+        shell: bash
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: artery-${{ matrix.target }}
+          path: |
+            artery-*
+            SHA256SUMS.txt
+      - name: Attach to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artery-*
+            SHA256SUMS.txt

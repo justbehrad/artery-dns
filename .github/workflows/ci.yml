@@ -1,0 +1,27 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh -o install-blood.sh
+          sh install-blood.sh
+          echo "$HOME/.blood/bin" >> $GITHUB_PATH
+        shell: bash
+      - name: Check
+        run: blood check
+      - name: Lint
+        run: blood lint
+      - name: Test (native)
+        run: blood test
