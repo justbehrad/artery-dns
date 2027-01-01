@@ -106,6 +106,50 @@ connectivity MITM*, not privacy.
 - Default: neither — full web-PKI validation with the real hostname
   (today's behavior).
 
+- **API check 2027-01-02 (Blood 0.0.30, `tls`/`tls.io`/`tls.awslc`) — what
+  shipped in 2.2 and what is blocked:**
+  - FOUND: `tls.ClientConfig.server_name: tls.ServerName` is caller-built
+    (`tls.ServerName.parse` accepts DNS names and IP literals, RFC 9525 §6.1)
+    — SNI override is possible. SHIPPED as `tls_sni_override` (see below).
+  - BLOCKED: no verify mode (`webpki | pinned | none`) exists —
+    `tls.awslc`'s shim hard-wires `SSL_CTX_set_verify(SSL_VERIFY_PEER)` and
+    "never turns failed preverify_ok into success"; an empty `TrustStore`
+    fails `.Cert UnknownIssuer` (a hard fail, not a skip). `tls_insecure`
+    therefore ships as a key that is loudly REFUSED at startup with the
+    upstream gap named (an unknown key would otherwise be silently ignored by
+    std.json — the exact silent-degrade the repo bans).
+  - BLOCKED: the peer certificate/SPKI DER is not exposed anywhere
+    (`tls.PeerInfo` = suite/group/scheme/alpn/chain_len/not_after; the backend
+    reads chain DERs internally via `conn_chain_cert` but never returns them).
+    A SHA-256 pin needs the peer cert at verify time → `tls_pin` NOT shipped.
+    (A DER-valued pin WOULD work today via `TrustStore.insert_der` +
+    the byte-for-byte pinned-leaf path — but that is not the roadmap's
+    fingerprint UX, and there is no server-side TLS yet to pin against, O-05.)
+  - BLOCKED: `tls_frag` — the first ClientHello flight is generated inside
+    `tls.io.Wire.step_handshake` into `wire.tx`, a PRIVATE buffer drained
+    all-or-nothing by `Wire.drain` (`send_from` loop until EAGAIN). No public
+    API reads `tx` or bounds a drain; the sans-I/O `tls.TlsHandshake` (which
+    would let the caller hold the bytes) belongs to the pure-Blood stack and
+    cannot pair with the awslc backend's `tls.Conn`. NOT shipped. Upstream
+    need (any one): `Wire.drain_upto(n)` / `Wire.take_tx(n)` partial drain,
+    a `Handshake` first-write cap, or backend pairing with the sans-I/O
+    stepper.
+- Shipped in 2.2: `tls_sni_override` (config + `--tls-sni-override`, default
+  empty = off). Behavior: the ClientHello presents the override name (or IP
+  literal, which sends NO SNI and verifies via iPAddress SANs) while the dial
+  still goes to the real endpoint and the DoH `Host:` header keeps the REAL
+  hostname (§2.1). With web-PKI validation the override only works when the
+  server's certificate actually covers the override name (e.g. your own
+  CDN-fronted domain, §3) — the `override + tls_insecure` pair arrives with
+  the upstream verify-mode feature. Honesty notes: the override does not
+  change the AWS-LC library fingerprint (§2.3 still applies); a permitted
+  name that is ALSO blocked kills the transport exactly like a blocked real
+  name — pick a decoy the censor whitelists. Default-off guarantee: with the
+  key unset the handshake name is resolved exactly as in 2.1 (IP endpoints
+  keep ServerName.Ip4/Ip6 per audit A-08), the override is resolved BEFORE
+  any socket is opened (a malformed value strikes the resolver without a
+  syscall), and `build_request` has no override input at all.
+
 ### 2.2 ClientHello fragmentation (`tls_frag`, opt-in)
 
 - What: split the first TCP segment of the ClientHello so naive DPI cannot
@@ -117,6 +161,9 @@ connectivity MITM*, not privacy.
   if the API cannot flush partial records, implement at the TCP layer by
   writing the ClientHello buffer in two `send` calls before the handshake
   drive (the handshake bytes pass through our socket).
+- Status 2027-01-02: NOT shipped — blocked on the tls.io API (see the API
+  check block in §2.1: `wire.tx` is private and `Wire.drain` cannot be
+  bounded). The config key does not exist in 2.2 so it cannot half-work.
 
 ### 2.3 TLS fingerprint mimicry (`tls_fingerprint`, opt-in, hard)
 
@@ -170,6 +217,12 @@ Recipe (Cloudflare example; any CDN with a Workers-like runtime works):
    day the CDN enforces SNI-based routing (classic domain *fronting* with a
    different Host is DEAD at the big CDNs — do not chase it; fronting your
    OWN domain through the CDN is the supported pattern).
+**Status (2027-01-02, roadmap C3): shipped.** The worked recipe is
+DEPLOY.md §8 with the relay Worker as `examples/cdn/worker.js`
+(RFC 8484 in front, RFC 7766 framed TCP-DNS to `listen_tcp` behind,
+`cache-control: no-store` so the CDN never replays stale TXT replies
+into the ARQ).
+
 6. Same recipe exists for fronthole-free variants: a small VPS-less relay on
    a censorship-resilient host, Cloudflare Tunnel (cloudflared) to the VPS,
    or an anycast NS provider. Each is "one more https:// entry" to the user.

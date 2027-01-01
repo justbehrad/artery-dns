@@ -268,10 +268,13 @@ files. Key v2 knobs:
 | `poll_ms` / `idle_poll_ms` / `idle_backoff_max_ms` | `100`/`2000`/`60000` | poll cadence with idle backoff |
 | `timeout_ms` | `900` | watchdog: silence → failover, 3 silent rounds → re-HELLO |
 | `max_qps_per_src` | `20` | per-source token bucket (server, pre-auth) |
+| `dial_timeout_ms` | `4000` | deadline for one non-blocking dial (client relays/resolvers, server upstreams); expiry = normal connect failure |
 | `allow_targets` / `blocked_targets` | empty | server egress filter (domain suffixes) |
 | `scan_interval_ms` | `0` | background e2e re-scan of the resolver pool |
 | `history_file` | empty | `resolvers.json` from `scan --save`; seeds pool health |
 | `rules_file` | empty | split-tunnel rules (DOMAIN-SUFFIX / IP-CIDR → direct\|tunnel) |
+| `tls_sni_override` | empty | decoy SNI for `tls://`/`https://` resolvers (opt-in; Host header keeps the real name; cert must cover the override — docs/HYBRID-TRANSPORTS §2) |
+| `tls_insecure` | `false` | reserved: refused at startup — the TLS binding exposes no verify bypass yet (docs/HYBRID-TRANSPORTS §2 API check) |
 | `dns_listen` / `dns_forward` | off / `1.1.1.1:53` | local DNS answered through the tunnel |
 | `edns_pad` / `pacing` | off / on | EDNS0 query padding / RTT-spread sending |
 | `lang` | `en` | CLI strings language (`en` \| `fa`) |
@@ -296,6 +299,10 @@ files. Key v2 knobs:
 - **Forged answers are rejected.** Every uplink/downlink datagram is an
   AEAD-open with cid+seq-bound AAD; hijacked resolvers fail the tag and are
   answered with NXDOMAIN.
+
+When even your VPS IP is blocked: CDN-front the authoritative hop on your
+own domain (L3) — recipe in [docs/DEPLOY.md §8](docs/DEPLOY.md) with the
+relay Worker in `examples/cdn/worker.js`.
 
 Protocol details: [docs/PROTOCOL.md](docs/PROTOCOL.md).
 Comparison with the tools that inspired it: [docs/COMPARISON.md](docs/COMPARISON.md).

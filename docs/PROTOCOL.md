@@ -234,6 +234,11 @@ Fixed inputs:
 | 3 | `seal_up` of `encode(make_hello(seq = 1, ts_ms, HELLO_FLAG_PROBE, 1232))` at seq 1 | `c05645ffdb943ba3a7518c57f31b0afef13e7b6d9cba6c1664ef684d54f94ed41f` |
 | 4 | `seal_up` of `encode(make_ack(seq = 0x80000001, base = 5, mask = 0x0F))` at seq `0x80000001` | `b04878dac91ba4fa24b052f416067d8e54ff106ef3c8cea05543ef7eaff3e04254` |
 | 5 | base32 (lowercase RFC 4648) of the framed uplink `key_id ‖ seq(4 BE) ‖ blob` carrying vector 3 | `cmaaaaabyblel763sq52hj2rrrl7ggyk73yt463nts5gyfte55ue2vhzj3kb6` |
+| 6 | `seal_up` of `encode(sess.make_bye(seq = 0x80000002, stream = 4242))` at seq `0x80000002` — plaintext `09 ‖ 80000002 ‖ 1092` (the stream id rides in the payload; decode zeroes the stream field for non-DATA kinds) | `38946a28385af0aa88bdcc9bbf3db8bf18e3dd6eea32e7` |
+| 7 | `seal_down` of `encode(wire.make_open_result(KIND_OPEN_ERR, stream = 3, REASON_EGRESS_BLOCKED))` at the one-shot downlink seq `0` — plaintext `08 ‖ 00000000 ‖ 0003 ‖ 04` | `5aa557620aa147c929ef1d681f7ef37920a9f970ac0e2dbf` |
+| 8 | `seal_down` of the stateless PONG reply — `encode` of `{kind = KIND_PONG, seq = 0xC0000001, offset = 16, payload = 09×16}` (pong counter band `0xC0000000`; offset is not on the wire for non-DATA kinds) — plaintext `06 ‖ C0000001 ‖ 09×16` | `4857b849fcddc41f7c90a536fb022454baedd45fef2c2b9bddda7265ec7c0de5be62e81540` |
+| 9 | `seal_up` of the padded DATA query — `sess.maybe_pad({KIND_DATA, seq = 2, stream = 7, payload = "hi"}, 1100)`: 32-byte plaintext `01 ‖ 00000002 ‖ 0007 ‖ 00000000 ‖ 02 ‖ 6869 ‖ 00×17 ‖ 11` (flags carry DATA_FLAG_PADDED; last payload byte = pad length 17) | `371efd055e63240f149f09de0820c7617469e88c600c144dd04d146b8e9780bb8971c23ea8db0a29f53263133ad06ea1` |
+| 9b | base32 of the framed uplink `key_id ‖ seq(4 BE = 2) ‖ blob` carrying vector 9 | `cmaaaaacg4pp2bk6mmsa6fe7bhpaqighmf2gt2emmagbitoqjukgxduxqc5ys4och2unwcrj6uzggez22bxkc` |
 
 Checklist for a new implementation:
 
@@ -249,6 +254,15 @@ Checklist for a new implementation:
    `02 ‖ 80000001 ‖ 00000005 ‖ 000000000000000f` (kind, seq, base, mask).
    Opening under a different seq must fail the tag (AAD binding).
 4. Vector 5 is `base32(13 ‖ 00000001 ‖ <vector-3 bytes>)`.
+5. Vectors 6–8 freeze the remaining control-plane frames: BYE (uplink
+   control band, stream in payload), the OPEN_ERR one-shot downlink (seq 0,
+   `02 ‖ cid ‖ 00000000 ‖ 0000` nonce) and the stateless PONG (downlink
+   pong counter band `0xC0000000`, `02 ‖ cid ‖ C0000001 ‖ 0000`). Each must
+   open under its exact seq only and fail the tag elsewhere.
+6. Vectors 9/9b freeze the padded-query shape: maybe_pad grows a 14-byte
+   datagram to the 32-byte minimum plaintext, sets DATA_FLAG_PADDED and
+   appends the pad-length byte; the framed base32 is what actually rides in
+   the QNAME.
 
 How to regenerate: delete the expected-value asserts (or point them at a
 sentinel) in `src/wirevectors.blood`, then run

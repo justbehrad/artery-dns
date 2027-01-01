@@ -511,3 +511,56 @@ test "rules json parse normalizes and drops junk" {
     // Garbage JSON -> .None (caller keeps tunnel-everything).
     assert parse_rules_text("{not json") is .None
 }
+
+test "fuzz: seeded rule text and CIDR strings never trap" {
+    // Roadmap E2 / audit §5: rules parsing is pure; hostile or mangled rule
+    // files and CIDR strings must produce Option outcomes only.
+    let r = std.rand.seeded(909)
+    let lines = [
+        "DOMAIN-SUFFIX example.com direct",
+        "IP-CIDR 10.0.0.0/8 tunnel",
+        "IP-CIDR6 fd00::/8 tunnel",
+        "DOMAIN-SUFFIX domestic.ir direct",
+    ]
+    for round in 0..300 {
+        let n = r.below(48)
+        let g = std.bytes.Bytes.with_capacity(n)
+        for _i in 0..n {
+            // Printable ASCII, occasionally control bytes.
+            let c = if r.below(8) == 0 { r.below(32) } else { 32 + r.below(95) }
+            g.push_byte(c.to_u8())
+        }
+        let text = std.text.from_utf8(g.view_of().to_vec()) catch { std.Malformed { .. } => "" }
+        let _ = parse_rules_text(text)
+        // Mutated valid lines.
+        let pick = r.below(lines.len())
+        let line = lines[pick]
+        let m = std.bytes.Bytes.with_capacity(line.len())
+        m.push_str(line)
+        let flips = 1 + r.below(4)
+        for _i in 0..flips {
+            let at = r.below(m.len())
+            let sm = m.slice_mut(at, at + 1)
+            sm[0] = (32 + r.below(95)).to_u8()
+        }
+        let _ = parse_rules_text(std.text.from_utf8(m.view_of().to_vec()) catch { std.Malformed { .. } => "" })
+        // CIDR fuzz: decimal/octal-looking garbage must never trap.
+        let a = r.below(256)
+        let b = r.below(256)
+        let c = r.below(256)
+        let d = r.below(256)
+        let pfx = r.below(40)
+        let _ = parse_cidr_v4("$a.$b.$c.$d/$pfx")
+        let _ = parse_cidr_v6("fd00::$a:$b:$c:$d/$pfx")
+    }
+    // Unconditional anchors (both branches assert).
+    let v4 = parse_cidr_v4("10.0.0.0/8")
+    if v4 is .Some((net, pfx)) {
+        assert pfx == 8
+        assert net[0] == 10
+    } else {
+        assert false
+    }
+    assert parse_cidr_v4("not-an-ip") is .None
+    assert parse_cidr_v6("not-an-ip") is .None
+}

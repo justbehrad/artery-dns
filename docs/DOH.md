@@ -48,6 +48,14 @@ Behavior:
   after 5 s and the resolver is struck so the pool rotates.
 - Requires the `tls.awslc` backend (AWS-LC, statically linked). The binary
   must be built natively; the pure-VM test engine cannot execute FFI.
+- SNI hardening (roadmap C2, HYBRID-TRANSPORTS §2): `tls_sni_override`
+  (default off) lets a client present a decoy SNI while dialing the real
+  endpoint — the `Host:` header keeps the real hostname, IP-literal
+  endpoints keep the audit-A-08 no-SNI/iPAddress behavior when the override
+  is unset, and web-PKI validation still applies (the server cert must cover
+  the override name). `tls_insecure` is validated but refused: the TLS
+  binding exposes no verify bypass. The 2027-01-02 API check (what exists,
+  what is blocked, exact upstream needs) lives in docs/HYBRID-TRANSPORTS §2.
 
 ## What this buys — and what it does not
 

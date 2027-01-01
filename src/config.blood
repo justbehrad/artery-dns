@@ -39,6 +39,10 @@ pub struct ServerConfig {
     pub control_token: str = ""    // shared admin token; required when admin_listen is set
     pub log_level: str = "info"    // quiet | error | info | debug
     pub verbose: bool = false      // legacy: implies "debug" behavior for stats
+    // C4 (audit O-01): dials are non-blocking; a pending dial that misses this
+    // deadline fails with the normal connect-failure semantics. Appended at the
+    // END so parallel server/config branches merge textually.
+    pub dial_timeout_ms: u64 = artery.dialq.DEFAULT_TIMEOUT_MS
 }
 
 /// Client configuration (`client.json`).
@@ -77,6 +81,14 @@ pub struct ClientConfig {
     pub lang: str = "en"           // CLI strings language: "en" | "fa"
     pub log_level: str = "info"    // quiet | error | info | debug
     pub verbose: bool = false      // legacy: implies "debug" behavior for stats
+    // C2 SNI family (docs/HYBRID-TRANSPORTS §2) — all opt-in, appended at the
+    // END so parallel client branches merge textually.
+    pub tls_sni_override: str = "" // decoy SNI for tls:///https:// endpoints; empty = off (real hostname)
+    pub tls_insecure: bool = false // reserved: the current TLS binding exposes no verify bypass; true is refused at startup
+    // C4 (audit O-01): deadline for non-blocking dials (split-direct relays,
+    // resolver TCP fallback, TLS resolvers). Appended at the END so parallel
+    // client/config branches merge textually.
+    pub dial_timeout_ms: u64 = artery.dialq.DEFAULT_TIMEOUT_MS
 }
 
 /// `artery://` share links: the whole client bootstrap in one pasteable string.
@@ -88,6 +100,7 @@ pub struct ShareConfig {
     pub resolvers: Vec<str> = Vec.new()
     pub mode: str = "failover"
     pub note: str = ""
+    pub tls_sni_override: str = ""  // C2: decoy SNI; links from older versions omit it and decode as off
 }
 
 /// Base64 (standard alphabet, no padding) helpers used for PSKs and key output.
@@ -189,6 +202,72 @@ pub fn domain_ok(domain: str) -> bool {
                 return false
             }
         }
+    }
+    true
+}
+
+/// True when `s` is a usable `tls_sni_override` (C2, HYBRID-TRANSPORTS §2.1):
+/// no leading/trailing whitespace, no whitespace or control bytes anywhere,
+/// then either an IP literal (IPv4 dotted quad or IPv6, bare — no brackets) or
+/// a lowercase DNS name (labels of 1..63 bytes of a-z/0-9/'-'/'_', <=253 bytes
+/// total, at most one trailing dot, no wildcards). Deliberately STRICTER than
+/// `tls.ServerName.parse` (which would also accept uppercased names): anything
+/// that passes here cannot be refused at dial time. Pure; unit-tested.
+pub fn sni_override_ok(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    if s != s.trim() {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c <= 32 || c == 127 {
+            return false
+        }
+    }
+    let ip_ok = try {
+        let _ = std.sys.IpAddr.parse(s)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    if ip_ok {
+        return true
+    }
+    let mut_body = s.clone()
+    if mut_body.ends_with(".") && mut_body.len() > 1 {
+        mut_body = mut_body[0..mut_body.len() - 1].clone()
+    }
+    if mut_body.len() == 0 || mut_body.len() > 253 {
+        return false
+    }
+    for label in mut_body.split(".") {
+        if label.len() == 0 || label.len() > 63 {
+            return false
+        }
+        for i in 0..label.len() {
+            let c = label.byte(i)
+            let ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95
+            if !ok {
+                return false
+            }
+        }
+    }
+    // RFC 9525 §6.1 (as tls.ServerName.parse enforces): a name whose last
+    // label is all digits is an IPv4 spelling or nothing — refuse it here so
+    // validation is never looser than dial time.
+    let labels = mut_body.split(".")
+    let last = labels.get(labels.len() - 1) ?? ""
+    let mut_all_digits: bool = last.len() > 0
+    for i in 0..last.len() {
+        let c = last.byte(i)
+        if c < 48 || c > 57 {
+            mut_all_digits = false
+        }
+    }
+    if mut_all_digits {
+        return false
     }
     true
 }
@@ -371,6 +450,27 @@ pub fn validate_client(cfg: ClientConfig) -> Vec<str> {
     if cfg.lang != "en" && cfg.lang != "fa" {
         problems.push("lang must be \"en\" or \"fa\" (got ${cfg.lang})".clone())
     }
+    // C2 SNI family (docs/HYBRID-TRANSPORTS §2): opt-in knobs, loud validation.
+    if cfg.tls_sni_override.len() > 0 {
+        if !sni_override_ok(cfg.tls_sni_override) {
+            problems.push("bad tls_sni_override: ${cfg.tls_sni_override} (use a lowercase DNS name, one optional trailing dot, or a bare IP literal; no whitespace or wildcards)")
+        }
+        let mut_has_tls: bool = false
+        for r in cfg.resolvers.view_of() {
+            if r.starts_with("tls://") || r.starts_with("https://") {
+                mut_has_tls = true
+            }
+        }
+        if !mut_has_tls {
+            problems.push("tls_sni_override is set but no tls:///https:// resolver entries exist — the override would never apply; remove the key or add a TLS resolver entry")
+        }
+    }
+    if cfg.tls_insecure {
+        problems.push("tls_insecure is not supported by this build: the tls.awslc binding always enforces web-PKI verification (SSL_VERIFY_PEER, no verify bypass). Remove tls_insecure; decoy-SNI setups (tls_sni_override) need a server whose certificate covers the override name — see docs/HYBRID-TRANSPORTS.md §2.1")
+    }
+    if cfg.dial_timeout_ms < artery.dialq.MIN_TIMEOUT_MS || cfg.dial_timeout_ms > artery.dialq.MAX_TIMEOUT_MS {
+        problems.push("dial_timeout_ms must be between ${artery.dialq.MIN_TIMEOUT_MS} and ${artery.dialq.MAX_TIMEOUT_MS} (got ${cfg.dial_timeout_ms})")
+    }
     problems
 }
 
@@ -453,6 +553,9 @@ pub fn validate_server(cfg: ServerConfig) -> Vec<str> {
             problems.push("control_token must be at least 16 chars when admin_listen is set (use `artery keygen` output as a token)")
         }
     }
+    if cfg.dial_timeout_ms < artery.dialq.MIN_TIMEOUT_MS || cfg.dial_timeout_ms > artery.dialq.MAX_TIMEOUT_MS {
+        problems.push("dial_timeout_ms must be between ${artery.dialq.MIN_TIMEOUT_MS} and ${artery.dialq.MAX_TIMEOUT_MS} (got ${cfg.dial_timeout_ms})")
+    }
     problems
 }
 
@@ -484,9 +587,11 @@ pub fn resolver_entry_ok(entry: str) -> bool {
     parse_host_port(entry.clone(), 53) is .Some
 }
 
-/// Builds an `artery://` share link from the essential client settings.
-pub fn encode_share(domain: str, psk: str, resolvers: Vec<str>, mode: str, note: str) -> str {
-    let sc = ShareConfig { v: 2, domain: domain.clone(), psk: psk.clone(), resolvers: resolvers.clone(), mode: mode.clone(), note: note.clone() }
+/// Builds an `artery://` share link from the essential client settings. The
+/// SNI override rides along so a hardened DoH/DoT bootstrap survives the
+/// paste (links without it decode as off).
+pub fn encode_share(domain: str, psk: str, resolvers: Vec<str>, mode: str, note: str, sni_override: str) -> str {
+    let sc = ShareConfig { v: 2, domain: domain.clone(), psk: psk.clone(), resolvers: resolvers.clone(), mode: mode.clone(), note: note.clone(), tls_sni_override: sni_override.clone() }
     let json = std.json.encode<ShareConfig>(sc)
     let payload = std.bytes.of_str(json)
     let mut_out = "artery://"
@@ -571,7 +676,7 @@ test "resolver entry check" {
 
 test "share link roundtrip" {
     let resolvers = ["1.1.1.1", "tcp://9.9.9.9:53"].to_vec()
-    let link = encode_share("t.example.com", "AAAA", resolvers, "mirror", "test")
+    let link = encode_share("t.example.com", "AAAA", resolvers, "mirror", "test", "")
     assert link.starts_with("artery://")
     let back = decode_share(link.clone())
     assert back is .Some
@@ -581,9 +686,93 @@ test "share link roundtrip" {
         assert sc.resolvers.len() == 2
         assert sc.mode == "mirror"
         assert sc.note == "test"
+        assert sc.tls_sni_override == ""
     }
     assert decode_share("https://nope") is .None
     assert decode_share("artery://@@@") is .None
+}
+
+test "share link carries the sni override" {
+    // C2: the decoy SNI rides the share bootstrap; older links without the
+    // field decode as off (std.json applies the struct default).
+    let resolvers = ["tls://9.9.9.9"].to_vec()
+    let link = encode_share("t.example.com", "AAAA", resolvers, "failover", "n", "permitted.example.com")
+    let back = decode_share(link) ?? artery.config.ShareConfig { v: 0, domain: "", psk: "", resolvers: Vec.new(), mode: "", note: "", tls_sni_override: "?" }
+    assert back.tls_sni_override == "permitted.example.com"
+    // A v2.1-era link body (no tls_sni_override key) still decodes, override off.
+    let legacy_json = "{\"v\":2,\"domain\":\"t.example.com\",\"psk\":\"AAAA\",\"resolvers\":[\"1.1.1.1\"],\"mode\":\"failover\",\"note\":\"\"}"
+    let legacy = std.json.decode<ShareConfig>(legacy_json) catch { std.json.Bad { .. } => ShareConfig { v: 0, domain: "BAD", psk: "", resolvers: Vec.new(), mode: "", note: "", tls_sni_override: "?" } }
+    assert legacy.domain == "t.example.com"
+    assert legacy.tls_sni_override == ""
+}
+
+test "sni override validation rules" {
+    // Names and literals are accepted.
+    assert sni_override_ok("permitted.example.com")
+    assert sni_override_ok("deep.sub.domain.example.com")
+    assert sni_override_ok("one.label")
+    assert sni_override_ok("1.2.3.4")
+    assert sni_override_ok("2001:db8::1")
+    assert sni_override_ok("trailing-dot.example.com.")
+    assert sni_override_ok("under_score.example.com")
+    // Whitespace rules: leading/trailing space, internal space, tabs, control bytes.
+    assert !sni_override_ok(" permitted.example.com")
+    assert !sni_override_ok("permitted.example.com ")
+    assert !sni_override_ok("two labels.example.com")
+    assert !sni_override_ok("tab\tlabel.example.com")
+    assert !sni_override_ok("")
+    // Shape rules: wildcards, uppercase, bad labels, overlong names, brackets.
+    assert !sni_override_ok("*.example.com")
+    assert !sni_override_ok("Permitted.Example.com")
+    assert !sni_override_ok(".leading.dot")
+    assert !sni_override_ok("double..dot")
+    assert !sni_override_ok("[2001:db8::1]")
+    assert !sni_override_ok("1.2.3.04")
+    assert !sni_override_ok("192.0.2")  // all-digit last label: an IPv4 spelling, not a name
+    let long63 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"  // 63 chars: ok
+    assert sni_override_ok(long63)
+    let long64 = "b${long63}"
+    assert !sni_override_ok(long64)
+}
+
+test "client validation refuses insecure and bad sni override" {
+    let mut_cfg = default_client_cfg()
+    mut_cfg.domain = "t.example.com"
+    mut_cfg.psk = b64_encode(Vec.filled<u8>(32, 9u8))
+    mut_cfg.resolvers = ["tls://9.9.9.9"].to_vec()
+    mut_cfg.tls_sni_override = "permitted.example.com"
+    assert validate_client(mut_cfg).len() == 0
+    // tls_insecure is explicit-refused: the binding has no verify bypass yet.
+    let mut_insec = default_client_cfg()
+    mut_insec.domain = "t.example.com"
+    mut_insec.psk = b64_encode(Vec.filled<u8>(32, 9u8))
+    mut_insec.resolvers = ["tls://9.9.9.9"].to_vec()
+    mut_insec.tls_insecure = true
+    let probs = validate_client(mut_insec)
+    assert probs.len() == 1
+    assert (probs.get(0) ?? "").contains("tls_insecure")
+    // Override with no TLS resolver entry is loud, not silent.
+    let mut_stray = default_client_cfg()
+    mut_stray.domain = "t.example.com"
+    mut_stray.psk = b64_encode(Vec.filled<u8>(32, 9u8))
+    mut_stray.resolvers = ["1.1.1.1"].to_vec()
+    mut_stray.tls_sni_override = "permitted.example.com"
+    assert (validate_client(mut_stray)).len() == 1
+    // Malformed override rejected even with TLS entries present.
+    let mut_bad = default_client_cfg()
+    mut_bad.domain = "t.example.com"
+    mut_bad.psk = b64_encode(Vec.filled<u8>(32, 9u8))
+    mut_bad.resolvers = ["tls://9.9.9.9"].to_vec()
+    mut_bad.tls_sni_override = " decoy.example.com"
+    let bad_probs = validate_client(mut_bad)
+    assert bad_probs.len() == 1
+    assert (bad_probs.get(0) ?? "").contains("tls_sni_override")
+    // Default config (no new keys set) validates clean — the C2 keys are inert.
+    let mut_plain = default_client_cfg()
+    mut_plain.domain = "t.example.com"
+    mut_plain.psk = b64_encode(Vec.filled<u8>(32, 9u8))
+    mut_plain.resolvers = ["1.1.1.1"].to_vec()
+    assert validate_client(mut_plain).len() == 0
 }
 
 test "bank presets fill only when empty and never override the user" {
@@ -646,6 +835,8 @@ pub fn default_client_cfg() -> ClientConfig {
         hud: false,
         log_level: "info",
         verbose: false,
+        tls_sni_override: "",
+        tls_insecure: false,
     }
 }
 
@@ -688,4 +879,42 @@ test "client config validation" {
     mut_bad.query_payload = 500
     let probs = validate_client(mut_bad)
     assert probs.len() == 1
+}
+
+test "dial_timeout_ms validation bounds both configs" {
+    // Valid default: no complaint.
+    let mut_ok = default_client_cfg()
+    mut_ok.domain = "t.example.com"
+    mut_ok.psk = b64_encode(Vec.filled<u8>(32, 9u8))
+    mut_ok.resolvers = ["1.1.1.1"].to_vec()
+    assert mut_ok.dial_timeout_ms == artery.dialq.DEFAULT_TIMEOUT_MS
+    assert validate_client(mut_ok).len() == 0
+    // Client: below the floor and above the ceiling are both rejected.
+    let mut_low = default_client_cfg()
+    mut_low.domain = "t.example.com"
+    mut_low.psk = b64_encode(Vec.filled<u8>(32, 9u8))
+    mut_low.resolvers = ["1.1.1.1"].to_vec()
+    mut_low.dial_timeout_ms = 50
+    let low_probs = validate_client(mut_low)
+    assert low_probs.len() == 1
+    assert (low_probs.get(0) ?? "").contains("dial_timeout_ms")
+    let mut_high = default_client_cfg()
+    mut_high.domain = "t.example.com"
+    mut_high.psk = b64_encode(Vec.filled<u8>(32, 9u8))
+    mut_high.resolvers = ["1.1.1.1"].to_vec()
+    mut_high.dial_timeout_ms = 120000
+    assert validate_client(mut_high).len() == 1
+    // Server: same knob, same bounds.
+    let mut_srv = default_server_cfg()
+    mut_srv.domain = "t.example.com"
+    mut_srv.psk = b64_encode(Vec.filled<u8>(32, 9u8))
+    mut_srv.dial_timeout_ms = 10
+    let srv_probs = validate_server(mut_srv)
+    assert srv_probs.len() == 1
+    assert (srv_probs.get(0) ?? "").contains("dial_timeout_ms")
+    let mut_srv_ok = default_server_cfg()
+    mut_srv_ok.domain = "t.example.com"
+    mut_srv_ok.psk = b64_encode(Vec.filled<u8>(32, 9u8))
+    mut_srv_ok.dial_timeout_ms = 8000
+    assert validate_server(mut_srv_ok).len() == 0
 }

@@ -630,3 +630,90 @@ test "padded query: alignment, passthrough, rdlen, and server compat" {
     assert ans.txt.len() == 2
     assert ans.txt[0] == 72u8
 }
+
+test "fuzz: capture-shaped replies under seeded mutation never trap" {
+    // Roadmap E2: seed the property tests from real-capture shapes — TXT
+    // replies with a compression-pointer answer name (build_txt_response's
+    // wire shape), TC=1 truncations, NXDOMAIN decoys and padded queries —
+    // then bit-flip/truncate them and require parse_response to answer with
+    // a well-formed DnsAnswer or a Malformed failure, never a trap.
+    let r = std.rand.seeded(20270102)
+    let qname = std.bytes.Bytes.with_capacity(16)
+    for b in std.bytes.of_str("\x03www\x07example\x03com\x00") {
+        qname.push_byte(b)
+    }
+    let payload = Vec.new<u8>()
+    for _i in 0..32 {
+        payload.push(r.next().to_u8())
+    }
+    // Capture shapes: rebuilt per round (builders are cheap and pure).
+    for round in 0..600 {
+        let shape = r.below(5)
+        let base = std.bytes.Bytes.with_capacity(160)
+        if shape == 0 {
+            let b0 = build_txt_response(4242, qname.view_of(), payload.view_of(), 63, false, 1232)
+            base.push_bytes(b0.view_of())
+        } else {
+            if shape == 1 {
+                let b1 = build_txt_response(4242, qname.view_of(), payload.view_of(), 63, true, 200)
+                base.push_bytes(b1.view_of())
+            } else {
+                if shape == 2 {
+                    let b2 = build_nxdomain(4242, qname.view_of())
+                    base.push_bytes(b2.view_of())
+                } else {
+                    if shape == 3 {
+                        let b3 = build_query(7, qname.view_of(), 1232)
+                        base.push_bytes(b3.view_of())
+                    } else {
+                        let b4 = build_query_padded(7, qname.view_of(), 1232, 64)
+                        base.push_bytes(b4.view_of())
+                    }
+                }
+            }
+        }
+        let m = std.bytes.Bytes.with_capacity(base.len())
+        m.push_bytes(base.view_of())
+        // 1..5 byte mutations: bit flips and byte writes anywhere in the head
+        // or body (flags, counts, rdlen, pointer bytes — the fields a lying
+        // or mangled resolver actually corrupts).
+        let flips = 1 + r.below(5)
+        for _i in 0..flips {
+            let at = r.below(m.len())
+            let sm = m.slice_mut(at, at + 1)
+            if r.below(3) == 0 {
+                sm[0] = sm[0] ^ (1 + r.below(255)).to_u8()
+            } else {
+                sm[0] = r.next().to_u8()
+            }
+        }
+        // Sometimes truncate (small effective MTU / split datagram).
+        let cut = if m.len() > 12 && r.below(4) == 0 { 12 + r.below(m.len() - 12) } else { m.len() }
+        let view = m.view_of()[0..cut]
+        let ans = parse_response(view) catch { std.Malformed { .. } => DnsAnswer { id: 0, rcode: 0, tc: false, answer_count: 0, txt: Vec.new(), txts: Vec.new() } }
+        // Invariants even for successfully parsed hostile input.
+        if ans.txts.len() > 0 {
+            let first = ans.txts.get_cloned(0) ?? Vec.new()
+            assert ans.txt == first
+        }
+    }
+    // The UNMUTATED capture shapes must all parse cleanly and keep their
+    // meaning (regression anchor: these are the shapes real resolvers send).
+    let ok = parse_response(build_txt_response(4242, qname.view_of(), payload.view_of(), 63, false, 1232).view_of())?
+    assert ok.id == 4242
+    assert ok.rcode == 0
+    assert ok.tc == false
+    assert ok.answer_count == 1
+    assert ok.txt == payload
+    let tc = parse_response(build_txt_response(4242, qname.view_of(), payload.view_of(), 63, true, 200).view_of())?
+    assert tc.tc == true
+    // NXDOMAIN anchor: the server passes the FULL question section
+    // (name + type + class, per question_bytes) — not the bare QNAME.
+    let nxd = std.bytes.Bytes.with_capacity(21)
+    nxd.push_bytes(qname.view_of())
+    nxd.push_u16_be(RT_TXT)
+    nxd.push_u16_be(CLASS_IN)
+    let nx = parse_response(build_nxdomain(4242, nxd.view_of()).view_of())?
+    assert nx.rcode == 3
+    assert nx.answer_count == 0
+}
