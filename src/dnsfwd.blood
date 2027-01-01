@@ -1,0 +1,344 @@
+/// Plain-DNS forwarder through the tunnel (roadmap B4b).
+///
+/// When `dns_listen` is configured, the client additionally binds a UDP socket
+/// and answers ordinary DNS queries by relaying them THROUGH the tunnel: per
+/// incoming query it allocates a tunnel stream whose first bytes are the
+/// compact target header (socks5.encode_target) for `dns_forward`, followed by
+/// the RFC 7766 2-byte-length-framed query. The server dials the DNS server
+/// over TCP, streams the framed reply back, and the client unwraps it and
+/// answers the original UDP querier, then closes the stream (BYE).
+///
+/// Query-id handling: resolvers (and every stub library) match replies by the
+/// 16-bit id, so two local clients reusing the same id must not collide. The
+/// forwarder rewrites every query id to a PRIVATE counter value before it
+/// enters the tunnel and rewrites the id back to the client's original in the
+/// reply. The pending table is keyed by "addr|qid" so a retransmitting stub
+/// cannot double-open streams.
+///
+/// Lifetime: a pending entry (and its stream) dies when the framed reply
+/// arrives, when the stream EOFs without one, or after PENDING_TIMEOUT_NS
+/// (5 s) — whichever comes first. Everything here that touches pure data
+/// (framing, id math, the pending map) is a pub fn with tests; the socket and
+/// stream plumbing lives in client.blood.
+namespace artery.dnsfwd
+
+/// How long a relayed query may stay unanswered before its stream is reaped.
+pub const PENDING_TIMEOUT_NS: u64 = 5_000_000_000
+
+/// Upper bound on simultaneously pending queries (each costs one tunnel
+/// stream + one upstream TCP dial on the server). Queries past this are
+/// dropped — the stub retries, which is the correct backpressure signal.
+pub const PENDING_CAP: u64 = 256
+
+/// Minimum plausible DNS message size (header alone is 12 bytes).
+pub const MIN_QUERY_LEN: u64 = 12
+
+/// One relayed query awaiting its reply through the tunnel.
+pub struct DnsPending {
+    pub sid: u16                  // tunnel stream the query rides
+    pub client_qid: u16           // id the original querier expects back
+    pub ip: std.sys.IpAddr        // UDP querier (reply destination)
+    pub port: u16
+    pub sent_ns: u64
+    pub inbox: std.bytes.Bytes    // reply reassembly across DATA deliveries
+}
+
+/// The 16-bit DNS id of a message (0 for anything too short to have one).
+pub fn query_id(buf: [u8]) -> u64 {
+    if buf.len() < 2 {
+        return 0
+    }
+    (buf[0].to_u64() << 8) | buf[1].to_u64()
+}
+
+/// RFC 7766 framing for one query (2-byte BE length prefix). Thin wrapper
+/// over dnstransport.frame_query so the forwarder's wire shape has one name.
+pub fn frame_dns_query(q: [u8]) -> std.bytes.Bytes {
+    artery.dnstransport.frame_query(q)
+}
+
+/// True when `buf` looks like a QUERY (QR bit clear) and is long enough to
+/// carry a question. Replies and junk are ignored, never relayed.
+pub fn is_query(buf: [u8]) -> bool {
+    if buf.len() < MIN_QUERY_LEN {
+        return false
+    }
+    let flags = (buf[2].to_u64() << 8) | buf[3].to_u64()
+    flags & 0x8000 == 0
+}
+
+/// The pending-table key: "addr|qid". Text form so the Map key is a plain str.
+pub fn pending_key(addr_text: str, qid: u64) -> str {
+    let s = addr_text.clone()
+    s.push("|")
+    s.push(std.text.show<u64>(qid))
+    s
+}
+
+/// Dotted/hex text for an IP (pending keys, PAC host, logs).
+pub fn ip_text(ip: std.sys.IpAddr) -> str {
+    match ip {
+        .V4(v4) => {
+            let o = v4.octets()
+            "${o[0]}.${o[1]}.${o[2]}.${o[3]}"
+        },
+        .V6(v6) => {
+            // Grouped lowercase hex (2001:0db8:...) — key text, never parsed back.
+            let o = v6.octets()
+            let h = std.enc.hex_str(o.to_vec())
+            let out = "".clone()
+            let mut_out = out
+            for i in 0..8 {
+                if i > 0 {
+                    mut_out.push(":")
+                }
+                mut_out.push(h[i * 4..i * 4 + 4].clone())
+            }
+            mut_out
+        },
+    }
+}
+
+/// The forwarder's private id counter: skips 0 (reserved), wraps at 65535.
+pub fn next_private_qid(cur: u16) -> u16 {
+    if cur >= 65535 {
+        1
+    } else {
+        cur + 1
+    }
+}
+
+/// Rewrites the DNS id of an owned query buffer in place (bytes 0..2).
+pub fn rewrite_qid(mut q: std.bytes.Bytes, qid: u16) {
+    if q.len() < 2 {
+        return ()
+    }
+    let head = q.slice_mut(0, 2)
+    head[0] = (qid.to_u64() >> 8).to_u8()
+    head[1] = (qid.to_u64() & 255).to_u8()
+}
+
+/// A reply payload with the id rewritten back to the client's original.
+pub fn reply_with_qid(payload: [u8], client_qid: u16) -> std.bytes.Bytes {
+    if payload.len() < 2 {
+        let same = std.bytes.Bytes.with_capacity(payload.len())
+        same.push_bytes(payload)
+        return same
+    }
+    let out = std.bytes.Bytes.with_capacity(payload.len())
+    out.push_u16_be(client_qid)
+    for i in 2..payload.len() {
+        out.push_byte(payload[i])
+    }
+    out
+}
+
+/// Extracts one complete framed reply from a stream inbox. Returns the message
+/// and the framed length consumed, or .None when more bytes are needed.
+/// A zero-length prefix is corruption (caller drops the stream).
+pub fn take_framed_reply(inbox: std.bytes.Bytes) -> Option<(std.bytes.Bytes, u64)> {
+    let view = inbox.view_of()
+    let total_opt = artery.dnstransport.complete_frame(view)
+    let total = match total_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if total == 0 {
+        return .Some((std.bytes.Bytes.new(), 0))
+    }
+    let msg = artery.dnstransport.frame_payload(view, total)
+    .Some((msg, total))
+}
+
+/// Inserts a pending entry unless the key is already live (a stub
+/// retransmitting the same addr|qid must not open a second stream) or the
+/// table is at capacity. Returns true when the entry was inserted.
+pub fn pending_insert(mut pending: Map<str, DnsPending>, move key: str, move entry: DnsPending) -> bool {
+    if pending.contains(key) {
+        return false
+    }
+    if pending.len() >= PENDING_CAP {
+        return false
+    }
+    pending.insert(key, entry)
+    true
+}
+
+/// Removes and returns the pending entry riding tunnel stream `sid`, if any.
+pub fn pending_take_by_sid(mut pending: Map<str, DnsPending>, sid: u16) -> Option<DnsPending> {
+    let keys = Vec.new<str>()
+    let mut_keys = keys
+    for kv in pending.keys_view() {
+        mut_keys.push(kv.clone())
+    }
+    for k in mut_keys.view_of() {
+        let v = pending.get_view(k)
+        if v is .Some(pv) {
+            if pv.sid == sid {
+                return pending.remove(k)
+            }
+        }
+    }
+    .None
+}
+
+/// Whether any pending entry rides stream `sid` (cheap guard so the delivery
+/// path only scans when DNS-forwarded streams exist).
+pub fn pending_has_sid(pending: Map<str, DnsPending>, sid: u16) -> bool {
+    for k in pending.keys_view() {
+        let v = pending.get_view(k)
+        if v is .Some(pv) {
+            if pv.sid == sid {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Reaps entries older than `timeout_ns`; returns their stream ids so the
+/// caller closes each stream (BYE + id recycle). Pure over the map.
+pub fn reap_due(mut pending: Map<str, DnsPending>, now_ns: u64, timeout_ns: u64) -> Vec<u16> {
+    let dead_sids = Vec.new<u16>()
+    let dead_keys = Vec.new<str>()
+    let keys = Vec.new<str>()
+    let mut_keys = keys
+    for kv in pending.keys_view() {
+        mut_keys.push(kv.clone())
+    }
+    for k in mut_keys.view_of() {
+        let v = pending.get_view(k)
+        if v is .Some(pv) {
+            if now_ns >= pv.sent_ns + timeout_ns {
+                dead_sids.push(pv.sid)
+                dead_keys.push(k.clone())
+            }
+        }
+    }
+    for k in dead_keys.view_of() {
+        let _ = pending.remove(k)
+    }
+    dead_sids
+}
+
+// ---- tests ----
+
+test "query id extraction" {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(0xABCD)
+    b.push_byte(1)
+    assert query_id(b.view_of()) == 0xABCD
+    assert query_id([1u8]) == 0
+    assert query_id([0u8, 0]) == 0
+}
+
+test "framing through a fake stream pipeline" {
+    // A query -> framed -> (stream) -> complete_frame -> payload == original.
+    let name = std.bytes.Bytes.new()
+    artery.dnsmsg.push_qname(mut name, "abcdefgh", "mzxw6ytb", "t.example.com", 252)
+    let q = artery.dnsmsg.build_query(0x1234, name.view_of(), 1232)
+    assert is_query(q.view_of())
+    let framed = frame_dns_query(q.view_of())
+    assert framed.len() == q.len() + 2
+    let got = take_framed_reply(framed) ?? (std.bytes.Bytes.new(), 0)
+    assert got.1 == framed.len()
+    assert got.0.len() == q.len()
+    assert got.0.byte(0) == 0x12u8
+    // Half a frame asks for more bytes.
+    let short = std.bytes.Bytes.new()
+    short.push_byte(0)
+    short.push_byte(9)
+    short.push_byte(1)
+    assert take_framed_reply(short) is .None
+    // Zero-length prefix = corruption marker.
+    let zero = std.bytes.Bytes.new()
+    zero.push_byte(0)
+    zero.push_byte(0)
+    let bad = take_framed_reply(zero) ?? (std.bytes.Bytes.new(), 1)
+    assert bad.1 == 0
+    // A RESPONSE (QR set) is not a query.
+    let resp = std.bytes.Bytes.new()
+    resp.push_u16_be(0x1234)
+    resp.push_u16_be(0x8180)
+    for _i in 0..8 {
+        resp.push_byte(0)
+    }
+    assert !is_query(resp.view_of())
+}
+
+test "qid rewrite roundtrip" {
+    let q = std.bytes.Bytes.new()
+    q.push_u16_be(4242)
+    q.push_str("question-bytes")
+    rewrite_qid(mut q, 7)
+    assert query_id(q.view_of()) == 7
+    let back = reply_with_qid(q.view_of(), 4242)
+    assert query_id(back.view_of()) == 4242
+    assert back.len() == q.len()
+    // Short buffers never trap.
+    let tiny = std.bytes.Bytes.new()
+    tiny.push_byte(1)
+    rewrite_qid(mut tiny, 9)
+    let tiny_back = reply_with_qid(tiny.view_of(), 5)
+    assert tiny_back.len() == 1
+}
+
+test "pending map insert, take by sid, dedup, cap" {
+    let mut_p = Map.new<str, artery.dnsfwd.DnsPending>()
+    let ip = std.sys.IpAddr.parse("127.0.0.1")?
+    let e1 = DnsPending { sid: 5, client_qid: 100, ip: ip, port: 5353, sent_ns: 10, inbox: std.bytes.Bytes.new() }
+    assert pending_insert(mut mut_p, pending_key("127.0.0.1", 100), e1)
+    // Same addr|qid again: refused (retransmit dedup).
+    let e1b = DnsPending { sid: 6, client_qid: 100, ip: ip, port: 5353, sent_ns: 11, inbox: std.bytes.Bytes.new() }
+    assert !pending_insert(mut mut_p, pending_key("127.0.0.1", 100), e1b)
+    // Same qid from another client: fine.
+    let e2 = DnsPending { sid: 7, client_qid: 100, ip: ip, port: 9999, sent_ns: 12, inbox: std.bytes.Bytes.new() }
+    assert pending_insert(mut mut_p, pending_key("127.0.0.1:9999", 100), e2)
+    assert pending_has_sid(mut_p, 7)
+    assert !pending_has_sid(mut_p, 8)
+    let took = pending_take_by_sid(mut mut_p, 5)
+    assert took is .Some
+    let t = took ?? DnsPending { sid: 0, client_qid: 0, ip: ip, port: 0, sent_ns: 0, inbox: std.bytes.Bytes.new() }
+    assert t.client_qid == 100
+    assert !pending_has_sid(mut_p, 5)
+    assert pending_take_by_sid(mut mut_p, 99) is .None
+}
+
+test "reap only what expired" {
+    let mut_p = Map.new<str, artery.dnsfwd.DnsPending>()
+    let ip = std.sys.IpAddr.parse("10.0.0.2")?
+    let fresh = DnsPending { sid: 1, client_qid: 1, ip: ip, port: 53, sent_ns: 1_000, inbox: std.bytes.Bytes.new() }
+    let stale = DnsPending { sid: 2, client_qid: 2, ip: ip, port: 53, sent_ns: 1_000, inbox: std.bytes.Bytes.new() }
+    let _ = pending_insert(mut mut_p, "a|1", fresh)
+    let _ = pending_insert(mut mut_p, "b|2", stale)
+    // Push the second entry's age past the timeout by reaping at t=1000+timeout+1.
+    let mut_p2 = Map.new<str, artery.dnsfwd.DnsPending>()
+    let fresh2 = DnsPending { sid: 1, client_qid: 1, ip: ip, port: 53, sent_ns: 1_000, inbox: std.bytes.Bytes.new() }
+    let _ = pending_insert(mut mut_p2, "a|1", fresh2)
+    assert reap_due(mut mut_p2, 1_000, PENDING_TIMEOUT_NS).len() == 0
+    assert mut_p2.len() == 1
+    let mut_p3 = Map.new<str, artery.dnsfwd.DnsPending>()
+    let stale2 = DnsPending { sid: 2, client_qid: 2, ip: ip, port: 53, sent_ns: 0, inbox: std.bytes.Bytes.new() }
+    let _ = pending_insert(mut mut_p3, "b|2", stale2)
+    let dead = reap_due(mut mut_p3, PENDING_TIMEOUT_NS + 1, PENDING_TIMEOUT_NS)
+    assert dead.len() == 1
+    assert (dead.get(0) ?? 0) == 2
+    assert mut_p3.len() == 0
+    let _ = mut_p
+}
+
+test "private qid counter skips zero" {
+    assert next_private_qid(1) == 2
+    assert next_private_qid(65534) == 65535
+    assert next_private_qid(65535) == 1
+    assert next_private_qid(0) == 1
+}
+
+test "addr text rendering" {
+    let ip = std.sys.IpAddr.parse("192.168.1.9")?
+    assert ip_text(ip) == "192.168.1.9"
+    let v6 = std.sys.IpAddr.parse("2001:db8::1")?
+    let t = ip_text(v6)
+    assert t.contains("2001")
+    assert pending_key("127.0.0.1", 4242) == "127.0.0.1|4242"
+}
