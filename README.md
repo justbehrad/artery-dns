@@ -271,6 +271,10 @@ files. Key v2 knobs:
   AEAD-open with cid+seq-bound AAD; hijacked resolvers fail the tag and are
   answered with NXDOMAIN.
 
+When even your VPS IP is blocked: CDN-front the authoritative hop on your
+own domain (L3) — recipe in [docs/DEPLOY.md §8](docs/DEPLOY.md) with the
+relay Worker in `examples/cdn/worker.js`.
+
 Protocol details: [docs/PROTOCOL.md](docs/PROTOCOL.md).
 Comparison with the tools that inspired it: [docs/COMPARISON.md](docs/COMPARISON.md).
 Troubleshooting the top failures: [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).

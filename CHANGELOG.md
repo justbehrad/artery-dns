@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **CDN-fronted authoritative endpoint recipe** (roadmap C3): DEPLOY.md §8
+  + `examples/cdn/worker.js` — an RFC 8484 Worker on your own domain relaying
+  `/dns-query` to the VPS over the existing RFC 7766 TCP-DNS path
+  (`listen_tcp`). Server-side infra only; the client gains one ordinary
+  `https://` resolver entry (L3, opt-in, additive).
+- **Interop vectors 6–9b** (roadmap E3): BYE, OPEN_ERR one-shot downlink,
+  stateless PONG, and the padded DATA query frozen byte-exact in
+  `src/wirevectors.blood` + PROTOCOL.md (same commit).
+- **CI runs the live e2e harness** (roadmap E1): `tests/e2e/e2e.sh` on
+  ubuntu-latest for every push/PR.
+
 ## 2.1.0 — 2027-01-02 (v2 protocol unchanged; big survivability + product release)
 
 No wire-format change: 2.0 clients and 2.1 servers interoperate (byte-exact

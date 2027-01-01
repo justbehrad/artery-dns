@@ -170,6 +170,12 @@ Recipe (Cloudflare example; any CDN with a Workers-like runtime works):
    day the CDN enforces SNI-based routing (classic domain *fronting* with a
    different Host is DEAD at the big CDNs — do not chase it; fronting your
    OWN domain through the CDN is the supported pattern).
+**Status (2027-01-02, roadmap C3): shipped.** The worked recipe is
+DEPLOY.md §8 with the relay Worker as `examples/cdn/worker.js`
+(RFC 8484 in front, RFC 7766 framed TCP-DNS to `listen_tcp` behind,
+`cache-control: no-store` so the CDN never replays stale TXT replies
+into the ARQ).
+
 6. Same recipe exists for fronthole-free variants: a small VPS-less relay on
    a censorship-resilient host, Cloudflare Tunnel (cloudflared) to the VPS,
    or an anycast NS provider. Each is "one more https:// entry" to the user.
