@@ -8,6 +8,10 @@ on:
 jobs:
   build-test:
     strategy:
+      # fail-fast: false — macos runners are frequently unavailable; a queued
+      # matrix leg getting cancelled must not hide the other legs' signal
+      # (and must not cascade-cancel jobs that were about to go green).
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
