@@ -2,60 +2,49 @@
 
 ## Unreleased
 
-## Unreleased (wave 2027-01-02 — PR #1)
-
-### Filter resistance / transports (roadmap C2/C3)
-
-- **CDN-fronted authoritative endpoint recipe** (C3): `examples/cdn/worker.js`
-  — an RFC 8484 Worker on your own domain relaying `/dns-query` to the VPS
-  over the existing RFC 7766 TCP-DNS path (`listen_tcp`). Server-side infra
-  only; the client gains one ordinary `https://` resolver entry (L3, opt-in,
-  additive).
-- **SNI override family, opt-in** (C2; new config key `tls_sni_override`, CLI
++ `examples/cdn/worker.js` — an RFC 8484 Worker on your own domain relaying
+  `/dns-query` to the VPS over the existing RFC 7766 TCP-DNS path
+  (`listen_tcp`). Server-side infra only; the client gains one ordinary
+  `https://` resolver entry (L3, opt-in, additive).
+  stateless PONG, and the padded DATA query frozen byte-exact in
+  `src/wirevectors.blood` + PROTOCOL.md (same commit).
+  ubuntu-latest for every push/PR.
+  socks5.parse_request, httpproxy parse family, rules text/CIDR,
+  dnsfwd framing, and dnsmsg replies seeded from real-capture shapes
+  (pointer-answer TXT, TC truncation, NXDOMAIN decoys, padded queries),
+  bit-flipped and truncated by a fixed-seed PRNG — 2200+ hostile inputs
+  per run, none may trap.
+  before any length guard on DOMAIN-atyp requests — a 4-byte request
+  `05 01 00 03` trapped the parser (local DoS against the SOCKS
+  listener). Now guarded and fuzz-anchored.
   `--tls-sni-override`, rides `artery://` share links): decoy SNI for
   `tls://`/`https://` resolver entries. The ClientHello presents the override
   (DNS name or bare IP literal — a literal sends NO SNI and verifies via
   iPAddress SANs), the dial target and DoH `Host:` header keep the REAL
   endpoint, and web-PKI validation runs against the override name. Resolved
   before any socket is opened; a malformed value is a loud startup error
-  (`sni_override_ok`: RFC 9525-shaped names, strict whitespace rules,
-  all-digit last labels refused, mirrored from `tls.ServerName.parse` so
-  config validation is never looser than dial time). With the key unset, wire
+  (`sni_override_ok`: RFC 9525-shaped names, strict whitespace rules, all-
+  digit last labels refused, mirrored from `tls.ServerName.parse` so config
+  validation is never looser than dial time). With the key unset, wire
   behavior is byte-identical to 2.1 (default-config identity tests).
-- **`tls_insecure` is refused at startup**: the `tls.awslc` binding hard-wires
-  SSL_VERIFY_PEER and exposes no verify bypass (an unknown JSON key would
-  otherwise be silently ignored). Re-enable the design when upstream adds
-  verify modes; the refusal message names the gap.
-- **TLS pinning API-check done**: certificate DER is not exposed by the TLS
-  API (a SHA-256 pin cannot be evaluated), and the first ClientHello flight
-  is generated into a private `Wire.tx` drained all-or-nothing (no partial
-  flush). Exact upstream needs documented in docs/HYBRID-TRANSPORTS §2.1
-  API-check block.
-
-### Correctness / resilience (roadmap E1/E2/E3 + audit O-01/O-07/O-08)
-
-- **Async-dial completion regression fixed (e2e SOCKS timeout)** — the C4
-  rewrite's `dial_complete` guarded on `sess.streams.contains(sid)`, an entry
-  that is created lazily on the reply path, so the FIRST dial of every stream
-  aborted, `dial_event` still shipped OPEN_OK, and all follow-up stream bytes
-  wedged in `sess.pending` — every proxied fetch timed out (the live e2e job
-  caught it in CI). Now: the guard is gone (session-liveness is the abort
-  condition), `dial_complete` returns whether the fd was wired and OPEN_OK is
-  shipped only then (OPEN_ERR otherwise), and a BYE while a dial is parked
-  cancels that dial (`close_stream_sess`). Regression test = the e2e harness
-  itself (8/8 live checks); full native suite 161/161.
-
-- **Non-blocking upstream dials on the server** (C4, audit O-01, first half):
-  upstream dials (`dial_target`) no longer block the event loop. The socket
-  is created with `std.sys.Net.connect_start`; an `InProgress` dial parks in
-  a bounded pending-dial queue (registered for writability, FIFO-ordered)
-  and completes via `connect_finish` on the writable event. A dial that
-  misses `dial_timeout_ms` (new knob, default 4000, validated 100..60000)
-  fails exactly like a refused connect: the app sees OPEN_ERR 2 through the
-  normal path. Data arriving while a dial runs is buffered on the pending
-  dial (one dial per stream). The connect itself no longer stalls every app
-  connection; the remaining stall is the blocking `std.sys.Dns.resolve` for a
-  fresh domain target (no async resolver in std.sys — documented).
+  `tls.awslc` binding hard-wires SSL_VERIFY_PEER and exposes no verify bypass
+  (an unknown JSON key would otherwise be silently ignored). Re-enable the
+  design when upstream adds verify modes; the refusal message names the gap.
+  certificate DER is not exposed by the TLS API (a SHA-256 pin cannot be
+  evaluated), and the first ClientHello flight is generated into a private
+  `Wire.tx` drained all-or-nothing (no partial flush). Exact upstream needs
+  documented in docs/HYBRID-TRANSPORTS §2.1 API-check block.
+- **Non-blocking upstream dials on the server** (roadmap C4, audit O-01, first
+  half): upstream dials (`dial_target`) no longer block the event loop. The
+  socket is created with `std.sys.Net.connect_start`; an `InProgress` dial
+  parks in a bounded pending-dial queue (registered for writability,
+  FIFO-ordered) and completes via `connect_finish` on the writable event. A
+  dial that misses `dial_timeout_ms` (new knob, default 4000, validated
+  100..60000) fails exactly like a refused connect: the app sees OPEN_ERR 2
+  through the normal path. Data arriving while a dial runs is buffered on the
+  pending dial (one dial per stream). The connect itself no longer stalls every
+  app connection; the remaining stall is the blocking `std.sys.Dns.resolve`
+  for a fresh domain target (no async resolver in std.sys — documented).
 - New pure dial-queue policy module `src/dialq.blood` (deadline math,
   admission cap, FIFO expiry sweep) unit-tested in the VM engine; regression
   tests named for the O-01 symptom.
@@ -66,19 +55,77 @@
 - **Bounded outstanding RTT stamps** (audit O-08): per-resolver `sent_stamps`
   is capped at `window * 4` (oldest dropped), so a wedged congestion window
   with lost ACKs can no longer grow client memory unbounded.
-- **SOCKS greeting length is checked before the DOMAIN-atyp length guard** —
-  a 4-byte request `05 01 00 03` trapped the parser (local DoS against the
-  SOCKS listener). Now guarded and fuzz-anchored.
-- **Parser fuzz corpus** (E2): fuzz targets for socks5.parse_request,
-  httpproxy parse family, rules text/CIDR, dnsfwd framing, and dnsmsg replies
-  seeded from real-capture shapes (pointer-answer TXT, TC truncation,
-  NXDOMAIN decoys, padded queries), bit-flipped and truncated by a fixed-seed
-  PRNG — 2200+ hostile inputs per run, none may trap.
-- **Interop vectors expanded** (E3): control-band vectors, a stateless PONG,
-  and the padded DATA query frozen byte-exact in `src/wirevectors.blood` +
-  PROTOCOL.md (same commit).
-- **Live e2e in CI** (E1): `tests/e2e/e2e.sh` runs on ubuntu-latest for every
-  push/PR.
+- **GUI-0 — the status contract** (`status_json_path`, `status_json_interval_ms`):
+  opt-in `status.json` v1 written by the client engine (schema frozen in
+  `gui/STATUS-CONTRACT.md`): est/mode/domain/uptime/window, throughput rates +
+  120-sample ring, 8-event ring, per-resolver health, split-tunnel rules
+  summary, listeners, and an 8-hex `psk_fingerprint` (first 8 hex of unkeyed
+  BLAKE2b over the raw PSK — never the PSK itself). Written atomically
+  (`std.sys.Fs.write_atomic`) on the configured interval; a failed write is a
+  logged warning, never a loop crash. Default is **off** — with the path unset
+  the engine performs zero status writes. Flags: `--status-json PATH`,
+  `--status-json-interval MS` (validated 100..600000, fails loudly at startup).
+  Pure snapshot/derivation logic is VM-tested (roundtrip, caps, fingerprint,
+  health derivations); the filesystem write is native-only per repo idiom.
+- **GUI-1 — the TUI ships as `artery hud`**: the `gui/prototype` dashboard
+  moved into the engine package (`src/hud_tui.blood`) as the full-screen
+  `artery hud` subcommand; it renders the REAL status.json written by GUI-0
+  (demo data removed; keyboard 1–4 / ↑↓ / r / p / q unchanged; `--hud`
+  one-line mode untouched; `artery hud --snapshot N` renders one headless
+  frame). New deep-arterial-red theme (EST badge red pulse, red
+  bars/sparkline, dim gray text). Acceptance test: all four tabs rendered
+  from a PSK-seeded snapshot must not contain the full PSK (native in CI;
+  scrub/redaction logic additionally VM-tested). Honest gaps: the live
+  failover-within-5 s e2e check needs a native run (no clang in the
+  sandbox); screenshots not regenerated (prototype renders stay the design
+  reference). Architecture documented in gui/README.md: engine module
+  (package.blood gains tui/terminal/ui.tokens deps), prototype kept as the
+  standalone teaching artifact.
+- **GUI-2 — Windows distribution of the TUI (script + docs)**:
+  `scripts/install-hud.ps1` — per-user, no-admin installer following
+  PLAN-WINDOWS W3/W6/W7: SHA256 verification against the release's
+  SHA256SUMS.txt (hard-fail on mismatch), binaries + client.json into
+  `%LOCALAPPDATA%\Programs\artery`, Windows Terminal profile (idempotent,
+  stable GUID), Start-Menu shortcut, optional `shell:startup` autostart of
+  the headless client + HUD window; `docs/DEPLOY.md` gains the full
+  "Windows in full" walkthrough (SmartScreen/hash verification,
+  `status_json_path` wiring, reboot survival). Honest: the dashboard ships
+  inside `artery.exe` (single entry), so the installer creates an
+  `arteryhud.cmd` shim (preferring a future dedicated `arteryhud.exe`
+  entry build when present); the script was NOT executed on a Windows VM
+  (none available here) — first real VM pass is the outstanding acceptance.
+No wire-format change: 2.x clients and the hardened server interoperate
+byte-exactly.
+- **N-01 (High)** per-source rate limiting (`max_qps_per_src`) is keyed by
+  source IP, not ip:port — a fresh source port no longer mints a fresh token
+  bucket, so a host is actually constrained (and the qps map stops growing
+  per-connection).
+- **N-02 (High)** `max_sessions` is enforced regardless of `log_level` (the
+  eviction used to sit inside the info-log gate and silently disappear under
+  `quiet`/`error`); only the log line is level-gated now.
+- **N-03 (High)** IPv6 CONNECT targets dial their textual address instead of
+  `0.0.0.0:port` (localhost SSRF), and the egress filter sees the real host
+  instead of an empty string.
+- **N-04 (High)** `listen_tcp` closes connections whose inbox exceeds
+  2 + 65535 bytes (a legal DNS-over-TCP frame can never exceed that) and no
+  longer severs frames that arrive split across TCP segments.
+- **N-05 (Med)** key_id collisions (1-byte id, 1/256 per pair) fall back to
+  the remaining PSK rows on AEAD-open failure — a colliding second PSK is no
+  longer silently bricked; the fallback is logged once.
+- **N-07 (Med)** each `listen_tcp` connection carries its own rate bucket;
+  one abusive TCP client can no longer drain the shared quota of everyone
+  (over-quota frames are dropped silently, like the UDP path).
+- **`artery admin` loopback JSON control socket** (`admin_listen` +
+  `control_token`, previously validated but unused): one connection at a
+  time, line-delimited JSON, every request authenticated by the control
+  token (constant-time compare). Ops: `stats` (live sessions, per-PSK
+  session counts and byte counters, uptime), `psk.list` (names only — never
+  secrets), `psk.add` (runtime-only; the config file is NOT rewritten) and
+  `psk.remove` (future auths only; existing sessions live until they
+  re-HELLO). Protocol-level errors (malformed JSON, bad token, unknown op)
+  answer + close; op-level errors answer + keep the connection. Spec:
+  docs/ADMIN.md. This socket is the control seam for the GUI track
+  (gui/ROADMAP-GUI.md).
 
 ## 2.1.0 — 2027-01-02 (v2 protocol unchanged; big survivability + product release)
 

@@ -238,6 +238,42 @@ WantedBy=default.target
 On Windows/macOS: `--socks` + system proxy settings, or `http_listen` + PAC.
 Persian step-by-step for non-technical users: [GUIDE-FA.md](GUIDE-FA.md).
 
+#### Windows in full (client + the `artery hud` TUI dashboard)
+
+The dashboard ships inside the same binary (`artery hud`) — no second
+download. `scripts/install-hud.ps1` (per-user, **no admin**) wires it up:
+
+1. Download the release zip **and its `SHA256SUMS.txt`** from the same
+   GitHub Release. Verify before running anything (PLAN-WINDOWS W7):
+   `Get-FileHash .\artery.exe -Algorithm SHA256` vs the manifest line.
+   SmartScreen may warn on unsigned builds — Properties → Unblock only
+   after the hash matches.
+2. Install + integrate (verify hashes, copy binaries + `client.json`,
+   add a Windows Terminal "Artery HUD" profile, Start-Menu shortcut):
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts/install-hud.ps1 `
+     -Zip artery-windows-x86_64.zip -ClientConfig client.json
+   ```
+
+   Headless box / servers: add `-NoTerminalProfile -NoAutostart`.
+3. Make the HUD live: `client.json` needs the GUI-0 contract enabled —
+   `"status_json_path": "C:\\Users\\<you>\\AppData\\Local\\Programs\\artery\\status.json"`
+   (or any path), `"status_json_interval_ms": 1000`. The HUD reads
+   `./status.json` in its working directory when no `--status-json` is
+   given, and the script warns when the two do not line up.
+4. Autostart (unless `-NoAutostart`): `shell:startup` shortcuts relaunch
+   the headless client (`artery-client.cmd`) and the HUD window on login —
+   the W3 per-user pattern; closing the HUD never stops the tunnel (it is a
+   read-only client of `status.json`, see
+   [gui/STATUS-CONTRACT.md](../gui/STATUS-CONTRACT.md)).
+
+Honest status (2027-01-02): the script is written against the
+PLAN-WINDOWS W3/W6 patterns but has **not been executed on a real Windows
+11 VM** yet (no Windows runner in this sandbox) — treat step outputs as
+the acceptance checklist from ROADMAP-GUI GUI-2 and report failures as
+issues. A Windows service mode (`sc.exe`/WinSW) stays W3 future work.
+
 ## 6. Tuning for hostile networks
 
 - **Silence on UDP 53 to public resolvers?** Keep one `tcp://` resolver in the

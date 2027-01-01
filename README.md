@@ -1,294 +1,271 @@
 <div align="center">
 
-# Artery
+# artery — شاهرگ
 
-**A resilient multi-resolver DNS tunnel — carry your traffic inside ordinary
-DNS queries when almost nothing else gets through.**
+**A resilient multi-resolver DNS tunnel, written in [Blood](https://blood-lang.org).**
 
-[![ci](https://github.com/justbehrad/artery-dns/actions/workflows/ci.yml/badge.svg)](https://github.com/justbehrad/artery-dns/actions/workflows/ci.yml)
-[![release](https://img.shields.io/github/v/release/justbehrad/artery-dns)](https://github.com/justbehrad/artery-dns/releases)
-[![license](https://img.shields.io/github/license/justbehrad/artery-dns)](LICENSE)
-![language](https://img.shields.io/badge/language-Blood%200.0.30-8b5cf6)
+When almost nothing gets through — national blackouts, resolver whitelisting,
+deep packet inspection — the only packets still leaving your machine are DNS
+queries. artery carries your traffic inside them, rides any resolver that
+still forwards, and fails over in seconds when one dies.
 
-**English** · [فارسی](README.fa.md)
+*Built for the worst networks on earth.* Two independent security audits,
+byte-exact interop vectors that freeze the wire protocol, and a real
+end-to-end harness in CI.
 
-```
-apps ──► SOCKS5 / HTTP proxy ──► artery client ──► recursive resolvers ──► authoritative NS ──► internet
-                                        │        (UDP + TCP, multi-path)        (your VPS)
-                                        └── failover / roundrobin / mirror / aggregate ──┘
-```
-
-*Built for the worst networks: national blackouts, resolver whitelisting,
-deep packet inspection — the moments when the only packets still leaving your
-machine are DNS queries, and even those only reach a handful of recursive
-resolvers.*
+[Install](#install) · [Quick start](#quick-start) · [The GUI](#the-gui-shaharg-on-your-screen) · [How it works](#how-it-works) · [Security](#security--threat-model) · [Build from source](#build-from-source) · [Reference](#reference)
 
 </div>
 
----
+```
+SOCKS5/HTTP app ──► artery client ──► recursive resolvers ──► authoritative NS ──► internet
+                        │   (UDP+TCP+DoT+DoH, multi-path)  (your VPS)
+                        └── failover / roundrobin / mirror / aggregate ──┘
+```
 
 ## Screenshots
 
-The shipped dashboard — a full-screen terminal GUI written with Blood's own
-`pkg/tui` (interactive in Windows Terminal / tmux / Termux; `--snapshot` mode
-renders these exact frames headlessly):
+<table align="center">
+<tr>
+<td align="center"><img src="gui/screenshots/tab0.png" width="220" alt="Dashboard"><br><sub>Dashboard — EST badge, live rates, sparkline</sub></td>
+<td align="center"><img src="gui/screenshots/tab1.png" width="220" alt="Resolver health"><br><sub>Resolver health — RTT, rcode, tunnel probe, MTU</sub></td>
+</tr>
+<tr>
+<td align="center"><img src="gui/screenshots/tab2.png" width="220" alt="Rules"><br><sub>Split-tunnel rules (read-only view)</sub></td>
+<td align="center"><img src="gui/screenshots/tab3.png" width="220" alt="Log tail"><br><sub>Event log — failovers, HELLOs, PSK redacted</sub></td>
+</tr>
+</table>
 
-| Dashboard | Resolvers |
-|---|---|
-| ![dashboard](gui/screenshots/tab0.png) | ![resolvers](gui/screenshots/tab1.png) |
-| **Rules** | **Logs** |
-| ![rules](gui/screenshots/tab2.png) | ![logs](gui/screenshots/tab3.png) |
+The dashboard is the `artery hud` TUI — one binary, runs in Windows
+Terminal, Termux, and every desktop terminal. Theme: **arterial red on
+near-black** (شاهرگ = artery). Native tray and Android shells are the next
+milestones — see [gui/BUILD-GUIDE.md](gui/BUILD-GUIDE.md).
 
-## Why Artery exists
+---
 
-When a shutdown hits, TLS is often the first thing killed, then QUIC, then
-VPNs — but recursive DNS keeps flowing because the network cannot work
-without it. Artery rides exactly that surviving artery: it opens SOCKS5 and
-HTTP-CONNECT listeners on your machine and carries their traffic, query by
-query, through recursive resolvers to an authoritative nameserver you control
-on a VPS — then out to the real internet.
+## Why artery
 
-It is written in [Blood](https://blood-lang.org), the new systems language
-with typed effects and linear ownership: one small static binary, no runtime
-dependencies, hardware-accelerated AES, and a compiler that *proves* effects
-and ownership — the reason a project this hostile-network-facing can be
-audited line by line.
+- **Survives what kills VPNs.** Not one resolver — a *pool* across UDP/53,
+  TCP/53, non-standard ports, DoT (853) and DoH (443). Per-resolver health,
+  watchdog re-HELLO, replay-proof tunnel probes, congestion control that
+  respects resolver rate limits.
+- **End-to-end verified, not vibes.** `artery scan` probes each resolver
+  *through the encrypted tunnel* with a timestamp echo (replay-proof), finds
+  the real per-query MTU, and ranks what actually works on your network.
+- **Audited twice, twice over.** A first-pass audit (A-01…A-13) fixed four
+  shipped bugs found by a real e2e harness; an independent second pass
+  (N-01…N-25) hardened the server and client further — the findings and
+  fixes are public in [`audit/`](audit/).
+- **A protocol you can reimplement.** The v2 wire format is frozen by
+  byte-exact interop vectors (`src/wirevectors.blood`) — an independent
+  client can verify framing and crypto offline against
+  [docs/PROTOCOL.md](docs/PROTOCOL.md).
+- **One small static binary**, nothing but libc. The whole engine —
+  crypto (AES-256-GCM + BLAKE2b), ARQ transport, proxies, scanner, TUI — is
+  [Blood](https://blood-lang.org), the new typed-effects systems language.
 
 > **Honest expectations.** All DNS tunnels are slow — a few KB/s to a few
-> dozen KB/s per resolver in the real world, depending on resolver rate
-> limits. Artery is for messaging, DNS, and light browsing when everything
-> else is dead — **not for video**. It defeats *availability* attacks; it is
-> not anonymity (see [Security](docs/SECURITY.md)).
+> dozen KB/s per resolver, depending on its rate limits. artery is for
+> messaging, DNS, and light browsing when everything else is dead — not for
+> video. It defeats *availability* attacks, not traffic analysis: query
+> sizes and timing are observable; `pad_pow2`, pacing and EDNS0 padding
+> shrink that surface, they don't erase it.
 
-## Features
-
-| Area | What you get |
-|---|---|
-| **Transports** | UDP/53 with automatic TCP/53 fallback per resolver, TC-truncation adaptation, **DoH** (RFC 8484) and **DoT** (RFC 7858) via AWS-LC TLS, opt-in decoy **SNI override** (`tls_sni_override`), EDNS0 padding, power-of-two padding, deflate compression |
-| **Reliability** | per-stream reassembly, selective ACKs (base + 64-bit mask), AIMD congestion control, fast retransmit, watchdog re-HELLO with in-flight requeueing, implicit re-HELLO after server restart, non-blocking upstream dials on the server |
-| **Resolver pool** | `failover` / `roundrobin` / `mirror` / `aggregate` strategies, per-resolver health + throughput scoring, embedded **754-entry Iranian resolver bank** (`blackout`/`whitelist`/`public` presets), end-to-end verified `scan` with per-resolver MTU budget |
-| **Product surface** | SOCKS5 (optional auth) + HTTP CONNECT + generated PAC + tunnel DNS forwarder, split tunneling (`rules_file`), `artery://` share links, `setup` wizard, `share`/`import`/`check`/`update`, en/**fa** CLI (`--lang fa`), full-screen TUI dashboard |
-| **Trust** | AES-256-GCM + BLAKE2b-KDF per direction per session, cid+seq-bound AEAD, replay watermarks + HELLO freshness, multi-PSK with derived key ids, per-source rate limiting, egress allow/deny filters, byte-exact interop vectors |
-
-New in the current wave (PR #1): live e2e in CI, a seeded parser-fuzz corpus
-(2200+ hostile inputs per run, none may trap), expanded wire vectors, the
-SNI-override family, a CDN-fronted endpoint recipe
-(`examples/cdn/worker.js`), and non-blocking server-side upstream dials.
-Full list: [CHANGELOG.md](CHANGELOG.md).
+---
 
 ## Install
 
-| Platform | How |
-|---|---|
-| Linux / macOS / Windows (x86_64) | grab a binary + `SHA256SUMS` from [Releases](https://github.com/justbehrad/artery-dns/releases) |
-| Android (Termux) | `sh scripts/install-termux.sh` inside Termux (F-Droid build) |
-| VPS server | `sudo sh scripts/install-server.sh` (fail-closed checksum verify, idempotent, `--unattended`/`--dry-run`) or `docker compose up -d` |
-| From source | see Quick start below (needs the Blood toolchain + Clang 16+) |
+Downloads: **[GitHub Releases](https://github.com/justbehrad/artery-dns/releases/latest)**
+(linux / macOS / Windows binaries + SHA256SUMS; no binaries are committed to
+this repo).
 
-Free domain / VPS / monitoring recipes: [docs/FREE-INFRA.md](docs/FREE-INFRA.md).
+| Platform | Notes |
+|---|---|
+| **Windows** (10/11) | The `.exe` is unsigned → SmartScreen shows *"Windows protected your PC"* — a known false positive for DNS-tunneling tools, **not malware**. Click **More info → Run anyway**; verify SHA-256 from the release page if unsure. For the dashboard: `scripts/install-hud.ps1` installs the TUI profile + Start-Menu shortcut + optional autostart. |
+| **Linux** | static binary; run directly. Dashboard: `./artery hud --config client.json`. |
+| **macOS** | unsigned binary → right-click → **Open** on first launch, or `xattr -d com.apple.quarantine ./artery`. |
+| **Android** (Termux) | `sh scripts/install-termux.sh` (deps + toolchain + build + tests), then `./artery client --config client.json --hud`. Pair any SOCKS-capable VPN app; Persian walkthrough: [docs/GUIDE-FA.md](docs/GUIDE-FA.md). |
+
+**Don't want to hand-write configs?** `./artery setup` asks a few questions
+(or take flags with `--yes`), writes `server.json` + `client.json`, prints
+the DNS records, a systemd unit and the next steps. Everything ships in two
+languages: pass `--lang fa` (or `"lang": "fa"`).
+
+**Zero-config starting point:** the Iranian resolver bank
+(`examples/resolvers-ir.txt`, 754 entries) and the `--preset
+blackout|whitelist|public` presets fill a working resolver list for you —
+your own settings are never overwritten (see [docs/RESOLVERS-IR.md](docs/RESOLVERS-IR.md)).
+
+---
 
 ## Quick start
 
-### 0 · Build
-
-```sh
-curl -fsSL https://blood-lang.org/install.sh | sh
-export PATH="$HOME/.blood/bin:$PATH"
-git clone https://github.com/justbehrad/artery-dns && cd artery-dns
-blood check && blood test          # the full suite must pass
-blood build -o artery
-```
-
-### 1 · One shared key
+### 1. Generate the shared key
 
 ```sh
 ./artery keygen
 # psk: TG+eElxbE17DQVuM1+eHxxoQQW11jKKY80X7s3IRYa0
 ```
 
-### 2 · Server (a VPS with a delegated subdomain)
+### 2. Server (a VPS outside the censored network)
 
-Point an `A` record at the server and an `NS` record delegating
-`t.yourdomain.com` to it, then:
+Point a subdomain at your server — one `A` record and one `NS` delegation:
+
+| # | Type | Name | Value | Purpose |
+|---|------|------|-------|---------|
+| 1 | A  | `ns.yourdomain.com` | `203.0.113.10`  | point a hostname at your server |
+| 2 | NS | `t.yourdomain.com`  | `ns.yourdomain.com` | delegate the tunnel subdomain |
 
 ```sh
 sudo ./artery server --domain t.yourdomain.com --psk <PSK> --listen 0.0.0.0:53
+# optional second transport:  --listen-tcp 0.0.0.0:5353
+# optional admin/control surface:  --admin-listen 127.0.0.1:9000 --control-token <16+ chars>
 ```
 
-Full walkthrough (multi-user PSKs, systemd, CDN-fronted endpoint, Docker):
-[docs/DEPLOY.md](docs/DEPLOY.md).
+or with a config file: `sudo ./artery server --config server.json`
+([examples/server.json](examples/server.json)). Idempotent installer with
+fail-closed checksum verification: `scripts/install-server.sh` — full
+walkthrough in [docs/DEPLOY.md](docs/DEPLOY.md) (multi-user PSKs, systemd,
+Docker, CDN-fronted L3 recipe in §8, free-infra recipes in
+[docs/FREE-INFRA.md](docs/FREE-INFRA.md)).
 
-### 3 · Client
+### 3. Client
 
 ```sh
 ./artery client \
   --domain t.yourdomain.com --psk <PSK> \
   --resolvers 1.1.1.1,8.8.8.8,9.9.9.9,tcp://9.9.9.9:53 \
-  --socks 127.0.0.1:1080 --hud
+  --socks 127.0.0.1:1080
 ```
 
-The client validates everything at startup — if `query_payload` cannot fit
-your domain's QNAME budget it tells you the exact maximum instead of serving
-a dead tunnel.
+The client validates everything at startup — if your `query_payload` cannot
+fit the domain's QNAME budget it tells you the exact maximum instead of
+serving you a dead tunnel.
 
-### 4 · Scan before you trust a resolver list
+### 4. Scan before you trust a list
 
 ```sh
-./artery scan --domain t.yourdomain.com --psk <PSK> \
-  --resolver-file resolvers.txt --timeout 2000 --save resolvers.json
+./artery scan --domain t.yourdomain.com --psk <PSK> --resolver-file resolvers.txt --timeout 2000
 ```
 
 ```
 resolver                     rtt   rcode  tunnel  max_query
-1.1.1.1:53                    42    3      yes     117
-8.8.8.8:53                    38    3      yes     117
+1.1.1.1:53                   42    3      yes     117
+tls://9.9.9.9:853            55    0      yes     121
+https://dns.quad9.net/dns-query  61  0    yes     121
 ```
 
-`tunnel=yes` means the encrypted tunnel path through that resolver was
-verified end-to-end (timestamp-echo freshness — replay-proof). `--save`
-feeds the pool's health seed (`history_file`).
+`tunnel=yes` means the *encrypted tunnel path* through that resolver was
+verified end-to-end (timestamp echo — replay-proof). `--csv` for scripts;
+`--save resolvers.json` seeds the pool and the dashboard; `artery check`
+runs the same probes as a pass/fail self-test.
 
-### 5 · Use it
+### 5. Use it
 
 ```sh
 curl --socks5-hostname 127.0.0.1:1080 https://example.com
 ```
 
-Point your browser/system proxy at `socks5://127.0.0.1:1080` (or the HTTP
-proxy + `/pac` if `http_listen` is on). The TUI dashboard opens with
-`blood run` inside [`gui/prototype`](gui/) — or `--hud` for the one-line
-status in scripts.
+SOCKS5 (optional auth) + HTTP CONNECT proxy with a generated PAC file; a
+local DNS forwarder (`dns_listen`) for apps that ignore proxy settings;
+split-tunnel rules (`rules_file`) so domestic sites stay direct.
 
-### Android (Termux)
-
-```sh
-sh scripts/install-termux.sh
-cd ~/artery-dns && ./artery client --config client.json --hud
-```
-
-Pair with any SOCKS-capable VPN app; keep Termux battery **Unrestricted** and
-use `termux-wake-lock`. Persian step-by-step: [docs/GUIDE-FA.md](docs/GUIDE-FA.md).
-
-### Share a config with a friend — `artery://`
+### Share with a friend
 
 ```sh
-./artery share --config client.json          # artery://<base64url(json)>
-./artery share --config client.json --qr     # + OFFLINE rendering instructions
-./artery import --link "artery://…" --out client.json
+./artery share --config client.json      # prints artery://<base64url>
+./artery share --config client.json --qr # link + offline QR-rendering steps
+./artery import --link artery://... --out client.json
 ```
 
-The link is the whole bootstrap — `domain`, `psk`, `resolvers`, `mode`,
-optional `note` and `tls_sni_override` — URL-safe base64 of a small JSON,
-so it survives chat apps verbatim.
+**Never** paste an `artery://` link into a web QR generator — the link
+contains the PSK. `--qr` prints the honest, offline way (`qrencode`).
+Artery ships no QR encoder on purpose: an unverified hand-rolled one could
+silently corrupt scanned configs in a blackout.
 
-> ⚠️ **Never** paste an `artery://` link into a web QR generator or any
-> website — the link contains your PSK. `--qr` prints the safe way:
-> `qrencode -t ANSIUTF8` locally. Artery ships no QR encoder on purpose.
+---
 
-## GUI
+## The GUI (شاهرگ on your screen)
 
-The dashboard above is a separate Blood package ([`gui/prototype`](gui/prototype/))
-— zero effect on the engine. The complete platform plan (status contract →
-`artery hud` subcommand → Windows tray via Tauri → Android APK via
-VPNService + tun2socks, plus the Blood `pkg/ui` pilot) and the full build
-handoff spec live in the GUI track:
+`./artery hud --config client.json` — a full-screen, four-tab dashboard in
+**arterial red on near-black**: connect-state badge with a pulse, live
+up/down rates and sparkline, resolver health (alive/struck, cooldowns),
+split-tunnel rules, and an event ring — all fed by the frozen
+[status contract](gui/STATUS-CONTRACT.md) the engine writes to
+`status_json_path`, with the PSK provably never on screen (a test greps the
+rendered frames). Keyboard: `1-4` tabs, `↑↓` select, `r` re-scan, `p` pause,
+`q` quit. Keep `--hud` for the one-line status line in scripts/SSH.
 
-| Document | What it is |
+Native shells on the roadmap: Windows tray (Tauri 2), Android app
+(VPNService + Compose), and a Blood `pkg/ui` pilot — all thin clients of
+the same engine. The complete design + build contract lives in
+[gui/BUILD-GUIDE.md](gui/BUILD-GUIDE.md); the engine keeps running headless
+if any GUI dies.
+
+## How it works
+
+Inside DNS. The client seals each payload with AES-256-GCM under a
+PSK-derived key (cid+seq-bound AAD, BLAKE2b-KDF, version-bound), wraps it in
+ordinary DNS queries (TXT answers come back as the downlink), and an ARQ
+layer — selective ACKs, AIMD congestion control, fast retransmit — makes the
+lossy, rate-limited channel behave like a stream. The server looks like a
+quiet authoritative nameserver answering TXT records; everything that isn't
+a valid tunnel datagram gets NXDOMAIN. Protocol, wire bytes, and the interop
+vectors that freeze them: [docs/PROTOCOL.md](docs/PROTOCOL.md).
+
+## Security & threat model
+
+- **No telemetry, ever.** The only non-DNS network call is the report-only
+  `update` check.
+- **The crypto is std.crypto (AES-256-GCM + BLAKE2b) via Blood — unaudited**
+  at the library-integration level; TLS is AWS-LC (audited library, wrapper
+  only). Use it for access, not for anonymity — your VPS sees your traffic,
+  and DNS-tunnel metadata (sizes, timing) is observable.
+- **Replay is bounded** (timestamped HELLO + watermark LRU + seq-bound AAD);
+  **forged answers fail the tag** and are answered NXDOMAIN.
+- **Findings are public.** First pass: [docs/AUDIT.md](docs/AUDIT.md)
+  (A-01…A-13, fixed). Second pass:
+  [audit/AUDIT-SECOND-PASS-2027-01-02.md](audit/AUDIT-SECOND-PASS-2027-01-02.md)
+  (N-01…N-25 — the High items are fixed in the same commit as this README).
+- Full model + honest limits: [docs/SECURITY.md](docs/SECURITY.md).
+
+## Build from source
+
+```sh
+curl -fsSL https://blood-lang.org/install.sh | sh   # Blood 0.0.30, pinned
+export PATH="$HOME/.blood/bin:$PATH"
+git clone https://github.com/justbehrad/artery-dns && cd artery-dns
+blood check && blood lint && blood test              # the gate; also in CI
+blood build -o artery
+bash tests/e2e/e2e.sh ./artery                       # the REAL pipeline, 8 checks
+```
+
+Requires Clang 16+ for the native build (`apt install clang lld`). Release
+binaries + SHA256SUMS are attached to GitHub Releases; CI builds them
+reproducibly (pinned toolchain, committed `package.lock`, `SOURCE_DATE_EPOCH`).
+
+## Reference
+
+| Doc | What's in it |
 |---|---|
-| [`gui/SPEC-GUI.md`](gui/SPEC-GUI.md) | **the build handoff** — data contracts (`artery://`, `status.json`), every screen, definition of done |
-| [`gui/ROADMAP-GUI.md`](gui/ROADMAP-GUI.md) · [فارسی](gui/ROADMAP-GUI.fa.md) | milestones GUI-0…GUI-8 for Windows & Android |
-| [`gui/TUTORIAL-GUI.fa.md`](gui/TUTORIAL-GUI.fa.md) | Persian tutorial: install, build, run, architecture |
-
-## Configuration
-
-Everything is JSON + CLI overrides; annotated files live in
-[`examples/`](examples/). The most-used keys:
-
-| key | default | meaning |
-|---|---|---|
-| `socks_listen` / `http_listen` | `127.0.0.1:1080` / off | local proxies (HTTP also serves `/pac`) |
-| `domain` / `psk` / `psks` | – | tunnel subdomain + shared key(s) |
-| `resolvers` | – | `ip`, `ip:port`, `udp://`, `tcp://`, `tls://`, `https://` entries |
-| `mode` | `failover` | `failover` / `roundrobin` / `mirror` / `aggregate` |
-| `query_payload` / `down_payload` | `110` / `1100` | per-query budgets (validated exactly) |
-| `rules_file` | empty | split-tunnel rules (DOMAIN-SUFFIX / IP-CIDR → direct\|tunnel) |
-| `dns_listen` / `dns_forward` | off / `1.1.1.1:53` | local DNS answered through the tunnel |
-| `pacing` / `pad_pow2` / `edns_pad` | on / on / off | stealth shaping |
-| `dial_timeout_ms` | `4000` | non-blocking dial deadline (server) |
-| `tls_sni_override` | empty | decoy SNI for `tls://`/`https://` resolvers (opt-in) |
-| `max_qps_per_src` | `20` | per-source token bucket (server) |
-| `lang` | `en` | CLI strings: `en` / `fa` |
-
-Annotated full config: [`examples/client.json`](examples/client.json) ·
-wire format: [docs/PROTOCOL.md](docs/PROTOCOL.md).
-
-## How it survives
-
-- **One dead resolver never kills the tunnel** — per-resolver outstanding
-  tracking, watchdog re-HELLO with requeueing, the pool never degenerates to
-  "send nowhere".
-- **A server restart heals itself** — unknown-session datagrams recreate the
-  session and answer HELLO_ACK in one round trip.
-- **Rate limits are respected, not fought** — AIMD window, poll backoff,
-  token buckets; `roundrobin`/`aggregate` spread the load.
-- **Truncation is a signal** — TC replies strike the resolver and halve the
-  downlink hint instead of stalling.
-- **Replay is bounded; forged answers die on the AEAD tag** — hijacked
-  resolvers get NXDOMAIN, never a crash.
-
-Design notes: [docs/PROTOCOL.md](docs/PROTOCOL.md) · comparison with the
-tools that inspired it: [docs/COMPARISON.md](docs/COMPARISON.md) · top
-failure fixes: [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
-
-## Repository layout
-
-```
-main.blood            CLI: keygen / server / client / scan / check / share / import / setup / update
-src/                  engine: wire, cryptoutil, sess (ARQ), balancer, transports, proxies, scan, config, i18n, hud, dialq
-gui/                  GUI track: build spec, roadmap (en+fa), pkg/tui dashboard prototype, screenshots, tutorial
-audit/                independent audit passes (second-pass N-findings)
-docs/                 deploy, protocol, security, troubleshooting, plans, Persian guides
-tests/e2e/            real-pipeline end-to-end harness (runs in CI)
-scripts/              install-server.sh, install-termux.sh, doh_smoke.blood
-examples/             annotated configs + CDN worker recipe
-```
-
-## Documentation map
-
-| Doc | Purpose |
-|---|---|
-| [docs/DEPLOY.md](docs/DEPLOY.md) · [فارسی](docs/DEPLOY.fa.md) | server + client walkthrough |
+| [docs/PROTOCOL.md](docs/PROTOCOL.md) | wire format, crypto, interop vectors |
+| [docs/DEPLOY.md](docs/DEPLOY.md) / [DEPLOY.fa.md](docs/DEPLOY.fa.md) | server ops, DNS records, CDN-fronted L3, rotation runbook |
 | [docs/GUIDE-FA.md](docs/GUIDE-FA.md) | راهنمای گام‌به‌گام فارسی |
-| [docs/PROTOCOL.md](docs/PROTOCOL.md) | wire format + interop vectors |
-| [docs/HYBRID-TRANSPORTS.md](docs/HYBRID-TRANSPORTS.md) | SNI family, CDN fronting, acceptance checklist |
-| [docs/DOH.md](docs/DOH.md) | DoH/DoT fingerprints, honest limits |
-| [docs/SECURITY.md](docs/SECURITY.md) | threat model, secrets handling |
-| [docs/PLAN-WINDOWS.md](docs/PLAN-WINDOWS.md) / [docs/PLAN-ANDROID.md](docs/PLAN-ANDROID.md) | platform work packages |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | engine roadmap (tracks C/D/E) |
-| [docs/AUDIT.md](docs/AUDIT.md) + [audit/](audit/) | audits (fixed A-xx, open O-xx, second-pass N-xx) |
-| [CHANGELOG.md](CHANGELOG.md) | release notes |
-| [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) | toolchain loop, lint policy, PR checklist |
+| [docs/ADMIN.md](docs/ADMIN.md) | loopback control protocol (`stats`, PSK ops) |
+| [gui/BUILD-GUIDE.md](gui/BUILD-GUIDE.md) | the complete GUI contract for contributors |
+| [docs/HYBRID-TRANSPORTS.md](docs/HYBRID-TRANSPORTS.md) | anti-blocking playbook: SNI family, degradation ladder, CDN fronting |
+| [docs/DOH.md](docs/DOH.md) | DoH/DoT transports + honest fingerprint limits |
+| [docs/RESOLVERS-IR.md](docs/RESOLVERS-IR.md) | the Iranian resolver bank + presets |
+| [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | the top failure modes |
+| [docs/COMPARISON.md](docs/COMPARISON.md) | vs the tools that inspired it |
+| [docs/SECURITY.md](docs/SECURITY.md) | threat model, reporting |
+| [audit/](audit/) | both audit passes, public |
 
-## Audits
+## Credits
 
-Artery is audited in passes and every fix ships with a regression test:
-
-- [`docs/AUDIT.md`](docs/AUDIT.md) — first pass (v2.1.0): fixed A-01…A-13,
-  open O-01…O-13.
-- [`audit/AUDIT-SECOND-PASS-2027-01-02.md`](audit/AUDIT-SECOND-PASS-2027-01-02.md)
-  — independent second pass: re-verified four O-items, added 25 new findings
-  (N-01…N-25) with a recommended fix order. O-01/O-07/O-08 are already fixed
-  (wave PR #1); verify remaining N-item overlap before each fix.
-- The crypto stack (std.crypto AES-256-GCM + BLAKE2b, AWS-LC TLS) is
-  library-quality but **unaudited** — see [docs/SECURITY.md](docs/SECURITY.md).
-
-## Contributing
-
-Read [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) and
-[`AGENTS.md`](AGENTS.md): `blood check && blood lint && blood test
---engine vm` green per PR, a regression test for every fix, wire changes
-land with PROTOCOL.md in the same commit, lint warnings are release
-blockers. GUI work starts from [`gui/SPEC-GUI.md`](gui/SPEC-GUI.md).
+Built on the shoulders of the DNS-tunnel community — DNSTT, thefeed, and
+years of blackout engineering. Read
+[docs/COMPARISON.md](docs/COMPARISON.md) for the honest differences.
 
 ## License
 

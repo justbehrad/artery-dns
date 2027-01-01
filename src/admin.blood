@@ -1,0 +1,371 @@
+/// The `artery admin` control surface (Track D1): protocol primitives.
+///
+/// `admin_listen` exposes a LOOPBACK-ONLY, token-gated JSON control socket
+/// next to the DNS listeners. It is the seam the GUI (Tauri/Android) talks to
+/// (see gui/ROADMAP-GUI.md): one line-delimited JSON request per line, one
+/// newline-terminated JSON reply per line. Everything in this module is pure
+/// and VM-testable; the server-side wiring (listener, connection management,
+/// dispatch against live state) lives in server.blood's marked admin region.
+///
+/// Every request carries the control token (checked per request with a
+/// constant-time compare). Auth failures, malformed JSON and unknown ops are
+/// answered with an error reply and CLOSE the connection — an unknown op
+/// costs nothing else. Op-level errors (duplicate psk name, unknown name)
+/// are answered with an error while KEEPING the connection open.
+namespace artery.admin
+
+/// One request line: {"token": "...", "op": "...", ...}. The token is checked
+/// per request; op-specific fields ("name", "psk") are validated by route().
+/// Unknown JSON fields are ignored (forward-compatible with newer GUIs).
+@derive(std.Json)
+pub struct AdminRequest {
+    pub token: str = ""
+    pub op: str = ""
+    pub name: str = ""
+    pub psk: str = ""
+}
+
+/// Reply for non-stats ops (psk.list / psk.add / psk.remove) and the envelope
+/// for every error. Secrets never appear in any admin reply.
+@derive(std.Json)
+pub struct AdminReply {
+    pub ok: bool = false
+    pub error: str = ""
+    pub names: Vec<str> = Vec.new()
+}
+
+/// One row of the {"op":"stats"} per-PSK section (spec-exact keys).
+@derive(std.Json)
+pub struct PskStat {
+    pub key_id: u8 = 0
+    pub psk_name: str = ""
+    pub sessions: u64 = 0
+    pub up_bytes: u64 = 0
+    pub down_bytes: u64 = 0
+}
+
+/// The {"op":"stats"} reply shape.
+@derive(std.Json)
+pub struct AdminStats {
+    pub sessions: u64 = 0
+    pub per_psk: Vec<PskStat> = Vec.new()
+    pub uptime_s: u64 = 0
+}
+
+/// A configured PSK as the admin surface sees it: id + name, NEVER the bytes.
+pub struct PskInfo {
+    pub key_id: u8 = 0
+    pub name: str = ""
+}
+
+/// The server loop's per-key_id byte counters (stats input).
+@derive(Copy)
+pub struct PskBytes {
+    pub key_id: u8 = 0
+    pub up: u64 = 0
+    pub down: u64 = 0
+}
+
+/// The encoded reply of one dispatched request: stats ops answer with the
+/// spec-exact stats object, everything else with the ok/error envelope.
+pub enum AdminOut {
+    Stats(AdminStats)
+    Plain(AdminReply)
+}
+
+pub fn encode_out(out: AdminOut) -> str {
+    match out {
+        .Stats(s) => std.json.encode<AdminStats>(s),
+        .Plain(r) => std.json.encode<AdminReply>(r),
+    }
+}
+
+/// Parses one request line; .None on malformed JSON (caller: error + close).
+pub fn decode_request(line: str) -> Option<AdminRequest> {
+    let parsed: Option<AdminRequest> = try {
+        Option.Some(std.json.decode<AdminRequest>(line)?)
+    } catch {
+        std.json.Bad {} => Option.None
+    }
+    parsed
+}
+
+/// Constant-time token check (the same std.Redacted pattern the HTTP proxy
+/// uses for its password). Empty tokens never match: the admin surface must
+/// never run without a configured token.
+pub fn auth_ok(presented: str, token: str) -> bool {
+    if token.len() == 0 {
+        return false
+    }
+    if presented.len() == 0 {
+        return false
+    }
+    std.Redacted.new(token.clone()).eq_str(presented)
+}
+
+/// What the dispatcher should do with an authenticated request.
+pub enum AdminRoute {
+    Stats
+    PskList
+    PskAdd { name: str, psk: str }
+    PskRemove { name: str }
+    Bad { error: str }
+}
+
+/// Classifies a request. Unknown ops land in Bad with an error message and
+/// cost nothing else — no state is touched on the way out.
+pub fn route(req: AdminRequest) -> AdminRoute {
+    if req.op == "stats" {
+        return .Stats
+    }
+    if req.op == "psk.list" {
+        return .PskList
+    }
+    if req.op == "psk.add" {
+        if req.name.len() == 0 || req.psk.len() == 0 {
+            return .Bad { error: "psk.add needs non-empty \"name\" and \"psk\"" }
+        }
+        return .PskAdd { name: req.name.clone(), psk: req.psk.clone() }
+    }
+    if req.op == "psk.remove" {
+        if req.name.len() == 0 {
+            return .Bad { error: "psk.remove needs a non-empty \"name\"" }
+        }
+        return .PskRemove { name: req.name.clone() }
+    }
+    .Bad { error: "unknown op: ${req.op}" }
+}
+
+/// psk.list: PSK names in insertion order — NEVER secrets, never key_ids
+/// beyond what the stats rows already show.
+pub fn assemble_names(psks: [PskInfo]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for p in psks {
+        out.push(p.name.clone())
+    }
+    out
+}
+
+/// Outcome of a runtime psk.add over the PSK directory.
+pub enum AddOutcome {
+    Ok { id: u8, raw: Vec<u8> }
+    Reject { error: str }
+}
+
+/// Outcome of a runtime psk.remove over the PSK directory.
+pub enum RemoveOutcome {
+    Ok { raw: Vec<u8> }
+    Reject { error: str }
+}
+
+/// Byte equality for key material (the remove op matches rows by their raw
+/// key bytes, not by the one-byte key_id, which can collide).
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Runtime psk.remove policy (pure; the directory maps name -> raw key): the
+/// name must exist; the caller drops the PSK row whose bytes match the
+/// returned raw key. SEMANTICS: removal affects FUTURE authentications only —
+/// sessions already established with the removed key live until the client
+/// re-HELLOs (their derived keys stay in the live session until then).
+pub fn psk_remove(mut dir: Map<str, Vec<u8>>, name: str) -> RemoveOutcome {
+    let removed = dir.remove(name.clone())
+    match removed {
+        .Some(raw) => .Ok { raw: raw },
+        .None => .Reject { error: "unknown psk name: ${name}" },
+    }
+}
+
+/// Runtime psk.add policy (pure; the directory maps name -> raw key):
+///   - duplicate names are REJECTED, not replaced — an accidental re-add must
+///     never silently swap a live key (remove first, then add);
+///   - the key must decode to exactly 32 bytes (config.psk_bytes);
+///   - the key_id is derived the same way the tunnel derives it.
+/// Runtime-only by design: the config file is NEVER rewritten — an added PSK
+/// lives until restart unless persisted by the operator.
+pub fn psk_add(mut dir: Map<str, Vec<u8>>, name: str, psk_b64: str) -> AddOutcome {
+    if dir.contains(name.clone()) {
+        return .Reject { error: "duplicate psk name: ${name} (remove it first)" }
+    }
+    let raw = artery.config.psk_bytes(psk_b64) catch { std.Malformed { .. } => return .Reject { error: "psk must be base64 of 32 bytes" } }
+    let id = artery.cryptoutil.key_id(raw.view_of()) catch { _ => return .Reject { error: "key_id derivation failed" } }
+    dir.insert(name.clone(), raw.clone())
+    .Ok { id: id, raw: raw }
+}
+
+/// Pure stats assembly (VM-tested on a synthetic session table): `sess_ids`
+/// carries one entry per LIVE session with its key_id (parsed from the
+/// session label's first byte); `bytes` are the loop's per-key_id counters;
+/// `psks` is the PSK directory in insertion order (names only). The top-level
+/// session count is exact; PSKs sharing a colliding one-byte key_id report
+/// the same session set in both of their rows.
+pub fn assemble_stats(sess_ids: [u8], bytes: [PskBytes], psks: [PskInfo], uptime_s: u64) -> AdminStats {
+    let per = Vec.new<PskStat>()
+    for p in psks {
+        let mut_n: u64 = 0
+        for k in sess_ids {
+            if k == p.key_id {
+                mut_n = mut_n + 1
+            }
+        }
+        let mut_up: u64 = 0
+        let mut_down: u64 = 0
+        for b in bytes {
+            if b.key_id == p.key_id {
+                mut_up = mut_up + b.up
+                mut_down = mut_down + b.down
+            }
+        }
+        per.push(PskStat { key_id: p.key_id, psk_name: p.name.clone(), sessions: mut_n, up_bytes: mut_up, down_bytes: mut_down })
+    }
+    AdminStats { sessions: sess_ids.len(), per_psk: per, uptime_s: uptime_s }
+}
+
+test "request decode roundtrip and malformed rejection" {
+    let req = decode_request("{\"token\":\"t0k\",\"op\":\"stats\"}") ?? AdminRequest { token: "", op: "" }
+    assert req.op == "stats"
+    assert req.token == "t0k"
+    // Unknown fields are ignored (GUI forward-compatibility).
+    let extra = decode_request("{\"token\":\"t\",\"op\":\"stats\",\"x\":1}") ?? AdminRequest { token: "", op: "" }
+    assert extra.op == "stats"
+    assert decode_request("not json") is .None
+    assert decode_request("") is .None
+    assert decode_request("{\"op\": 12}") is .None
+}
+
+test "token check rejects wrong and missing credentials" {
+    assert auth_ok("correct-horse-battery", "correct-horse-battery")
+    assert !auth_ok("wrong", "correct-horse-battery")
+    assert !auth_ok("", "correct-horse-battery")
+    assert !auth_ok("correct-horse-battery", "")
+    assert !auth_ok("", "")
+}
+
+test "route classifies stats and rejects unknown ops without cost" {
+    assert route(AdminRequest { token: "t", op: "stats" }) is .Stats
+    assert route(AdminRequest { token: "t", op: "psk.list" }) is .PskList
+    assert route(AdminRequest { token: "t", op: "psk.add", name: "a", psk: "b" }) is .PskAdd
+    assert route(AdminRequest { token: "t", op: "psk.remove", name: "a" }) is .PskRemove
+    // Missing op-specific fields are Bad — nothing else is touched.
+    assert route(AdminRequest { token: "t", op: "psk.add", name: "", psk: "b" }) is .Bad
+    assert route(AdminRequest { token: "t", op: "psk.add", name: "a", psk: "" }) is .Bad
+    assert route(AdminRequest { token: "t", op: "psk.remove", name: "" }) is .Bad
+    assert route(AdminRequest { token: "t", op: "gimme" }) is .Bad
+    assert route(AdminRequest { token: "t", op: "" }) is .Bad
+}
+
+test "psk.remove policy: existing names removed, unknown rejected" {
+    let dir = Map.new()
+    let good = artery.config.b64_encode(Vec.filled<u8>(32, 4u8))
+    assert psk_add(mut dir, "alice", good) is .Ok
+    assert psk_add(mut dir, "bob", artery.config.b64_encode(Vec.filled<u8>(32, 5u8))) is .Ok
+    let out = psk_remove(mut dir, "alice")
+    let assert .Ok { raw: raw } = out
+    assert raw.len() == 32
+    assert !dir.contains("alice")
+    assert dir.contains("bob")
+    // Unknown name: reject with an error, directory untouched.
+    assert psk_remove(mut dir, "carol") is .Reject
+    assert psk_remove(mut dir, "alice") is .Reject
+    assert dir.len() == 1
+}
+
+test "bytes_eq compares key material" {
+    assert bytes_eq([1u8, 2, 3], [1u8, 2, 3])
+    assert !bytes_eq([1u8, 2], [1u8, 2, 3])
+    assert !bytes_eq([1u8, 2, 3], [1u8, 2, 4])
+    assert bytes_eq([], [])
+}
+
+test "psk.add policy: decode, key_id, duplicate names rejected" {
+    let dir = Map.new()
+    let good = artery.config.b64_encode(Vec.filled<u8>(32, 9u8))
+    let out = psk_add(mut dir, "alice", good.clone())
+    let assert .Ok { id: okid, raw: okraw } = out
+    assert okraw.len() == 32
+    assert okid == artery.cryptoutil.key_id(okraw.view_of())?
+    // Duplicate name: REJECT (remove first) — never silently swap a live key.
+    assert psk_add(mut dir, "alice", good) is .Reject
+    // Bad base64 / wrong length: reject with a precise error.
+    assert psk_add(mut dir, "bad1", "not base64!!") is .Reject
+    let short = artery.config.b64_encode(Vec.filled<u8>(16, 1u8))
+    assert psk_add(mut dir, "bad2", short) is .Reject
+    // A rejected add leaves the directory untouched.
+    assert dir.len() == 1
+    assert dir.contains("alice")
+}
+
+test "psk.list carries names only, never secrets" {
+    let psks = [
+        PskInfo { key_id: 7, name: "alice" },
+        PskInfo { key_id: 9, name: "bob" },
+    ].to_vec()
+    let names = assemble_names(psks.view_of())
+    assert names.len() == 2
+    assert (names.get(0) ?? "") == "alice"
+    assert (names.get(1) ?? "") == "bob"
+    let reply = encode_out(.Plain(AdminReply { ok: true, names: names }))
+    assert reply.contains("\"alice\"")
+    assert !reply.contains("secret")
+}
+
+test "stats math on a synthetic session table" {
+    let sess_ids = [7u8, 7, 9].to_vec()
+    let bytes = [
+        PskBytes { key_id: 7, up: 100, down: 40 },
+        PskBytes { key_id: 9, up: 10, down: 5 },
+    ].to_vec()
+    let psks = [
+        PskInfo { key_id: 7, name: "alice" },
+        PskInfo { key_id: 9, name: "bob" },
+        PskInfo { key_id: 3, name: "idle" },
+    ].to_vec()
+    let st = assemble_stats(sess_ids.view_of(), bytes.view_of(), psks.view_of(), 125)
+    assert st.sessions == 3
+    assert st.uptime_s == 125
+    assert st.per_psk.len() == 3
+    let a = st.per_psk.get_cloned(0) ?? PskStat { key_id: 0, psk_name: "" }
+    assert a.key_id == 7
+    assert a.psk_name == "alice"
+    assert a.sessions == 2
+    assert a.up_bytes == 100
+    assert a.down_bytes == 40
+    let b = st.per_psk.get_cloned(1) ?? PskStat { key_id: 0, psk_name: "" }
+    assert b.key_id == 9
+    assert b.psk_name == "bob"
+    assert b.sessions == 1
+    assert b.up_bytes == 10
+    assert b.down_bytes == 5
+    let c = st.per_psk.get_cloned(2) ?? PskStat { key_id: 0, psk_name: "" }
+    assert c.key_id == 3
+    assert c.sessions == 0
+    assert c.up_bytes == 0
+    assert c.down_bytes == 0
+}
+
+test "reply encoding roundtrips" {
+    let ok = encode_out(.Plain(AdminReply { ok: true }))
+    let back: AdminReply = std.json.decode<AdminReply>(ok)?
+    assert back.ok
+    assert back.error == ""
+    let err = encode_out(.Plain(AdminReply { ok: false, error: "nope" }))
+    let back2: AdminReply = std.json.decode<AdminReply>(err)?
+    assert !back2.ok
+    assert back2.error == "nope"
+    let st = encode_out(.Stats(AdminStats { sessions: 2, per_psk: Vec.new(), uptime_s: 9 }))
+    assert st.contains("\"sessions\"")
+    assert st.contains("\"per_psk\"")
+    assert st.contains("\"uptime_s\"")
+    let s2: AdminStats = std.json.decode<AdminStats>(st)?
+    assert s2.sessions == 2
+    assert s2.uptime_s == 9
+}

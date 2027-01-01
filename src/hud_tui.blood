@@ -1,0 +1,930 @@
+/// artery.hud_tui — the `artery hud` full-screen dashboard (roadmap GUI-1).
+///
+/// This is the `gui/prototype` TUI (4 tabs over Blood's own pkg/tui) moved
+/// into the engine package, fed with REAL data from the GUI-0 status contract
+/// (`src/status.blood` -> `status.json`, schema in gui/STATUS-CONTRACT.md).
+/// All prototype demo data is gone: every string on screen comes from the
+/// snapshot the client engine writes (or from the local `rules_file`).
+///
+/// Architecture (documented in gui/README.md):
+///   - `run_interactive` — full-screen `tui.run` loop. The tick-driven draw
+///     wrapper `draw_live` re-reads status.json on an interval (throttled in
+///     place, paused via `p`), then the PURE `draw` renders the frame; the
+///     reader can never corrupt the widget tree because it only mutates State.
+///   - `run_snapshot` — `artery hud --snapshot [0..3]`: renders ONE frame of
+///     tab N from the current status.json to stdout (screenshots/goldens).
+///   - keyboard: 1-4 tabs, up/down select, `r` force reload, `p` pause, `q`/
+///     ESC quit — identical to the prototype.
+///   - `--hud` (the one-line HUD in `src/hud.blood`) is untouched: that mode
+///     stays the scriptable/SSH surface, this is the interactive dashboard.
+///
+/// Security (gui/ROADMAP-GUI.md rule 1, release blocker): the PSK is never
+/// displayed. `state_from_snapshot` scrubs every string lifted from
+/// status.json against the configured PSK, `psk_fingerprint` is clipped to 8
+/// chars before display, and the acceptance test greps all four rendered tabs
+/// for the full PSK and must find zero occurrences.
+namespace artery.hud_tui
+
+// ---------- palette — "shahreg / arterial" identity ----------
+//
+// Deep arterial red is the product identity (gui/ROADMAP-GUI.md): near-black
+// background (pkg/tui Theme.Dark), arterial-red accents for the connect
+// badge, the bars/sparkline and panel accents, dim gray body text. Green is
+// reserved for functional "healthy" semantics (alive resolver, tunnel up
+// counters) so health never gets confused with the brand accent.
+
+/// Arterial red (bright phase) — rates, sparkline, accent dot, badge pulse.
+fn c_accent() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0xE5484D) }
+
+/// Deep arterial red (#8A0303 family) — pulse dim phase, quiet red accents.
+fn c_deep() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x8A0303) }
+
+/// Functional healthy green (alive resolver, up-rate) — not a brand color.
+fn c_ok() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x4ade80) }
+
+/// Functional error red (dead resolver, failing events).
+fn c_bad() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0xf87171) }
+
+/// Warning amber (connecting, paused).
+fn c_warn() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0xfbbf24) }
+
+/// Dim gray body text.
+fn c_quiet() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x94a3b8) }
+
+/// Selection: arterial-red tint (was blue in the prototype).
+fn c_sel() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0xFCA5A5) }
+
+// ---------- model ----------
+
+/// One row of the resolver-health table (from status.json `resolvers[]`).
+pub struct ResRow {
+    pub addr: str = ""
+    pub rtt_ms: u64 = 0
+    pub rcode: u64 = 0
+    pub tunnel_ok: bool = false
+    pub max_query: u64 = 0
+    pub alive: bool = false
+}
+
+/// One split-tunnel rule (from the local rules_file — status.json carries
+/// only the default action + count, per the frozen v1 contract).
+pub struct RuleRow {
+    pub kind: str = ""
+    pub value: str = ""
+    pub action: str = ""
+}
+
+/// One event from the status.json events ring.
+pub struct EvRow {
+    pub kind: str = ""
+    pub age_s: u64 = 0
+}
+
+/// One local listener from status.json `listeners[]`.
+pub struct ListenerRow {
+    pub kind: str = ""
+    pub addr: str = ""
+}
+
+/// The whole dashboard state. Blood has no module globals: the app owns one
+/// State, exactly like the engine owns one HudState. `psk` is kept ONLY to
+/// scrub incoming strings — it is never rendered (test-enforced).
+pub struct State {
+    pub tab: u64 = 0
+    pub established: bool = false
+    pub domain: str = ""
+    pub mode: str = ""
+    pub uptime_s: u64 = 0
+    pub uptime: str = ""
+    pub window: u64 = 0
+    pub up_rate: u64 = 0
+    pub down_rate: u64 = 0
+    pub samples: Vec<u64> = Vec.new()
+    pub paused: bool = false
+    pub resolvers: Vec<ResRow> = Vec.new()
+    pub sel: u64 = 0
+    pub rules_default: str = "tunnel"
+    pub rules: Vec<RuleRow> = Vec.new()
+    pub listeners: Vec<ListenerRow> = Vec.new()
+    pub events: Vec<EvRow> = Vec.new()
+    pub fingerprint: str = ""
+    pub pid: u64 = 0
+    pub stale: bool = true
+    pub status_path: str = ""
+    pub reload_every_ms: u64 = 1000
+    pub last_load_ns: u64 = 0
+    pub psk: str = ""
+}
+
+@derive(Copy)
+pub enum Msg {
+    Tab(u64)
+    SelUp
+    SelDown
+    Refresh
+    Pause
+}
+
+priv fn dead_res() -> ResRow { ResRow {} }
+priv fn empty_rule() -> RuleRow { RuleRow {} }
+priv fn empty_ev() -> EvRow { EvRow {} }
+priv fn empty_listener() -> ListenerRow { ListenerRow {} }
+
+// ---------- pure mapping: status.json -> State ----------
+
+/// Redacts any full-PSK occurrence from a string lifted from status.json
+/// (defense in depth: the engine never writes the PSK, but the file is a
+/// local artifact a tampered/buggy writer could poison). Short strings are
+/// left alone; the scrub engages only for PSK-shaped (>= 8 char) needles.
+priv fn scrub(move s: str, psk: str) -> str {
+    if psk.len() >= 8 {
+        if s.contains(psk) {
+            return s.replace(psk, "[redacted]")
+        }
+    }
+    s
+}
+
+/// Clips the displayed fingerprint to 8 chars: even if a broken writer put a
+/// full secret into `psk_fingerprint`, at most 8 chars reach the screen.
+priv fn clip_fp(move s: str) -> str {
+    if s.len() > 8 {
+        return s[0..s.floor_char_boundary(8)].clone()
+    }
+    s
+}
+
+/// "1h 12m 40s" / "5m 3s" / "12s" — integer math, same style as the engine.
+priv fn uptime_str(total_s: u64) -> str {
+    let h = total_s / 3600
+    let m = (total_s % 3600) / 60
+    let sec = total_s % 60
+    if h > 0 {
+        "${h}h ${m}m ${sec}s"
+    } else if m > 0 {
+        "${m}m ${sec}s"
+    } else {
+        "${sec}s"
+    }
+}
+
+/// "1h1m" / "9m" / "40s" — compact event age for the event columns.
+priv fn age_str(age_s: u64) -> str {
+    if age_s >= 3600 {
+        "${age_s / 3600}h${(age_s % 3600) / 60}m"
+    } else if age_s >= 60 {
+        "${age_s / 60}m"
+    } else {
+        "${age_s}s"
+    }
+}
+
+/// Maps the rules file text onto display rows + the default action (pure).
+/// Garbage/empty text keeps tunnel-everything (mirrors engine behavior).
+priv fn rules_rows_from_text(text: str) -> (Vec<RuleRow>, str) {
+    let rows = Vec.new<RuleRow>()
+    let got = artery.rules.parse_rules_text(text)
+    if got is .Some(rf) {
+        for i in 0..rf.rules.len() {
+            let r = rf.rules.get(i) ?? artery.rules.Rule {}
+            rows.push(RuleRow { kind: kind_display(r.kind.clone()), value: r.value.clone(), action: r.action.clone() })
+        }
+        return (rows, rf.default.clone())
+    }
+    (rows, "tunnel")
+}
+
+/// Rule kinds are lowercase in rules_file; the table shows them uppercased.
+priv fn kind_display(move k: str) -> str {
+    match k {
+        "domain-suffix" => "DOMAIN-SUFFIX",
+        "domain" => "DOMAIN",
+        "ip-cidr" => "IP-CIDR",
+        _ => k,
+    }
+}
+
+/// Maps a decoded v1 snapshot onto a fresh State (pure). Every string passes
+/// through `scrub`; the fingerprint is clipped to 8 chars. Rules are NOT set
+/// here (they come from the local rules_file once at startup and survive
+/// reloads — see `reload_state`).
+pub fn state_from_snapshot(snap: artery.status.StatusSnapshot, psk: str) -> State {
+    let mut_st = State {}
+    mut_st.established = snap.est
+    mut_st.domain = scrub(snap.domain.clone(), psk)
+    mut_st.mode = scrub(snap.mode.clone(), psk)
+    mut_st.uptime_s = snap.uptime_s
+    mut_st.uptime = uptime_str(snap.uptime_s)
+    mut_st.window = snap.window
+    mut_st.up_rate = snap.rates.up_bps
+    mut_st.down_rate = snap.rates.down_bps
+    let n = snap.samples.len()
+    for i in 0..n {
+        let smp = snap.samples.get(i) ?? artery.status.SampleJson {}
+        mut_st.samples.push(smp.down_bps)
+    }
+    let nr = snap.resolvers.len()
+    for i in 0..nr {
+        let r = snap.resolvers.get(i) ?? artery.status.ResolverJson {}
+        mut_st.resolvers.push(ResRow {
+            addr: scrub(r.addr.clone(), psk)
+            rtt_ms: r.rtt_ms
+            rcode: r.rcode
+            tunnel_ok: r.tunnel_ok
+            max_query: r.max_query
+            alive: r.alive
+        })
+    }
+    let ne = snap.events.len()
+    for i in 0..ne {
+        let e = snap.events.get(i) ?? artery.status.EventJson {}
+        mut_st.events.push(EvRow { kind: scrub(e.kind.clone(), psk), age_s: e.age_s })
+    }
+    let nl = snap.listeners.len()
+    for i in 0..nl {
+        let l = snap.listeners.get(i) ?? artery.status.ListenerJson {}
+        mut_st.listeners.push(ListenerRow { kind: scrub(l.kind.clone(), psk), addr: scrub(l.addr.clone(), psk) })
+    }
+    mut_st.fingerprint = clip_fp(scrub(snap.psk_fingerprint.clone(), psk))
+    mut_st.pid = snap.pid
+    mut_st.stale = false
+    mut_st
+}
+
+/// Decodes status.json text into a State (pure); garbage is .None, never a
+/// trap — a broken file keeps the last good frame on screen.
+priv fn state_from_json(text: str, psk: str) -> Option<State> {
+    let got: Option<artery.status.StatusSnapshot> = try {
+        Option.Some(std.json.decode<artery.status.StatusSnapshot>(text)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    match got {
+        .Some(snap) => Option.Some(state_from_snapshot(snap, psk)),
+        .None => Option.None,
+    }
+}
+
+/// Builds the initial State (rules parsed once from the rules_file text;
+/// everything else loads from status.json on the first draw).
+priv fn initial_state(path: str, psk: str, rules_text: str, reload_every_ms: u64) -> State {
+    let pair = rules_rows_from_text(rules_text)
+    let mut_st = State {}
+    mut_st.status_path = path.clone()
+    mut_st.psk = psk.clone()
+    mut_st.reload_every_ms = if reload_every_ms < 250 { 250 } else { reload_every_ms }
+    mut_st.rules = pair.0
+    mut_st.rules_default = pair.1
+    mut_st
+}
+
+// ---------- live reload (the only impure render step) ----------
+
+/// Re-reads status.json once (missing/garbage file => stale flag, last good
+/// data kept). Only the DATA fields are replaced: tab, selection, pause,
+/// rules and reader cadence survive every reload.
+priv fn reload_state(mut s: State) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(s.status_path.clone()) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    if text.len() == 0 {
+        s.stale = true
+        return ()
+    }
+    let got = state_from_json(text, s.psk.clone())
+    if got is .None {
+        s.stale = true
+        return ()
+    }
+    let fresh = got ?? State {}
+    s.established = fresh.established
+    s.domain = fresh.domain
+    s.mode = fresh.mode
+    s.uptime_s = fresh.uptime_s
+    s.uptime = fresh.uptime
+    s.window = fresh.window
+    s.up_rate = fresh.up_rate
+    s.down_rate = fresh.down_rate
+    s.samples = fresh.samples
+    s.resolvers = fresh.resolvers
+    s.listeners = fresh.listeners
+    s.events = fresh.events
+    s.fingerprint = fresh.fingerprint
+    s.pid = fresh.pid
+    s.stale = false
+}
+
+/// The tick-driven draw wrapper: throttled reload, then the pure draw. The
+/// TUI loop (tui.run) wakes on RunConfig.tick_ms and re-invokes this, which
+/// is what makes the dashboard live without any keypress.
+priv fn draw_live(mut s: State, mut v: tui.View<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.time.wall_ns().to_u64()
+    if !s.paused && now >= s.last_load_ns + s.reload_every_ms * 1_000_000 {
+        s.last_load_ns = now
+        reload_state(mut s)
+    }
+    draw(s, mut v)
+}
+
+// ---------- helpers (same math as src/hud.blood, reused on purpose) ----------
+
+/// UTF-8 block sparkline ("▁▂▃▄▅▆▇█"), max-normalized — identical algorithm
+/// to artery.hud.sparkline so the GUI and the one-line HUD agree.
+priv fn sparkline(vals: Vec<u64>) -> str {
+    if vals.len() == 0 {
+        return ""
+    }
+    let take = if vals.len() > 64 { vals.slice(vals.len() - 64, vals.len()) } else { vals }
+    let blocks = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"].to_vec()
+    let mut_max: u64 = 0
+    for v in take.view_of() {
+        if v > mut_max {
+            mut_max = v
+        }
+    }
+    let mut_out = ""
+    for v in take.view_of() {
+        let bucket = if mut_max == 0 { 0 } else { (v * 7) / mut_max }
+        mut_out.push(blocks.get(bucket) ?? "▁")
+    }
+    mut_out
+}
+
+/// Bytes/s in human units (integer math) — same as artery.hud.rate_str.
+priv fn rate_str(bps: u64) -> str {
+    if bps >= 1_000_000 {
+        let t = (bps * 10) / 1_000_000
+        "${t / 10}.${t % 10}MB/s"
+    } else if bps >= 1_000 {
+        let t = (bps * 10) / 1_000
+        "${t / 10}.${t % 10}KB/s"
+    } else {
+        "${bps}B/s"
+    }
+}
+
+/// Pads (or cuts) an ASCII string to an exact cell width. Data from
+/// status.json is writer-controlled, not terminal-trusted, so user-facing
+/// fields pass through scrub first; pad/clip operate on the scrubbed text.
+priv fn clip(s: str, w: u64) -> str {
+    if s.len() > w {
+        return s[0..w].clone()
+    }
+    s.clone()
+}
+
+priv fn pad_to(s: str, w: u64) -> str {
+    let mut_out = s.clone()
+    let n = s.len()
+    if n > w {
+        return s[0..w].clone()
+    }
+    for _i in n..w {
+        mut_out.push(" ")
+    }
+    mut_out
+}
+
+// ---------- drawing ----------
+
+/// Section title row: deep-red dot + bold label.
+priv fn section(mut v: tui.View<Msg>, label: str) {
+    v.row(tui.Box { gap: 1 }) { mut v =>
+        v.text("●", foreground: c_deep())
+        v.text(label, foreground: c_quiet(), bold: true)
+    }
+}
+
+/// Event severity color (presentation-only mapping of the open kind set).
+priv fn severity_color(kind: str) -> ui.tokens.PackedColor {
+    if kind == "failover" || kind == "error" {
+        c_bad()
+    } else if kind == "est" || kind == "stream-open" {
+        c_ok()
+    } else {
+        c_accent()
+    }
+}
+
+/// Dashboard tab: tunnel + events + mini resolver summary, all real data.
+priv fn draw_dash(s: State, mut v: tui.View<Msg>) {
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: .all(1), gap: 1 }) { mut v =>
+        tui.kit.panel(mut v, "tunnel", "TUNNEL") { mut v =>
+            // Arterial pulse: the EST badge alternates bright/deep red each
+            // second of uptime (the tick redraw makes it beat).
+            let badge = if (s.uptime_s % 2) == 0 { c_accent() } else { c_deep() }
+            if s.established {
+                v.text("●", foreground: badge, bold: true)
+                v.text("ESTABLISHED", foreground: badge, bold: true)
+            } else {
+                v.text("○", foreground: c_warn(), bold: true)
+                v.text("CONNECTING", foreground: c_warn(), bold: true)
+            }
+            v.text("· ${s.mode} · up ${s.uptime}", foreground: c_quiet())
+            if s.stale {
+                v.text("stale: status.json missing or unreadable (${s.status_path}) — showing last data", foreground: c_warn())
+            }
+            v.text("domain ${s.domain}   cwnd ${s.window} (AIMD)   fp ${s.fingerprint}   pid ${s.pid}", foreground: c_quiet())
+            v.row(tui.Box { gap: 2 }) { mut v =>
+                v.text("↓ ${rate_str(s.down_rate)}", foreground: c_accent(), bold: true)
+                v.text("↑ ${rate_str(s.up_rate)}", foreground: c_ok(), bold: true)
+                if s.paused {
+                    v.text("PAUSED", foreground: c_warn(), bold: true)
+                }
+                v.button("pausebtn", "(p) pause", .Pause)
+            }
+            v.text(sparkline(s.samples), foreground: c_accent())
+        }
+        tui.kit.panel(mut v, "ev", "EVENTS (status.json ring)") { mut v =>
+            let shown = if s.events.len() < 5 { s.events.len() } else { 5 }
+            for i in 0..shown {
+                let e = s.events.get(i) ?? empty_ev()
+                let st_when: tui.Style = tui.Style { foreground: c_quiet() }
+                let st_kind: tui.Style = tui.Style { foreground: severity_color(e.kind), bold: true }
+                v.rich { v =>
+                    v.span(pad_to(age_str(e.age_s), 6), st_when)
+                    v.span(clip(e.kind, 62), st_kind)
+                }
+            }
+            if s.events.len() == 0 {
+                v.text("(no events yet — the ring fills as the tunnel runs)", foreground: c_quiet(), dim: true)
+            }
+        }
+        tui.kit.panel(mut v, "pool", "RESOLVER POOL (top 4 of ${s.resolvers.len()})") { mut v =>
+            let shown = if s.resolvers.len() < 4 { s.resolvers.len() } else { 4 }
+            for i in 0..shown {
+                let r = s.resolvers.get(i) ?? dead_res()
+                let color = if r.alive { c_ok() } else { c_bad() }
+                let st_addr: tui.Style = tui.Style { foreground: c_quiet() }
+                let st_rtt: tui.Style = tui.Style { foreground: c_accent() }
+                let st_state: tui.Style = tui.Style { foreground: color, bold: true }
+                v.rich { v =>
+                    v.span(pad_to(clip(r.addr, 30), 31), st_addr)
+                    v.span(pad_to("${r.rtt_ms}ms", 8), st_rtt)
+                    if r.alive {
+                        v.span("● alive", st_state)
+                    } else {
+                        v.span("● dead", st_state)
+                    }
+                }
+            }
+            if s.resolvers.len() == 0 {
+                v.text("(no resolvers in the snapshot)", foreground: c_quiet(), dim: true)
+            }
+        }
+    }
+}
+
+priv fn draw_resolvers(s: State, mut v: tui.View<Msg>) {
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: .all(1), gap: 1 }) { mut v =>
+        section(mut v, "RESOLVER HEALTH — from status.json (e2e probe streak decides tunnel_ok)")
+        let st_head: tui.Style = tui.Style { foreground: c_quiet(), bold: true }
+        v.rich { v =>
+            v.span(pad_to("  RESOLVER", 31), st_head)
+            v.span(pad_to("RTT", 8), st_head)
+            v.span(pad_to("TUNNEL", 8), st_head)
+            v.span("STATE", st_head)
+        }
+        let n = s.resolvers.len()
+        for i in 0..n {
+            let r = s.resolvers.get(i) ?? dead_res()
+            let selected = i == s.sel
+            let base_fg = if selected { c_sel() } else { c_quiet() }
+            let st_addr: tui.Style = tui.Style { foreground: base_fg, bold: selected }
+            let st_rtt: tui.Style = tui.Style { foreground: c_accent(), bold: selected }
+            let cursor = if selected { "> " } else { "  " }
+            v.rich { v =>
+                v.span(pad_to("${cursor}${clip(r.addr, 27)}", 31), st_addr)
+                v.span(pad_to("${r.rtt_ms}ms", 8), st_rtt)
+                if r.tunnel_ok {
+                    v.span(pad_to("yes", 8), tui.Style { foreground: c_ok(), bold: selected })
+                } else {
+                    v.span(pad_to("no", 8), tui.Style { foreground: c_bad(), bold: selected })
+                }
+                if r.alive {
+                    v.span("● alive", tui.Style { foreground: c_ok(), bold: true })
+                } else {
+                    v.span("● dead", tui.Style { foreground: c_bad(), bold: true })
+                }
+            }
+        }
+        v.row(tui.Box { gap: 2 }) { mut v =>
+            v.button("rescan", "(r) reload status.json", .Refresh)
+            v.text("alive = selectable now (not cooling down); rcode/max_query are scan-only fields (0)", foreground: c_quiet(), dim: true)
+        }
+    }
+}
+
+/// Rules tab: the local rules_file list (read-only) + real listeners.
+priv fn draw_rules(s: State, mut v: tui.View<Msg>) {
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: .all(1), gap: 1 }) { mut v =>
+        section(mut v, "SPLIT TUNNEL — first match wins (read-only view of rules_file)")
+        v.row(tui.Box { height: .fixed(1) }) { mut v =>
+            v.text(pad_to("KIND", 16), bold: true, foreground: c_quiet())
+            v.text(pad_to("VALUE", 28), bold: true, foreground: c_quiet())
+            v.text("ACTION", bold: true, foreground: c_quiet())
+        }
+        let n = s.rules.len()
+        for i in 0..n {
+            let r = s.rules.get(i) ?? empty_rule()
+            v.row(tui.Box { height: .fixed(1) }) { mut v =>
+                v.text(pad_to(r.kind, 16), foreground: c_accent())
+                v.text(pad_to(r.value, 28), foreground: c_quiet())
+                if r.action == "direct" {
+                    v.text("DIRECT", foreground: c_warn(), bold: true)
+                } else {
+                    v.text("TUNNEL", foreground: c_ok(), bold: true)
+                }
+            }
+        }
+        if n == 0 {
+            v.text("(no rules_file configured — everything goes through the tunnel)", foreground: c_quiet(), dim: true)
+        }
+        tui.kit.panel(mut v, "def", "DEFAULT + LISTENERS (status.json)") { mut v =>
+            v.row(tui.Box { gap: 1 }) { mut v =>
+                v.text("unmatched targets:", foreground: c_quiet())
+                v.text("${s.rules_default}", foreground: c_ok(), bold: true)
+            }
+            let nl = s.listeners.len()
+            for i in 0..nl {
+                let l = s.listeners.get(i) ?? empty_listener()
+                v.text("${l.kind}  ${l.addr}", foreground: c_quiet())
+            }
+            if nl == 0 {
+                v.text("(no listeners reported — is the client running with status_json_path set?)", foreground: c_quiet(), dim: true)
+            }
+        }
+    }
+}
+
+/// Logs tab: the status.json event ring as a tail (the full log stream stays
+/// on the client's stderr/log file — status.json v1 carries events only).
+priv fn draw_logs(s: State, mut v: tui.View<Msg>) {
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: .all(1), gap: 1 }) { mut v =>
+        section(mut v, "EVENT LOG — newest last (full logs live on the client's stderr/log file)")
+        let n = s.events.len()
+        for i in 0..n {
+            let e = s.events.get(i) ?? empty_ev()
+            let st_time: tui.Style = tui.Style { foreground: c_quiet() }
+            let st_kind: tui.Style = tui.Style { foreground: severity_color(e.kind), bold: true }
+            let st_note: tui.Style = tui.Style { foreground: c_quiet() }
+            v.rich { v =>
+                v.span(pad_to(age_str(e.age_s), 10), st_time)
+                v.span(pad_to(clip(e.kind, 15), 16), st_kind)
+                v.span("${s.domain}", st_note)
+            }
+        }
+        if n == 0 {
+            v.text("(no events yet — est/failover/rehello/stream events appear as they happen)", foreground: c_quiet(), dim: true)
+        }
+        v.text("share note: these lines never contain the psk (redaction is test-enforced)", foreground: c_quiet(), dim: true)
+    }
+}
+
+/// The whole screen: tabs strip, tab body, status bar, key hints.
+priv fn draw(s: State, mut v: tui.View<Msg>) {
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        let tab_items = [tui.kit.TabItem { label: "1 Dashboard" }, tui.kit.TabItem { label: "2 Resolvers" }, tui.kit.TabItem { label: "3 Rules" }, tui.kit.TabItem { label: "4 Logs" }].to_vec()
+        tui.kit.tabs(mut v, "tabs", tab_items, s.tab)
+        if s.tab == 0 {
+            draw_dash(s, mut v)
+        } else if s.tab == 1 {
+            draw_resolvers(s, mut v)
+        } else if s.tab == 2 {
+            draw_rules(s, mut v)
+        } else {
+            draw_logs(s, mut v)
+        }
+        let left = "artery ${artery.ARTERY_VERSION} · ${s.domain} · ${s.mode} · fp ${s.fingerprint}"
+        tui.kit.status_bar(mut v, "status", left, "artery hud (pkg/tui)")
+        let hints = [
+            tui.kit.KeyHint { key: "1-4", label: "tab" },
+            tui.kit.KeyHint { key: "↑↓", label: "select" },
+            tui.kit.KeyHint { key: "r", label: "reload" },
+            tui.kit.KeyHint { key: "p", label: "pause" },
+            tui.kit.KeyHint { key: "q", label: "quit" },
+        ].to_vec()
+        tui.kit.key_hints(mut v, "hints", hints)
+    }
+}
+
+// ---------- update ----------
+
+priv fn update(mut s: State, msg: Msg) -> tui.Action {
+    match msg {
+        .Tab(i) => {
+            s.tab = i
+            .Redraw
+        },
+        .SelUp => {
+            if s.sel > 0 {
+                s.sel = s.sel - 1
+            }
+            .Redraw
+        },
+        .SelDown => {
+            if s.sel + 1 < s.resolvers.len() {
+                s.sel = s.sel + 1
+            }
+            .Redraw
+        },
+        .Refresh => {
+            // Force the very next draw to re-read status.json immediately.
+            s.last_load_ns = 0
+            .Redraw
+        },
+        .Pause => {
+            s.paused = !s.paused
+            .Redraw
+        },
+    }
+}
+
+/// Keyboard events that produced no widget message land here. Digits switch
+/// tabs directly on the state; q/ESC quit; Ctrl-C falls through to .None and
+/// the runtime exits cleanly.
+priv fn on_event(mut s: State, ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord('1', 0), ev) {
+        s.tab = 0
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('2', 0), ev) {
+        s.tab = 1
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('3', 0), ev) {
+        s.tab = 2
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('4', 0), ev) {
+        s.tab = 3
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(ui.tokens.KEY_UP, 0), ev) {
+        if s.sel > 0 {
+            s.sel = s.sel - 1
+        }
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(ui.tokens.KEY_DOWN, 0), ev) {
+        if s.sel + 1 < s.resolvers.len() {
+            s.sel = s.sel + 1
+        }
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('r', 0), ev) {
+        s.last_load_ns = 0
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('p', 0), ev) {
+        s.paused = !s.paused
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('q', 0), ev) {
+        return .Quit
+    }
+    if tui.matches_chord(tui.chord(ui.tokens.KEY_ESCAPE, 0), ev) {
+        return .Quit
+    }
+    .None
+}
+
+// ---------- entries (called from main.blood's `hud` dispatch) ----------
+
+/// Interactive mode: the real full-screen loop (Windows Terminal / tmux /
+/// Termux all work — pkg/tui needs only a VT terminal, no GPU stack). The
+/// tick makes the loop redraw ~4x/s; the file reload inside draw_live is
+/// additionally throttled to `reload_every_ms` and skipped while paused.
+pub fn run_interactive(path: str, psk: str, rules_text: str, reload_every_ms: u64) -> u8 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let config = tui.RunConfig { title: "artery hud", tick_ms: 250 }
+    let rt = tui.Runtime.new<Msg>(100, 32, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(16)
+    defer std.sync.Channel.release(inbox)
+    let st = initial_state(path, psk, rules_text, reload_every_ms)
+    let status = tui.run(
+        mut rt, mut st, config, wake, inbox,
+        { mut s, mut v => draw_live(mut s, mut v) },
+        { mut s, move msg => update(mut s, msg) },
+        { mut s, ev, _ => on_event(mut s, ev) },
+    )
+    if status == 0 { 0 } else { 1 }
+}
+
+/// Renders one frame of `tab` headlessly and returns its ANSI (screenshots +
+/// golden tests; the engine must be running with status_json_path set, or the
+/// frame renders the honest stale state).
+priv fn frame_ansi(st: State, tab: u64) -> str {
+    let app = tui.TestApp.new<Msg>(100, 32)
+    let mut_st = st
+    mut_st.tab = if tab > 3 { 3 } else { tab }
+    app.draw { mut v => draw(mut_st, mut v) }
+    app.ansi_str()
+}
+
+/// `artery hud --snapshot [0..3]`: prints one real frame of tab N to stdout.
+pub fn run_snapshot(path: str, psk: str, rules_text: str, tab: u64) -> u8 needs { std.sys.Fs, std.os.Libc } {
+    let mut_st = initial_state(path, psk, rules_text, 1000)
+    reload_state(mut mut_st)
+    let t = if tab > 3 { 3 } else { tab }
+    if t == 1 {
+        mut_st.sel = 1
+    }
+    let frame = frame_ansi(mut_st, t)
+    std.os.print(frame) catch { std.os.Errno { .. } => () }
+    std.os.print("\n") catch { std.os.Errno { .. } => () }
+    0
+}
+
+// ---------- tests ----------
+//
+// Pure mapping/format tests run in the VM gate; the TestApp frame tests
+// follow the repo's native-execution idiom (they execute in CI like the
+// scan.blood filesystem test; the VM refuses them as host effects).
+
+/// A PSK-shaped decoy (44 chars of base64-looking text). NEVER a real secret.
+priv fn fake_psk() -> str {
+    "cHJvdGVjdGlvbmZha2UtcG9zdHVyZS1ibGluZC1ib29r"
+}
+
+/// A snapshot shaped like the real engine output, with the fake PSK planted
+/// where a buggy writer could leak it (domain text + fingerprint field).
+priv fn leaky_snapshot() -> artery.status.StatusSnapshot {
+    let snap = artery.status.StatusSnapshot {}
+    snap.est = true
+    snap.mode = "failover"
+    snap.domain = "t.${fake_psk()}.example.com"
+    snap.uptime_s = 4360
+    snap.window = 32
+    snap.rates.up_bps = 214
+    snap.rates.down_bps = 1867
+    snap.psk_fingerprint = fake_psk()
+    snap.resolvers.push(artery.status.ResolverJson { addr: "8.8.8.8:53", rtt_ms: 38, rcode: 0, tunnel_ok: true, max_query: 0, alive: true })
+    snap.resolvers.push(artery.status.ResolverJson { addr: "9.9.9.9:53", rtt_ms: 0, rcode: 0, tunnel_ok: false, max_query: 0, alive: false })
+    snap.events.push(artery.status.EventJson { kind: "failover", at_ns: 42, age_s: 9 })
+    snap.listeners.push(artery.status.ListenerJson { kind: "socks5", addr: "127.0.0.1:1080" })
+    snap.listeners.push(artery.status.ListenerJson { kind: "dns", addr: "127.0.0.1:5353" })
+    let mut_s = Vec.new<u64>()
+    for i in 0..120 {
+        mut_s.push(900 + (i * 137) % 1500)
+    }
+    for i in 0..120 {
+        snap.samples.push(artery.status.SampleJson { up_bps: 100 + i, down_bps: mut_s.get(i) ?? 0 })
+    }
+    snap
+}
+
+priv fn rules_sample_text() -> str {
+    "{\"default\":\"direct\",\"rules\":[{\"kind\":\"domain-suffix\",\"value\":\"bank.example\",\"action\":\"direct\"},{\"kind\":\"ip-cidr\",\"value\":\"192.168.0.0/16\",\"action\":\"direct\"},{\"kind\":\"domain\",\"value\":\"speedtest.example\",\"action\":\"tunnel\"}]}"
+}
+
+test "hud state from snapshot maps and scrubs every field" {
+    let psk = fake_psk()
+    let st = state_from_snapshot(leaky_snapshot(), psk)
+    assert st.established
+    assert st.mode == "failover"
+    assert !st.domain.contains(psk)
+    assert st.domain.contains("[redacted]")
+    assert st.uptime == "1h 12m 40s"
+    assert st.window == 32
+    assert st.up_rate == 214
+    assert st.down_rate == 1867
+    assert st.samples.len() == 120
+    let first = st.samples.get(0) ?? 0
+    assert first == 900
+    assert st.resolvers.len() == 2
+    let r0 = st.resolvers.get(0) ?? dead_res()
+    assert r0.addr == "8.8.8.8:53"
+    assert r0.alive
+    let r1 = st.resolvers.get(1) ?? dead_res()
+    assert !r1.tunnel_ok
+    assert st.events.len() == 1
+    let e0 = st.events.get(0) ?? empty_ev()
+    assert e0.kind == "failover"
+    assert e0.age_s == 9
+    assert st.listeners.len() == 2
+    // The fingerprint is clipped to 8 chars even when a broken writer leaks a
+    // full secret into that field.
+    assert st.fingerprint.len() == 8
+    assert !st.stale
+}
+
+test "scrub redacts only full-psk occurrences" {
+    let psk = fake_psk()
+    assert scrub("clean value", psk) == "clean value"
+    assert scrub("t.${psk}.host", psk) == "t.[redacted].host"
+    // A short needle never engages (would mangle ordinary text).
+    assert scrub("t.${psk}.host", "abc") == "t.${psk}.host"
+}
+
+test "uptime and age formatting" {
+    assert uptime_str(0) == "0s"
+    assert uptime_str(59) == "59s"
+    assert uptime_str(65) == "1m 5s"
+    assert uptime_str(4360) == "1h 12m 40s"
+    assert age_str(45) == "45s"
+    assert age_str(125) == "2m"
+    assert age_str(3700) == "1h1m"
+}
+
+test "rules text becomes display rows" {
+    let pair = rules_rows_from_text(rules_sample_text())
+    assert pair.1 == "direct"
+    assert pair.0.len() == 3
+    let r0 = pair.0.get(0) ?? empty_rule()
+    assert r0.kind == "DOMAIN-SUFFIX"
+    assert r0.value == "bank.example"
+    assert r0.action == "direct"
+    let r1 = pair.0.get(1) ?? empty_rule()
+    assert r1.kind == "IP-CIDR"
+    // Garbage keeps tunnel-everything (mirrors the engine).
+    let bad = rules_rows_from_text("not json at all")
+    assert bad.0.len() == 0
+    assert bad.1 == "tunnel"
+}
+
+test "update handles tab switching, refresh and pause" {
+    let mut_st = initial_state("/status.json", "", "", 1000)
+    match update(mut mut_st, .Tab(2)) {
+        .Redraw => (),
+        _ => assert false,
+    }
+    assert mut_st.tab == 2
+    match update(mut mut_st, .Refresh) {
+        .Redraw => (),
+        _ => assert false,
+    }
+    // Refresh forces the next draw to reload immediately.
+    assert mut_st.last_load_ns == 0
+    match update(mut mut_st, .Pause) {
+        .Redraw => (),
+        _ => assert false,
+    }
+    assert mut_st.paused
+}
+
+test "sparkline and rate helpers agree with the engine's HUD math" {
+    assert rate_str(0) == "0B/s"
+    assert rate_str(1_000) == "1.0KB/s"
+    assert rate_str(1_500_000) == "1.5MB/s"
+    let ramp = [1u64, 2, 3, 4, 5, 6, 7, 8].to_vec()
+    assert sparkline(ramp).len() == 24
+}
+
+// ---- native-only frame tests (CI executes these; the VM refuses them) ----
+
+test "dashboard renders live status data on the default tab" {
+    let psk = fake_psk()
+    let st = state_from_snapshot(leaky_snapshot(), psk)
+    let frame = frame_ansi(st, 0)
+    assert frame.contains("ESTABLISHED")
+    assert frame.contains("TUNNEL")
+    assert frame.contains("EVENTS")
+    assert frame.contains("RESOLVER POOL")
+    assert frame.contains("8.8.8.8:53")
+    assert frame.contains("failover")
+    assert frame.contains("KB/s")
+    assert frame.contains("fp ")
+    assert frame.contains("█") || frame.contains("▁")
+}
+
+test "resolvers, rules and logs tabs render the real rows" {
+    let psk = fake_psk()
+    let mut_st = state_from_snapshot(leaky_snapshot(), psk)
+    let pair = rules_rows_from_text(rules_sample_text())
+    mut_st.rules = pair.0
+    mut_st.rules_default = pair.1
+    let f1 = frame_ansi(mut_st, 1)
+    assert f1.contains("RESOLVER HEALTH")
+    assert f1.contains("● dead")
+    assert f1.contains("> ")
+    let f2 = frame_ansi(mut_st, 2)
+    assert f2.contains("SPLIT TUNNEL")
+    assert f2.contains("192.168.0.0/16")
+    assert f2.contains("DIRECT")
+    assert f2.contains("socks5")
+    assert f2.contains("127.0.0.1:1080")
+    let f3 = frame_ansi(mut_st, 3)
+    assert f3.contains("EVENT LOG")
+    assert f3.contains("failover")
+}
+
+test "no full psk appears in any rendered tab" {
+    // GUI-1 acceptance (gui/ROADMAP-GUI.md): a snapshot that carries the PSK
+    // anywhere must still render without ever showing the full PSK.
+    let psk = fake_psk()
+    let mut_st = state_from_snapshot(leaky_snapshot(), psk)
+    let pair = rules_rows_from_text(rules_sample_text())
+    mut_st.rules = pair.0
+    mut_st.rules_default = pair.1
+    for tab in 0..4 {
+        let frame = frame_ansi(mut_st, tab)
+        assert !frame.contains(psk)
+    }
+}
+
+test "stale state renders honestly without a snapshot" {
+    let st = initial_state("/status.json", "", "", 1000)
+    let frame = frame_ansi(st, 0)
+    assert frame.contains("CONNECTING")
+    assert frame.contains("stale")
+}

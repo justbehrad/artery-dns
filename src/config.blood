@@ -89,6 +89,11 @@ pub struct ClientConfig {
     // resolver TCP fallback, TLS resolvers). Appended at the END so parallel
     // client/config branches merge textually.
     pub dial_timeout_ms: u64 = artery.dialq.DEFAULT_TIMEOUT_MS
+
+    // --- GUI-0 status contract (gui/STATUS-CONTRACT.md; appended so parallel
+    // --- config work merges textually). Opt-in: empty path = zero writes.
+    pub status_json_path: str = ""          // where the client writes status.json; "" = off
+    pub status_json_interval_ms: u64 = 1000 // write cadence when the path is set (100..600000)
 }
 
 /// `artery://` share links: the whole client bootstrap in one pasteable string.
@@ -470,6 +475,17 @@ pub fn validate_client(cfg: ClientConfig) -> Vec<str> {
     }
     if cfg.dial_timeout_ms < artery.dialq.MIN_TIMEOUT_MS || cfg.dial_timeout_ms > artery.dialq.MAX_TIMEOUT_MS {
         problems.push("dial_timeout_ms must be between ${artery.dialq.MIN_TIMEOUT_MS} and ${artery.dialq.MAX_TIMEOUT_MS} (got ${cfg.dial_timeout_ms})")
+    }
+
+    // --- GUI-0 status writer bounds (gui/STATUS-CONTRACT.md): fail loudly at
+    // --- startup, never at runtime; when off (""), the interval is inert.
+    if cfg.status_json_path.len() > 0 {
+        if cfg.status_json_interval_ms < 100 {
+            problems.push("status_json_interval_ms below 100 ms would hammer the disk; use >= 100")
+        }
+        if cfg.status_json_interval_ms > 600_000 {
+            problems.push("status_json_interval_ms above 600000 ms is almost certainly a typo")
+        }
     }
     problems
 }

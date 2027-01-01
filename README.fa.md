@@ -1,291 +1,347 @@
-<div align="center">
+# آرتری — تونل DNS پایدار و چند-ریزالور، نوشته‌شده با زبان Blood
 
-# آرتری (Artery)
+**آرتری نسخه ۲** ترافیک TCP را داخل کوئری‌های معمولی DNS جا می‌دهد، برای زمانی
+که تقریباً هیچ راه دیگری باز نیست. این ابزار برای بدترین شبکه‌ها ساخته شده:
+قطعی ملی، لیست‌سفید رزولورها، بازرسی عمیق بسته‌ها — لحظه‌هایی که تنها بسته‌هایی
+که از دستگاه شما بیرون می‌روند کوئری‌های DNS هستند و حتی آن‌ها هم فقط به
+چند رزولور محدود می‌رسند.
 
-**تونل DNS پایدار و چند-ریزالور — ترافیک شما را داخل کوئری‌های معمولی DNS
-حمل می‌کند، وقتی تقریباً هیچ راه دیگری باز نیست.**
-
-[![ci](https://github.com/justbehrad/artery-dns/actions/workflows/ci.yml/badge.svg)](https://github.com/justbehrad/artery-dns/actions/workflows/ci.yml)
-[![release](https://img.shields.io/github/v/release/justbehrad/artery-dns)](https://github.com/justbehrad/artery-dns/releases)
-[![license](https://img.shields.io/github/license/justbehrad/artery-dns)](LICENSE)
-![language](https://img.shields.io/badge/language-Blood%200.0.30-8b5cf6)
-
-[English](README.md) · **فارسی**
+زبان پیاده‌سازی [Blood](https://blood-lang.org) است — زبان سیستم‌های جدید با
+effects نوع‌دار، مالکیت خطی و AES شتاب‌دهی‌شده سخت‌افزاری — و خروجی یک باینری
+بومی کوچک است که به هیچ کتابخانه‌ای جز libc وابسته نیست.
 
 ```
-اپ‌ها ──► پراکسی SOCKS5 / HTTP ──► کلاینت artery ──► رزولورهای بازگشتی ──► NS اصلی ──► اینترنت
-                                        │        (UDP + TCP، چندمسیره)        (VPS شما)
-                                        └── failover / roundrobin / mirror / aggregate ──┘
+برنامه SOCKS5/HTTP ──► کلاینت آرتری ──► رزولورهای بازگشتی ──► NS اختصاصی شما ──► اینترنت
+                          │      (UDP+TCP، چند-مسیره)         (روی VPS)
+                          └── failover / roundrobin / mirror / aggregate ──┘
 ```
-
-*ساخته‌شده برای بدترین شبکه‌ها: قطعی ملی، لیست‌سفید رزولورها، بازرسی عمیق
-بسته‌ها — لحظه‌هایی که تنها بسته‌هایی که از دستگاه شما بیرون می‌روند کوئری‌های
-DNS هستند و حتی آن‌ها هم فقط به چند رزولور محدود می‌رسند.*
-
-</div>
 
 ---
 
-## اسکرین‌شات‌ها
+## نسخه ۲.۱ نسبت به نسخه ۲ چه چیزهایی اضافه می‌کند
 
-داشبورد تحویل‌شده — یک GUI ترمینالی تمام‌صفحه با `pkg/tui` خودِ زبان Blood
-(در Windows Terminal / tmux / Termux تعاملی است؛ حالت `--snapshot` همین فریم‌ها
-را بدون ترمینال رندر می‌کند):
+پروتکل v2 تغییری نکرده — کلاینت و سرور ۲.۰ و ۲.۱ با هم کار می‌کنند (حالا قالب
+سیمی با بردارهای آزمون بایت‌به‌بایت هم منجمد شده است). تمرکز ۲.۱ روی زنده‌ماندن
+در برابر انواع بیشتری از اختلال و کامل‌کردن روبیک محصول است:
 
-| داشبورد | رزولورها |
-|---|---|
-| ![داشبورد](gui/screenshots/tab0.png) | ![رزولورها](gui/screenshots/tab1.png) |
-| **قوانین** | **لاگ‌ها** |
-| ![قوانین](gui/screenshots/tab2.png) | ![لاگ‌ها](gui/screenshots/tab3.png) |
+- **حمل‌ونقل DoH و DoT** — ریزالورها را می‌توانید `https://host/path` (RFC 8484)
+  یا `tls://host:853` (RFC 7858) بدهید. وقتی DNS روی UDP و حتی TCP بلاک است ولی
+  HTTPS رد می‌شود، تونل داخل TLS عادی سوار می‌شود. این مسیر با ریزالورهای واقعی
+  به‌صورت زنده آزمایش شده؛ محدودیت‌های صادقانه‌اش در docs/DOH.md است.
+- **پروکسی HTTP واقعاً کار می‌کند + فوروارد HTTP ساده** — در نسخه ۲ شنوندهٔ
+  `http_listen` هرگز بایند نمی‌شد؛ حالا CONNECT و PAC و فوروارد GET/POST/HEAD
+  با URI مطلق پشتیبانی می‌شود.
+- **تونل‌کردن انتخابی** (`rules_file`) — قواعد DOMAIN-SUFFIX و IP-CIDR (v4/v6)
+  تعیین می‌کنند هر مقصد از تونل برود یا مستقیم.
+- **مترجم DNS از راه تونل** (`dns_listen`) — یک شنوندهٔ DNS محلی که
+  درخواست‌ها را داخل تونل جواب می‌دهد؛ برای برنامه‌هایی که تنظیمات پروکسی را
+  نادیده می‌گیرند.
+- **Pacing و استخر ریزالور هوشمند و تاریخچهٔ اسکن** (`pacing`، `history_file`،
+  `artery scan --save`).
+- **پدینگ EDNS0** (`edns_pad`)، keepalive باند کنترل، مقاوم‌سازی TXT فریب‌کار،
+  ویزارد `artery setup`، رابط فارسی (`--lang fa`)، HUD بهبودیافته.
+- **آزمون سرتاسری واقعی** — `tests/e2e/e2e.sh` کل تونل را محلی اجرا می‌کند و
+  چهار باگ جدی نسخه ۲ را پیدا کرد (از جمله کرش سرور در راه‌اندازی).
 
-## چرا آرتری وجود دارد
+## نسخه ۲ نسبت به نسخه ۱ چه چیزهایی اضافه می‌کند
 
-وقتی قطعی رخ می‌دهد، اول TLS می‌میرد، بعد QUIC و بعد VPNها — اما DNS بازگشتی
-به‌کارش ادامه می‌دهد چون شبکه بدون آن از کار می‌افتد. آرتری دقیقاً از همان
-شاهرگِ زنده عبور می‌کند: روی دستگاه شما لیستنر SOCKS5 و HTTP-CONNECT باز
-می‌کند و ترافیکشان را کوئری‌به‌کوئری از راه رزولورهای بازگشتی به یک
-nameserver اصلی که خودتان روی VPS کنترل می‌کنید می‌رساند — و از آنجا به
-اینترنت واقعی.
+نسخه ۱ یک هسته کاری بود؛ نسخه ۲ آن را «بقا-پذیر» و قابل‌استفاده می‌کند. شرح
+فنی کامل در [docs/PROTOCOL.md](docs/PROTOCOL.md) و [CHANGELOG.md](CHANGELOG.md):
 
-به [زبان Blood](https://blood-lang.org) نوشته شده — زبان سیستمی جدید با
-typed effects و مالکیت خطی: یک باینری استاتیک کوچک، بدون وابستگی runtime،
-AES با شتاب سخت‌افزاری، و کامپایلری که effects و مالکیت را *اثبات* می‌کند —
-دلیلی که پروژه‌ای با این رو‌به‌روییِ شبکه‌ی متخاصم، خط‌به‌خط قابل audit است.
-
-> **انتظارات صادقانه.** همهٔ تونل‌های DNS کندند — در دنیای واقعی چند کیلوبایت
-> تا چند ده کیلوبایت بر ثانیه به‌ازای هر رزولور، بسته به محدودیت‌های rate
-> رزولور. آرتری برای پیام‌رسان، DNS و مرور سبک وقتی همه‌چیز مرده است —
-> **نه برای ویدیو**. حملات *در-دسترس-نبودن* را خنثی می‌کند؛ ناشناسی نیست
-> (بخش [امنیت](docs/SECURITY.md)).
+- **بازسازی درستی (Correctness)** — در نسخه ۱ سه باگ مستقل باعث می‌شد آپلود
+  بعد از حدود ۳.۸ کیلوبایت قفل شود، بسته‌های دانلودِ گم‌شده هرگز بازیابی نشوند
+  و payload ها هنگام سرریز طول QNAME بی‌صدا نابود شوند. نسخه ۲ کل لایه انتقال
+  را بازسازی کرده: پردازش واقعی ACK، بازیابی مجدد بسته‌های دانلود، محاسبه دقیق
+  بودجه هر دامنه (اعتبارسنجی در شروع، بدون هیچ حذف بی‌صدا)، فضاهای توالی که
+  هرگز تصادم نمی‌کنند و EOF که واقعاً سوکت‌ها را می‌بندد.
+- **بقای سشن** — re-HELLO در watchdog با صف‌سازی مجدد بسته‌های در-پرواز (لرزش
+  رزولور دیگر کلاینت را از کار نمی‌اندازد)، re-HELLO ضمنی برای سشن‌های ناشناخته
+  (ری‌استارت سرور در یک رفت‌وبرگشت ترمیم می‌شود)، نشانه‌های ضد بازپخش (replay
+  watermark)، چند-کاربر با چند PSK، محدودیت نرخ هر منبع و فیلتر مقصد.
+- **ترنسپورت‌های شبکه خصمانه** — DNS-over-TCP/53 با fallback خودکار UDP→TCP
+  برای هر رزولور، تطبیق با TC (برش پاسخ)، مذاکره down_hint، عقب‌نشینی poll
+  در حالت idle با jitter و کنترل ازدحام AIMD که سرانجام `window` تنظیم‌شده
+  را رعایت می‌کند.
+- **کلیدهای پنهان‌کاری** — padding به اندازه توان‌دو (`pad_pow2`)، فشرده‌سازی
+  deflate اختیاری، شناسه کوئری تصادفی، تحلیل QNAME بی‌تفاوت به بزرگی/کوچکی
+  حروف (در برابر رزولورهایی که case را تصادفی می‌کنند مقاوم است).
+- **لایه محصول** — لینک اشتراک `artery://`، دستورهای `share` و `import` و
+  `check` و `update`، پراکسی HTTP-CONNECT به‌همراه فایل PAC کنار SOCKS5،
+  احراز هویت اختیاری SOCKS، نمایش زنده `--hud`، پریست‌ها
+  (`--preset stealth|balanced|fast|blackout|whitelist|public` — سه تای آخر،
+  وقتی خودتان ریزالور نداده باشید، بانک ۷۵۴تایی ریزالورهای ایرانی امبدشده
+  را پر می‌کنند)، پروفایل‌ها و داشبورد وضعیت رزولورها.
 
 ## امکانات
 
-| حوزه | چه چیزی می‌گیرید |
-|---|---|
-| **ترنسپورت‌ها** | UDP/53 با فال‌بک خودکار TCP/53 per-resolver، تطبیق TC، **DoH** (RFC 8484) و **DoT** (RFC 7858) روی TLS با AWS-LC، **SNI فریبندهٔ** opt-in (`tls_sni_override`)، پدینگ EDNS0، پدینگ توان-دو، فشرده‌سازی deflate |
-| **پایداری** | بازچینی per-stream، ACK انتخابی (base + ماسک ۶۴ بیتی)، کنترل ازدحام AIMD، retransmit سریع، re-HELLO نگهبان با requeue، re-HELLO ضمنی بعد از ری‌استارت سرور، dialهای غیرمسدود سمت سرور |
-| **استخر رزولور** | استراتژی‌های `failover` / `roundrobin` / `mirror` / `aggregate`، امتیاز سلامت و throughput هر رزولور، **بانک ۷۵۴تایی رزولورهای ایران** (پریست‌های `blackout`/`whitelist`/`public`)، `scan` راستی‌آزمایی‌شدهٔ end-to-end با بودجهٔ MTU هر رزولور |
-| **سطح محصول** | SOCKS5 (با auth اختیاری) + HTTP CONNECT + PAC تولیدی + فروان‌دهندهٔ DNS تونلی، split tunneling (`rules_file`)، لینک‌های اشتراک `artery://`، ویزارد `setup`، `share`/`import`/`check`/`update`، CLI ان/**فا** (`--lang fa`)، داشبورد TUI تمام‌صفحه |
-| **اعتماد** | AES-256-GCM + KDF با BLAKE2b به‌ازای هر جهت هر سشن، AEAD مقید به cid+seq، واترمارک ضد-replay + تازگی HELLO، چند-PSK با key id مشتق، rate limit per-source، فیلترهای خروجی allow/deny، وکتورهای interop بایت‌به‌بایت |
+- **اسکنر رزولور با تأیید سر-تا-سر** (`artery scan`): RTT هر رزولور، بررسی
+  forward شدن با rcode، یک probe رمز شده تونل که تازگی‌اش با echo همان
+  timestamp اثبات می‌شود (بدون اعتماد به ساعت)، و probe اندازه MTU با
+  جست‌وجوی دودویی که بودجه واقعی هر کوئری را می‌سنجد. `--csv` برای اسکریپت‌ها.
+- **استخر رزولور با چهار استراتژی**: `failover` (watchdog + جریمه + cooldown
+  که فقط رزولورهای واقعاً در-گیر را جریمه می‌کند)، `roundrobin`، `mirror`
+  (ارسال به K رزولور، اولین پاسخ می‌برد)، `aggregate` (پخش پنجره بین
+  رزولورها برای توان بیشتر).
+- **انتقال قابل‌اعتماد روی DNS**: بازچینی per-stream، ACK انتخابی (base +
+  ماسک ۶۴ بیتی)، کنترل ازدحام AIMD، ارسال مجدد سریع با ۳ ACK تکراری و
+  backpressure در هر دو جهت.
+- **فرمت سیمی فشرده**: هدر DATA ده‌بایتی در آپلینک، ciphertext خام در TXT
+  پاسخ با نام پاسخِ اشاره‌گر-فشرده.
+- **رمزنگاری مدرن**: AES-256-GCM (شتاب سخت‌افزاری)، کلیدهای دو-جهته از یک
+  PSK سی‌ودو-بایتی + cid تصادفی پنج‌بایتی (KDF با BLAKE2b متصل به نسخه
+  پروتکل)، AAD متصل به cid و seq و HELLO مهر-زمانی ضد بازپخش.
+- **پراکسی SOCKS5 محلی** (احراز هویت اختیاری) **به‌علاوه پراکسی HTTP CONNECT
+  با فایل PAC** — هر مرورگر یا ابزاری را به آن وصل کنید.
+- **حالت upstream مستقیم** — سرور همان مقصدی را شماره‌گیری می‌کند که برنامه
+  خواسته (IPv4/IPv6/دامنه؛ تحلیل DNS سمت سرور، بدون نشتی)، به‌علاوه حالت
+  `tcp:host:port` ثابت و لیست‌های اجازه/مسدودسازی مقصد.
+- **باینری بومی کوچک** برای لینوکس / مک / ویندوز / اندروید(Termux) — از طریق
+  Release های CI.
 
-تازه‌های موج فعلی (PR #1): e2e زنده در CI، کورپوس fuzz پارسرها (۲۲۰۰+ ورودی
-متخاصم در هر اجرا، هیچ‌کدام نباید trap کند)، وکتورهای wire گسترش‌یافته،
-خانوادهٔ SNI override، رسپی endpoint پشت CDN (`examples/cdn/worker.js`) و
-dialهای بالادستی غیرمسدود سمت سرور. فهرست کامل: [CHANGELOG.md](CHANGELOG.md).
+> **انتظار واقع‌بینانه.** همه تونل‌های DNS کند هستند — در دنیای واقعی چند
+> کیلوبایت تا چند ده کیلوبایت بر ثانیه برای هر رزولور، بسته به محدودیت نرخ
+> رزولورها. آرتری برای پیام‌رسانی، DNS و وب‌گردی سبک در زمانی است که همه‌چیز
+> مرده است — نه برای ویدیو.
 
-## نصب
+## رابط کاربری گرافیکی برای ویندوز و اندروید
 
-| پلتفرم | روش |
-|---|---|
-| لینوکس / مک / ویندوز (x86_64) | باینری + `SHA256SUMS` از [Releases](https://github.com/justbehrad/artery-dns/releases) |
-| اندروید (Termux) | داخل Termux (نسخهٔ F-Droid): `sh scripts/install-termux.sh` |
-| سرور VPS | `sudo sh scripts/install-server.sh` (بررسی checksum با fail-closed، idempotent، `--unattended`/`--dry-run`) یا `docker compose up -d` |
-| از سورس | شروع سریع پایین (ابزار Blood + Clang 16+ لازم است) |
+آرتری یک داشبورد واقعی و قابل‌اجرا دارد که با ابزار UI ترمینالی خودِ زبان Blood
+(`pkg/tui`) ساخته شده — همان زبان موتور، بدون وابستگی GPU/C؛ در Windows
+Terminal و tmux و Termux اندروید اجرا می‌شود:
 
-رسپی‌های دامنه/VPS/مانیتورینگ رایگان: [docs/FREE-INFRA.md](docs/FREE-INFRA.md).
+![پروتوتایپ HUD — تب داشبورد](gui/screenshots/tab0.png)
+
+```sh
+cd gui/prototype && blood check && blood test && blood run   # داشبورد تعاملی
+blood run -- --snapshot 0        # رندر بدون ترمینال (همان روش ساخت اسکرین‌شات‌ها)
+```
+
+چهار تب با کنترل کیبورد — داشبورد (تانل + حلقه ۱۲۰ ثانیه‌ای throughput +
+رویدادها)، سلامت رزولورها (به شکل خروجی `scan --save`)، قوانین split-tunnel و
+دنبالهٔ لاگ — فعلاً با دادهٔ دمو که دقیقاً به شکل مسیر HUD موتور مدل‌سازی شده،
+تا زمان رسیدن قرارداد وضعیت. برنامهٔ کامل پلتفرم‌ها (قرارداد status.json →
+ساب‌کامند `artery hud` → تری ویندوز با Tauri → APK اندروید با VPNService +
+tun2socks، به‌علاوهٔ پایلوت بومی `pkg/ui`) در
+**[gui/ROADMAP-GUI.fa.md](gui/ROADMAP-GUI.fa.md)** (English:
+[gui/ROADMAP-GUI.md](gui/ROADMAP-GUI.md)) است؛ آموزش گام‌به‌گام فارسی با
+اسکرین‌شات‌ها: **[gui/TUTORIAL-GUI.fa.md](gui/TUTORIAL-GUI.fa.md)**.
 
 ## شروع سریع
 
-### ۰ · Build
+### ۰. ساخت (یا گرفتن باینری Release)
 
 ```sh
+# نصب تول‌چین Blood (لینوکس x86_64 / arm64، مک arm64)
 curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
+
 git clone https://github.com/justbehrad/artery-dns && cd artery-dns
-blood check && blood test          # کل تست‌ها باید سبز شود
+blood check && blood test          # بیش از ۸۰ تست باید پاس شود
 blood build -o artery
 ```
 
-### ۱ · یک کلید مشترک
+به Clang 16+ نیاز است (`sudo apt install clang lld` روی دبیان/اوبونتو).
+باینری‌های Release به‌همراه SHA256SUMS در بخش Releases گیت‌هاب قرار می‌گیرند
+(دیگر هیچ باینری داخل مخزن ذخیره نمی‌شود).
+
+برای VPS، اسکریپت `scripts/install-server.sh` مراحل ۱ تا ۳ را خودکار می‌کند
+(تأیید شکست-بستهٔ چک‌سام، اجرای مجدد بی‌خطر، `--unattended`/`--version`/
+`--dry-run` — قرارداد کامل در [docs/DEPLOY.fa.md](docs/DEPLOY.fa.md))؛
+Dockerfile هم در مخزن هست (`docker compose up -d`). دستور‌العمل‌های زیرساخت
+رایگان (دامنه، VPS، مانیتورینگ): [docs/FREE-INFRA.md](docs/FREE-INFRA.md). نمی‌خواهید فایل‌های
+تنظیمات را دستی بسازید؟ `artery setup` چند پرسش می‌پرسد (یا با `--yes` از
+پرچم‌ها می‌گیرد)، فایل‌های `server.json` و `client.json` را می‌نویسد و رکوردهای
+DNS، واحد systemd و گام‌های بعدی را چاپ می‌کند. همهٔ پیام‌های خط فرمان دو زبانه‌اند:
+با `--lang fa` (یا `"lang": "fa"` در client.json) فارسی می‌شوند.
+
+### ۱. ساخت کلید مشترک (یک راز برای همه‌چیز)
 
 ```sh
 ./artery keygen
 # psk: TG+eElxbE17DQVuM1+eHxxoQQW11jKKY80X7s3IRYa0
 ```
 
-### ۲ · سرور (VPS با زیردامنهٔ delegate‌شده)
+### ۲. سرور (روی VPS با زیردامنه delegate شده)
 
-یک رکورد `A` به سرور و یک رکورد `NS` که `t.yourdomain.com` را به آن delegate
-کند، بعد:
+یک زیردامنه را به سرور خود اشاره دهید: رکورد `A` برای `ns.yourdomain.com` و
+رکورد `NS` که `t.yourdomain.com` را به آن delegate کند. سپس:
 
 ```sh
 sudo ./artery server --domain t.yourdomain.com --psk <PSK> --listen 0.0.0.0:53
+# ترنسپورت دوم اختیاری: --listen-tcp 0.0.0.0:5353
 ```
 
-راهنمای کامل (چند-PSK، systemd، endpoint پشت CDN، داکر):
-[docs/DEPLOY.fa.md](docs/DEPLOY.fa.md).
+یا با فایل تنظیمات (نمونه کامل با توضیحات در
+[`examples/server.json`](examples/server.json)):
+`sudo ./artery server --config server.json`. راهنمای کامل شامل رکوردهای DNS،
+چند-کاربر با PSK و systemd در [docs/DEPLOY.fa.md](docs/DEPLOY.fa.md).
 
-### ۳ · کلاینت
+### ۳. کلاینت
 
 ```sh
 ./artery client \
   --domain t.yourdomain.com --psk <PSK> \
   --resolvers 1.1.1.1,8.8.8.8,9.9.9.9,tcp://9.9.9.9:53 \
-  --socks 127.0.0.1:1080 --hud
+  --socks 127.0.0.1:1080
 ```
 
-کلاینت همه‌چیز را موقع استارت اعتبارسنجی می‌کند — اگر `query_payload` در
-بودجهٔ QNAME دامنهٔ شما جا نشود، به‌جای یک تونل مرده، دقیقاً **حداکثر مجاز**
-را می‌گوید.
+کلاینت همه‌چیز را در شروع اعتبارسنجی می‌کند — اگر `query_payload` در بودجه
+QNAME دامنه جا نشود، دقیقاً بیشینه مجاز را به شما می‌گوید به‌جای یک تونل مرده
+(آخرین کاری که نسخه ۱ انجام می‌داد).
 
-### ۴ · قبل از اعتماد به یک لیست، اسکن بگیرید
+### ۴. اول رزولورها را اسکن کنید (قبل از اعتماد به هر لیستی)
 
 ```sh
 ./artery scan --domain t.yourdomain.com --psk <PSK> \
-  --resolver-file resolvers.txt --timeout 2000 --save resolvers.json
+  --resolver-file resolvers.txt --timeout 2000
 ```
 
 ```
 resolver                     rtt   rcode  tunnel  max_query
-1.1.1.1:53                    42    3      yes     117
-8.8.8.8:53                    38    3      yes     117
+1.1.1.1:53                   42    3      yes     117
+8.8.8.8:53                   38    3      yes     117
 ```
 
-`tunnel=yes` یعنی مسیر تونل رمز از طریق آن رزولور به‌صورت end-to-end
-راستی‌آزمایی شده (تازگی با echo مُهر زمان — ضد-replay). `--save` بذر سلامت
-استخر می‌شود (`history_file`).
+`tunnel=yes` یعنی *مسیر رمز شده تونل* از میان آن رزولور سر-تا-سر تأیید شده
+(اثبات تازگی با echo زمان — مقاوم به بازپخش). مقدار `query_payload` را برابر
+یا کوچک‌تر از کوچک‌ترین `max_query` بگذارید. `--csv` برای اسکریپت‌ها؛
+`artery check` همان probe ها را به‌صورت خودآزمایی پاس/شکست اجرا می‌کند.
 
-### ۵ · استفاده
+### ۵. استفاده
 
 ```sh
 curl --socks5-hostname 127.0.0.1:1080 https://example.com
 ```
 
-پروکسی مرورگر/سیستم را روی `socks5://127.0.0.1:1080` بگذارید (یا پراکسی HTTP
-+ `/pac` اگر `http_listen` روشن است). داشبورد TUI با `blood run` داخل
-[`gui/prototype`](gui/) باز می‌شود — یا `--hud` برای خط وضعیت تک‌خطی در
-اسکریپت‌ها.
+فایرفاکس یا Proxy سیستم را روی `socks5://127.0.0.1:1080` بگذارید (یا پراکسی
+HTTP / فایل PAC اگر `http_listen` را روشن کرده‌اید). `--hud` وضعیت زنده
+رزولورها را نشان می‌دهد. برای اندروید با هر برنامه VPN پشتیبان SOCKS جفت
+کنید (در docs/DEPLOY.fa.md دقیق‌تر نوشته شده).
 
-### اندروید (Termux)
+### شروع سریع اندروید (Termux)
 
 ```sh
-sh scripts/install-termux.sh
+# داخل Termux (نسخهٔ F-Droid)، پس از pkg update && pkg upgrade:
+sh scripts/install-termux.sh          # وابستگی‌ها + تول‌چین + ساخت + تست
 cd ~/artery-dns && ./artery client --config client.json --hud
 ```
 
-با هر اپ VPN دارای SOCKS جفت کنید؛ باتری Termux را **Unrestricted** کنید و از
-`termux-wake-lock` استفاده کنید.
+برنامه‌های اندروید را به لیسنرهای محلی وصل کنید: SOCKS5 روی `127.0.0.1:1080`
+(SocksDroid / Every Proxy / ورودی SOCKS در v2rayNG) یا پراکسی HTTP روی
+`127.0.0.1:8080`. Termux را در تنظیمات باتری روی **Unrestricted** بگذارید و از
+`termux-wake-lock` استفاده کنید. شرح کامل: [docs/DEPLOY.fa.md](docs/DEPLOY.fa.md)؛
+راهنمای گام‌به‌گام فارسی: [docs/GUIDE-FA.md](docs/GUIDE-FA.md).
 
-### اشتراک کانفیگ با یک دوست — `artery://`
+### اشتراک‌گذاری با دوستان
 
 ```sh
-./artery share --config client.json          # artery://<base64url(json)>
-./artery share --config client.json --qr     # + دستورالعمل رندرِ «آفلاین»
-./artery import --link "artery://…" --out client.json
+./artery share --config client.json     # خروجی: artery://<base64url>
+./artery share --config client.json --qr  # لینک + مراحل ساخت QR محلی
+# دوست شما اجرا می‌کند:
+./artery import --link artery://... --out client.json   # با --out - روی stdout
 ```
 
-لینک کل بوت‌استرپ است — `domain`، `psk`، `resolvers`، `mode` و اختیاری‌های
-`note` و `tls_sni_override` — یعنی JSON کوچکی که base64url شده تا در اپ‌های
-چت دست‌نخورده بماند.
-
-> ⚠️ **هرگز** لینک `artery://` را در مولد QR وب یا هر وب‌سایتی وارد نکنید —
-> لینک شامل PSK شماست. `--qr` راه امن را چاپ می‌کند: `qrencode -t ANSIUTF8`
-> به‌صورت محلی. آرتری عمداً کدگذار QR ندارد.
-
-## رابط کاربری (GUI)
-
-داشبورد بالا یک پکیج جدا از Blood است ([`gui/prototype`](gui/prototype/)) —
-بدون هیچ اثری روی موتور. برنامهٔ کامل پلتفرم‌ها (قرارداد وضعیت → ساب‌کامند
-`artery hud` → تری ویندوز با Tauri → APK اندروید با VPNService + tun2socks و
-پایلوت `pkg/ui`) و سند کامل تحویل کار در مسیر GUI:
-
-| سند | چیست |
-|---|---|
-| [`gui/SPEC-GUI.md`](gui/SPEC-GUI.md) | **سند تحویل** — قراردادهای داده (`artery://`، `status.json`)، همهٔ صفحه‌ها، معیار پذیرش |
-| [`gui/ROADMAP-GUI.fa.md`](gui/ROADMAP-GUI.fa.md) · [English](gui/ROADMAP-GUI.md) | مایل‌استون‌های GUI-0…GUI-8 برای ویندوز و اندروید |
-| [`gui/TUTORIAL-GUI.fa.md`](gui/TUTORIAL-GUI.fa.md) | آموزش فارسی: نصب، build، اجرا، معماری |
+**هرگز** لینک `artery://` را در سایت‌های سازندهٔ QR یا هر وب‌سایتی وارد نکنید —
+لینک حاوی PSK است و سایت، کلید تونل‌تان را می‌بیند. `--qr` راه درست را چاپ
+می‌کند: ساخت محلی با ابزار آفلاین، مثل
+`qrencode -t ANSIUTF8 "$(artery share --config client.json)"`. آرتری عمداً
+کدساز QR ندارد: یک کدساز دست‌سازِ راستی‌آزمایی‌نشده می‌تواند در قطعی اینترنت،
+تنظیماتِ اسکن‌شده را بی‌صدا خراب کند.
 
 ## تنظیمات
 
-همه‌چیز JSON + override های CLI است؛ فایل‌های نمونه با توضیح در
-[`examples/`](examples/). پرکاربردترین کلیدها:
+همه‌چیز JSON + پرچم CLI است. نمونه‌های با توضیح در [`examples/`](examples/).
+کلیدهای مهم نسخه ۲:
 
 | کلید | پیش‌فرض | معنی |
 |---|---|---|
-| `socks_listen` / `http_listen` | `127.0.0.1:1080` / خاموش | پراکسی‌های محلی (HTTP همچنین `/pac` را سرو می‌کند) |
-| `domain` / `psk` / `psks` | – | زیردامنهٔ تونل + کلید(های) مشترک |
-| `resolvers` | – | ورودی‌های `ip`، `ip:port`، `udp://`، `tcp://`، `tls://`، `https://` |
+| `socks_listen` / `http_listen` | `127.0.0.1:1080` / خاموش | پراکسی‌های محلی (HTTP مسیر `/pac` را هم سرو می‌کند) |
+| `domain` | – | زیردامنه delegate شده تونل |
+| `psk` / `psks` | – | یک کلید / لیست کلید چند-کاربر با نام (سرور) |
+| `resolvers` | – | `ip`، `ip:port`، `udp://…`، `tcp://…` |
 | `mode` | `failover` | `failover` / `roundrobin` / `mirror` / `aggregate` |
-| `query_payload` / `down_payload` | `110` / `1100` | بودجهٔ هر کوئری (اعتبارسنجی دقیق) |
-| `rules_file` | خالی | قوانین split-tunnel (DOMAIN-SUFFIX / IP-CIDR → direct\|tunnel) |
-| `dns_listen` / `dns_forward` | خاموش / `1.1.1.1:53` | DNS محلی از طریق تونل |
-| `pacing` / `pad_pow2` / `edns_pad` | روشن / روشن / خاموش | شکل‌دهی مخفی‌کاری |
-| `dial_timeout_ms` | `4000` | مهلت dial غیرمسدود (سرور) |
-| `tls_sni_override` | خالی | SNI فریبنده برای رزولورهای `tls://`/`https://` (opt-in) |
-| `max_qps_per_src` | `20` | توکن‌باکت per-source (سرور) |
-| `lang` | `en` | زبان پیام‌ها: `en` / `fa` |
+| `query_payload` | `110` | بایت‌های plaintext هر کوئری (در برابر بودجه دامنه اعتبارسنجی می‌شود) |
+| `down_payload` / `edns_size` | `1100` / `1232` | بودجه پاسخ (سرور `down_hint` کلاینت را رعایت می‌کند) |
+| `window` / `initial_window` | `32` / `4` | سقف کنترل ازدحام / کف slow-start |
+| `rto_min_ms` / `rto_max_ms` | `300` / `3000` | کران‌های زمان انتظار بازیابی |
+| `pad_pow2` / `compress` | `true` / `false` | شکل‌دهی اندازه / فشرده‌سازی payload |
+| `poll_ms` / `idle_poll_ms` / `idle_backoff_max_ms` | `100`/`2000`/`60000` | ریتم poll با عقب‌نشینی idle |
+| `timeout_ms` | `900` | watchdog: سکوت → failover، ۳ دور سکوت → re-HELLO |
+| `max_qps_per_src` | `20` | سطل توکن هر منبع (سرور، پیش از رمزگشایی) |
+| `allow_targets` / `blocked_targets` | خالی | فیلتر مقصد سرور (پسوند دامنه) |
+| `scan_interval_ms` | `0` | اسکن مجدد پس‌زمینه‌ای استخر رزولور |
+| `socks_user` / `socks_pass` | خالی | احراز هویت اختیاری SOCKS5 |
+| `lang` | `en` | زبان پیام‌های خط فرمان: `en` / `fa` (فارسی) |
+| `log_level` / `hud` | `info` / `false` | quiet/error/info/debug / خط وضعیت زنده |
 
-تنظیمات کامل با توضیح: [`examples/client.json`](examples/client.json) ·
-قالب wire: [docs/PROTOCOL.md](docs/PROTOCOL.md).
+## چطور زنده می‌ماند (یادداشت‌های طراحی)
 
-## چطور زنده می‌ماند
+- **مرگ یک رزولور هرگز تونل را نمی‌کشد.** ردیابی per-resolver باعث می‌شود
+  جریمه‌ها فقط به رزولورهایی بخورد که واقعاً استفاده شده‌اند؛ watchdog با
+  jitter بعد از سکوت re-HELLO می‌فرستد (بسته‌های آپلینکِ بی-ACK دوباره صف
+  می‌شوند تا استریم‌ها زنده بمانند) و استخر هرگز به «هیچ‌جا نفرست» تنزل نمی‌کند.
+- **ری‌استارت سرور خودش را ترمیم می‌کند.** دیتاگرامِ سشن-ناشناخته‌ای که رمزگشایی
+  می‌شود سشن را بازسازی می‌کند و در همان رفت‌وبرگشت HELLO_ACK می‌دهد.
+- **محدودیت نرخ رزولورها رعایت می‌شود، نه جنگیده.** پنجره AIMD، عقب‌نشینی poll
+  و سطل توکن نرخ کوئری را مهار می‌کنند؛ `roundrobin`/`aggregate` آن را پخش
+  می‌کنند.
+- **برش پاسخ (TC) یک سیگنال است، نه یک ازدست‌رفتن.** پاسخ TC رزولور را جریمه و
+  down_hint را نصف می‌کند به‌جای گیر کردن.
+- **بازپخش مهار می‌شود.** تازگی HELLO + نشانه per-(key_id, cid) + AAD متصل به
+  seq؛ یک HELLO ضبط‌شده بعد از ۱۲۰ ثانیه یا یک HELLO جدیدتر بی‌ارزش است.
+- **پاسخ جعلی رد می‌شود.** هر دیتاگرام با AES-256-GCM و AAD متصل به cid و seq
+  باز می‌شود؛ رزولور ربوده‌شده تگ را رد می‌کند و سرور به آن NXDOMAIN می‌دهد.
 
-- **مرگ یک رزولور تونل را نمی‌کشد** — ردیابی per-resolver، re-HELLO نگهبان با
-  requeue، و استخر هیچ‌وقت به «ارسال به هیچ‌جا» منحل نمی‌شود.
-- **ری‌استارت سرور خودش را ترمیم می‌کند** — دیتاگرام سشن-ناشناخته سشن را
-  بازسازی و HELLO_ACK را در یک رفت‌وبرگشت جواب می‌دهد.
-- **محدودیت‌های rate رعایت می‌شوند، نه جنگیدن با آن‌ها** — پنجرهٔ AIMD،
-  backoff پول، توکن‌باکت‌ها؛ `roundrobin`/`aggregate` بار را پخش می‌کنند.
-- **TC یک سیگنال است، نه یک ازدست‌رفتن** — جواب TC رزولور را استریک و hint
-  downlink را نصف می‌کند به‌جای گیرکردن.
-- **Replay محدود است؛ جواب جعلی روی تگ AEAD می‌میرد** — رزولور ربوده‌شده
-  NXDOMAIN می‌گیرد، هرگز crash نه.
-
-یادداشت‌های طراحی: [docs/PROTOCOL.md](docs/PROTOCOL.md) · مقایسه با ابزارهای
-الهام‌بخش: [docs/COMPARISON.md](docs/COMPARISON.md) · رفع رایج‌ترین خرابی‌ها:
-[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+جزئیات پروتکل: [docs/PROTOCOL.md](docs/PROTOCOL.md).
+مقایسه با ابزارهای الهام‌بخش: [docs/COMPARISON.md](docs/COMPARISON.md).
+رفع اشکال رایج: [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 
 ## چیدمان مخزن
 
 ```
-main.blood            CLI: keygen / server / client / scan / check / share / import / setup / update
-src/                  موتور: wire، cryptoutil، sess (ARQ)، balancer، ترنسپورت‌ها، پراکسی‌ها، scan، config، i18n، hud، dialq
-gui/                  مسیر GUI: سند ساخت، نقشهٔ راه (en+fa)، پروتوتایپ داشبورد pkg/tui، اسکرین‌شات‌ها، آموزش
+main.blood            رابط خط فرمان: keygen / setup / server / client / scan / check / share / import / update
+src/b32.blood         base32 و کمکی‌های label دی‌ان‌اس
+src/dnsmsg.blood      کدک سیمی DNS (TXT + EDNS0، اشاره‌گرها، TC، بودجه دقیق)
+src/wire.blood        فرمت بسته‌های تونل (نسخه ۲)
+src/cryptoutil.blood  PSK → key_id و کلیدهای دو-جهته، پاکت AEAD (نسخه ۲)
+src/sess.blood        ARQ: پنجره‌ها، SACK، AIMD، RTO، بازچینی، pad/compress
+src/balancer.blood    سلامت رزولور + استراتژی‌های failover/rr/mirror/aggregate
+src/dnstransport.blood  ترنسپورت‌های UDP/TCP با fallback خودکار
+src/socks5.blood      دست‌دهی SOCKS5 (+ احراز هویت)، هدر مقصد فشرده
+src/httpproxy.blood   HTTP CONNECT + PAC برای لیسنر HTTP اختیاری
+src/client.blood      حلقه رویداد کلاینت (پراکسی‌ها + pump + استخر + HUD)
+src/server.blood      حلقه رویداد سرور (UDP+TCP :53، سشن‌ها، upstream)
+src/scan.blood        اسکنر رزولور (plain / e2e / جست‌وجوی دودویی MTU)
+src/config.blood      ساختار تنظیمات، ریاضی بودجه دقیق، اعتبارسنجی، لینک اشتراک
+src/setup.blood       ویزارد `artery setup` (سازندهٔ برنامهٔ خلص + پوستهٔ نازک)
+src/i18n.blood        جدول رشته‌های en/fa خط فرمان (`--lang`)
+src/log.blood         کمکی‌های لاگ سطح‌بندی‌شده
+gui/                  مسیر GUI: نقشهٔ راه (en+fa)، پروتوتایپ داشبورد pkg/tui، اسکرین‌شات‌ها، آموزش
 audit/                گذرهای مستقل audit (یافته‌های N گذر دوم)
-docs/                 deploy، protocol، security، troubleshooting، برنامهٔ پلتفرم‌ها، راهنماهای فارسی
-tests/e2e/            هارنس end-to-end با پایپ‌لاین واقعی (در CI اجرا می‌شود)
-scripts/              install-server.sh، install-termux.sh، doh_smoke.blood
-examples/             کانفیگ‌های نمونه + رسپی CDN worker
 ```
 
-## نقشهٔ مستندات
+## بازبینی‌ها و audit
 
-| سند | کاربرد |
-|---|---|
-| [docs/DEPLOY.fa.md](docs/DEPLOY.fa.md) · [English](docs/DEPLOY.md) | راهنمای سرور + کلاینت |
-| [docs/GUIDE-FA.md](docs/GUIDE-FA.md) | راهنمای گام‌به‌گام فارسی برای کاربر عادی |
-| [docs/PROTOCOL.md](docs/PROTOCOL.md) | قالب wire + وکتورهای interop |
-| [docs/HYBRID-TRANSPORTS.md](docs/HYBRID-TRANSPORTS.md) | خانوادهٔ SNI، CDN fronting، چک‌لیست پذیرش |
-| [docs/DOH.md](docs/DOH.md) | اثرانگشت DoH/DoT، محدودیت‌های صادقانه |
-| [docs/SECURITY.md](docs/SECURITY.md) | مدل تهدید، مدیریت اسرار |
-| [docs/PLAN-WINDOWS.md](docs/PLAN-WINDOWS.md) / [docs/PLAN-ANDROID.md](docs/PLAN-ANDROID.md) | پکیج‌های کار پلتفرم‌ها |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | نقشهٔ راه موتور (trackهای C/D/E) |
-| [docs/AUDIT.md](docs/AUDIT.md) + [audit/](audit/) | auditها (رفع‌شدهٔ A-xx، بازِ O-xx، گذر دوم N-xx) |
-| [CHANGELOG.md](CHANGELOG.md) | یادداشت‌های انتشار |
-| [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) | حلقهٔ ابزار، سیاست lint، چک‌لیست PR |
-
-## Auditها
-
-آرتری به‌صورت گذرِ گذر audit می‌شود و هر فیکس با تست رگرسیون می‌آید:
-
-- [`docs/AUDIT.md`](docs/AUDIT.md) — گذر اول (v2.1.0): رفع‌شده‌های A-01…A-13 و
-  بازِ O-01…O-13.
+- [`docs/AUDIT.md`](docs/AUDIT.md) — audit نسخهٔ ۲.۱.۰: یافته‌های رفع‌شدهٔ
+  A-01…A-13 و موارد باز O-01…O-13 با اشاره‌گر دقیق خط.
 - [`audit/AUDIT-SECOND-PASS-2027-01-02.md`](audit/AUDIT-SECOND-PASS-2027-01-02.md)
-  — گذر دوم مستقل: چهار مورد O را دوباره تأیید و ۲۵ یافتهٔ جدید (N-01…N-25) با
-  ترتیب پیشنهادی رفع اضافه کرد. O-01/O-07/O-08 همان‌موج رفع شدند (PR #1)؛ قبل
-  از فیکس هر N-item، هم‌پوشانی را چک کنید.
-- استک رمز (std.crypto با AES-256-GCM + BLAKE2b و TLS با AWS-LC) کیفیتی در
-  حد کتابخانه دارد اما **unaudited** است — [docs/SECURITY.md](docs/SECURITY.md).
+  — گذر دوم مستقل روی `27672d8`: چهار یافتهٔ باز (O-01، O-02، O-07، O-08) را
+  با سند خط دوباره تأیید می‌کند و ۲۵ یافتهٔ جدید (N-01…N-25 — کلید rate-limit،
+  گیت‌شدن سقف سشن‌ها، SSRF لوکال‌هاست IPv6، مرده‌بودن احراز هویت SOCKS5،
+  خانوادهٔ کرش utf8_boundary، حالت‌های مرزی DoH و…) با شدت، فیکس پیشنهادی و
+  ترتیب پیشنهادی رفع می‌دهد. خلاصهٔ فارسی بالای فایل است. فقط بازبینی — هیچ
+  کدی دست نخورده.
 
-## مشارکت
+## مدل تهدید و محدودیت‌ها
 
-[docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) و [`AGENTS.md`](AGENTS.md) را
-بخوانید: در هر PR «`blood check && blood lint && blood test --engine vm`»
-سبز، یک تست رگرسیون برای هر فیکس، تغییرات wire همیشه همراه PROTOCOL.md در
-همان کامیت، و هشدارهای lint بلاکر ریلیز هستند. کار GUI از
-[`gui/SPEC-GUI.md`](gui/SPEC-GUI.md) شروع می‌شود.
+آرتری حملات *در-دسترس-نبودن* را خنثی می‌کند (قطعی‌ها، سیاه‌شدن رزولورها). این
+ابزار «ناشناسی» نیست: VPS شما ترافیک شما را می‌بیند و فراداده تونل DNS
+(اندازه کوئری‌ها، زمان‌بندی) قابل مشاهده است — کلیدهای padding و pacing این
+سطح را کوچک می‌کنند، نه حذف. رمزنگاری، std.crypto است (AES-256-GCM + BLAKE2b)
+— مثل بقیه Blood پیش-۱.۰ ممیزی‌نشده. برای دسترسی استفاده کنید، نه برای
+پنهان‌شدن. بیشتر در [docs/SECURITY.md](docs/SECURITY.md).
 
 ## مجوز
 
 MIT — [LICENSE](LICENSE). مسئولانه و مطابق قوانین محلی خود استفاده کنید؛ این
-ابزاری است برای رسیدن به اینترنتِ باز وقتی باز بودنش گرفته شده.
+ابزاری برای رسیدن به اینترنت آزاد است وقتی آن را از شما گرفته‌اند.
