@@ -4,6 +4,13 @@
 
 **A resilient multi-resolver DNS tunnel, written in [Blood](https://blood-lang.org).**
 
+[![ci](https://github.com/justbehrad/artery-dns/actions/workflows/ci.yml/badge.svg)](https://github.com/justbehrad/artery-dns/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/justbehrad/artery-dns)](https://github.com/justbehrad/artery-dns/releases)
+[![license](https://img.shields.io/github/license/justbehrad/artery-dns)](LICENSE)
+![language](https://img.shields.io/badge/language-Blood%200.0.30-8b5cf6)
+
+**English** · [فارسی](README.fa.md)
+
 When almost nothing gets through — national blackouts, resolver whitelisting,
 deep packet inspection — the only packets still leaving your machine are DNS
 queries. artery carries your traffic inside them, rides any resolver that
@@ -13,7 +20,7 @@ still forwards, and fails over in seconds when one dies.
 byte-exact interop vectors that freeze the wire protocol, and a real
 end-to-end harness in CI.
 
-[Install](#install) · [Quick start](#quick-start) · [The GUI](#the-gui-shaharg-on-your-screen) · [How it works](#how-it-works) · [Security](#security--threat-model) · [Build from source](#build-from-source) · [Reference](#reference)
+[Install](#install) · [Quick start](#quick-start) · [The GUI](#the-gui-artery-hud) · [How it works](#how-it-works) · [Security](#security--threat-model) · [Build from source](#build-from-source) · [Reference](#reference)
 
 </div>
 
@@ -185,7 +192,7 @@ silently corrupt scanned configs in a blackout.
 
 ---
 
-## The GUI (شاهرگ on your screen)
+## The GUI (artery hud)
 
 `./artery hud --config client.json` — a full-screen, four-tab dashboard in
 **arterial red on near-black**: connect-state badge with a pulse, live
@@ -226,7 +233,8 @@ vectors that freeze them: [docs/PROTOCOL.md](docs/PROTOCOL.md).
 - **Findings are public.** First pass: [docs/AUDIT.md](docs/AUDIT.md)
   (A-01…A-13, fixed). Second pass:
   [audit/AUDIT-SECOND-PASS-2027-01-02.md](audit/AUDIT-SECOND-PASS-2027-01-02.md)
-  (N-01…N-25 — the High items are fixed in the same commit as this README).
+  (N-01…N-25 — the server-side High items N-01…N-05/N-07 are fixed; the
+  client-side items carry a recommended fix order in the doc).
 - Full model + honest limits: [docs/SECURITY.md](docs/SECURITY.md).
 
 ## Build from source
@@ -253,6 +261,9 @@ reproducibly (pinned toolchain, committed `package.lock`, `SOURCE_DATE_EPOCH`).
 | [docs/GUIDE-FA.md](docs/GUIDE-FA.md) | راهنمای گام‌به‌گام فارسی |
 | [docs/ADMIN.md](docs/ADMIN.md) | loopback control protocol (`stats`, PSK ops) |
 | [gui/BUILD-GUIDE.md](gui/BUILD-GUIDE.md) | the complete GUI contract for contributors |
+| [gui/ROADMAP-GUI.md](gui/ROADMAP-GUI.md) · [فارسی](gui/ROADMAP-GUI.fa.md) | GUI milestones GUI-0…GUI-8 (what shipped, what's next) |
+| [gui/STATUS-CONTRACT.md](gui/STATUS-CONTRACT.md) | the frozen status.json v1 schema the GUIs consume |
+| [gui/TUTORIAL-GUI.fa.md](gui/TUTORIAL-GUI.fa.md) | آموزش فارسی GUI: نصب، build، اجرا، معماری |
 | [docs/HYBRID-TRANSPORTS.md](docs/HYBRID-TRANSPORTS.md) | anti-blocking playbook: SNI family, degradation ladder, CDN fronting |
 | [docs/DOH.md](docs/DOH.md) | DoH/DoT transports + honest fingerprint limits |
 | [docs/RESOLVERS-IR.md](docs/RESOLVERS-IR.md) | the Iranian resolver bank + presets |

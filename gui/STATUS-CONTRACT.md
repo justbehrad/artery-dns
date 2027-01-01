@@ -38,7 +38,7 @@ Top level — `version` is `1`; every field below is always present:
 | `est` | bool | session established? | client HELLO_ACK state |
 | `mode` | str | `failover` \| `roundrobin` \| `mirror` \| `aggregate` | `mode` config |
 | `domain` | str | tunnel domain | `domain` config |
-| `uptime_s` | u64 | seconds since client start | monotonic clock (saturating) |
+| `uptime_s` | u64 | seconds since client start | wall clock with saturating subtraction — a backward NTP step freezes uptime instead of trapping (it is NOT a monotonic clock; verify wording when consuming) |
 | `window` | u64 | packets | current AIMD congestion window (cwnd) |
 | `rates` | object | bytes/second | newest per-second delta |
 | `samples` | array | ≤ 120 entries | HUD throughput ring, **oldest first, newest last** |
@@ -63,7 +63,10 @@ Fewer than 120 entries early in a session; empty before the first second.
 ### `events[]`
 
 Up to 8 objects `{"kind": str, "at_ns": u64, "age_s": u64}` — the newest
-last. `kind` is one of `est`, `failover`, `rehello`, `stream-open`,
+last. `kind` is an open set — today the writer emits `failover`, `rehello`,
+`stream-open`, `stream-close`, `split-direct` and `dnsfwd` (NOT `est` — that
+kind is reserved for a future "established" event and is not emitted by any
+current writer; do not rely on it). Other known kinds:
 `stream-close`, `split-direct`, `dnsfwd` (open set; consumers must render
 unknown kinds generically). `at_ns` is the writer's monotonic-ish wall
 timestamp; `age_s` is the writer's saturating age in seconds at snapshot

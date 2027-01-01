@@ -56,17 +56,18 @@ name of the project is شاهرگ — lean into it.
 
 ### Theme tokens (exact, keep consistent everywhere)
 
-| Token | Value | Use |
+| Token | Value (as shipped in `src/hud_tui.blood`) | Use |
 |---|---|---|
-| `bg` | `#0A0A0C` (near-black, slight blue) | background |
-| `surface` | `#121216` | cards/table rows |
-| `artery.red` | `#8A0303` | accents, bars, EST badge, sparkline |
-| `artery.red.bright` | `#C21807` | pulse highlight, active tab |
-| `artery.red.dim` | `#5A1010` | borders, struck resolvers |
-| `fg` | `#C8C8CC` | primary text |
-| `fg.dim` | `#6E6E74` | secondary text, hints |
-| `ok` | `#3FB950` | only for ✓ ticks (tunnel_ok), nothing else |
-| `warn` | `#D29922` | stale/cooldown states |
+| `bg` | `ui.tokens.Theme.Dark` base | background |
+| `artery.red` | `#E5484D` (`c_accent`) | rates, sparkline, accent dot, badge pulse |
+| `artery.red.deep` | `#8A0303` (`c_deep`) | pulse dim phase, quiet red accents |
+| `ok` | `#4ade80` | alive resolver, up-rate |
+| `bad` | `#f87171` | dead resolver, failing events |
+| `warn` | `#fbbf24` | connecting / paused |
+| `fg.dim` | `#94a3b8` (`c_quiet`) | secondary text, labels |
+| `selection` | `#FCA5A5` (`c_sel`) | selected row tint (arterial, was blue) |
+
+State badge: `● ESTABLISHED` (accent) / `○ CONNECTING` (warn) — never "DOWN".
 
 Typography stays the terminal default (TUI) — no custom fonts in v1. RTL:
 the TUI stays LTR (documented honestly); fa strings come from
@@ -166,3 +167,44 @@ private configs, and never a web QR service.**
 6. Wire protocol untouched; PROTOCOL.md only if (never) wire changes.
 7. Honest changelog: what is script/docs-only vs tested (no Windows VM /
    Android SDK in this sandbox — CI runs the native gates).
+
+---
+
+## 6. `client.json` — the fields a GUI must be able to show/edit
+
+The GUI edits config files and runs engine validation — it NEVER re-implements
+validation. Full annotated file: `examples/client.json`; the GUI-relevant rows:
+
+| field | UI control | notes |
+|---|---|---|
+| `domain` | display | read-only in the GUI |
+| `psk` / `psks` | fingerprint only (8 hex) / import-only | full PSK never editable or rendered |
+| `resolvers` | list editor + presets | `ip`, `ip:port`, `udp://`, `tcp://`, `tls://`, `https://` entries |
+| `mode` | segmented | failover / roundrobin / mirror / aggregate |
+| `query_payload` / `down_payload` | number inputs | errors come from engine budget validation, verbatim |
+| `socks_listen` / `http_listen` / `dns_listen` | text + toggles | warn on non-loopback (i18n string exists) |
+| `rules_file` | file picker + Rules screen | |
+| `pacing` / `pad_pow2` / `edns_pad` / `compress` | toggles | stealth group |
+| `poll_ms` / `timeout_ms` / `rto_min_ms` / `rto_max_ms` / `window` | advanced (collapsed) | |
+| `dial_timeout_ms` | advanced | server knob, validated 100..60000 |
+| `tls_sni_override` | advanced text | validated like `sni_override_ok` — reuse, don't re-implement |
+| `status_json_path` / `status_json_interval_ms` | advanced | GUI-0 seam; default "" = zero writes |
+| `lang` | en/fa segmented | re-renders all strings |
+
+## 7. Pitfalls already paid for (read before writing GUI code)
+
+- **Blood traps**: integer overflow and `str` byte-slicing mid-codepoint
+  (`utf8_boundary`) — two real crash families in the engine came from exactly
+  this (audit N-11/N-13). Engine-derived strings in the UI go through
+  `terminal.sanitize` / `text_untrusted`, never raw slices.
+- **tui tables**: `v.text` cells inside a `v.row` drift; use `v.rich` +
+  `pad_to` spans (see the prototype's resolvers table), and `clip()` long
+  strings so side-by-side panels never overlap. Side-by-side panels need
+  explicit widths — prefer stacked single-column at 100×32.
+- **caps/grants authority**: `blood pkg add X --dry-run` prints the exact
+  `Dep`/`Grant` lines to paste; run `blood pkg lock` after manifest edits.
+- **The dial-completion regression** (fixed twice now — see CHANGELOG):
+  engine seams like the status writer are opt-in, log-only-on-failure, and
+  never gate the data path. Keep it that way.
+- **Tests**: `TestApp` frame tests execute natively in CI (the VM refuses
+  host effects); keep pure logic tests VM-runnable so the gate stays fast.
