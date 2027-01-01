@@ -165,7 +165,7 @@ pub fn pending_insert(mut pending: Map<str, DnsPending>, move key: str, move ent
 }
 
 /// Removes and returns the pending entry riding tunnel stream `sid`, if any.
-pub fn pending_take_by_sid(mut pending: Map<str, DnsPending>, sid: u16) -> Option<DnsPending> {
+pub fn pending_take_by_sid(mut pending: Map<str, DnsPending>, sid: u16) -> Option<(str, DnsPending)> {
     let keys = Vec.new<str>()
     let mut_keys = keys
     for kv in pending.keys_view() {
@@ -175,7 +175,10 @@ pub fn pending_take_by_sid(mut pending: Map<str, DnsPending>, sid: u16) -> Optio
         let v = pending.get_view(k)
         if v is .Some(pv) {
             if pv.sid == sid {
-                return pending.remove(k)
+                return match pending.remove(k) {
+                    .Some(v2) => .Some((k.clone(), v2)),
+                    .None => .None,
+                }
             }
         }
     }
@@ -298,7 +301,8 @@ test "pending map insert, take by sid, dedup, cap" {
     assert !pending_has_sid(mut_p, 8)
     let took = pending_take_by_sid(mut mut_p, 5)
     assert took is .Some
-    let t = took ?? DnsPending { sid: 0, client_qid: 0, ip: ip, port: 0, sent_ns: 0, inbox: std.bytes.Bytes.new() }
+    let pair_got = took ?? (pending_key("", 0), DnsPending { sid: 0, client_qid: 0, ip: ip, port: 0, sent_ns: 0, inbox: std.bytes.Bytes.new() })
+    let t = pair_got.1
     assert t.client_qid == 100
     assert !pending_has_sid(mut_p, 5)
     assert pending_take_by_sid(mut mut_p, 99) is .None

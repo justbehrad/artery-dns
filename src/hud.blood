@@ -88,7 +88,7 @@ pub fn sparkline(vals: Vec<u64>) -> str {
             mut_max = v
         }
     }
-    let base = "".clone()
+    let base = ""
     let mut_out = base
     for v in take.view_of() {
         let bucket = if mut_max == 0 { 0 } else { (v * 7) / mut_max }
@@ -113,7 +113,7 @@ pub fn rate_str(bps: u64) -> str {
 /// The one-line HUD: throughput, downlink sparkline, session badge, latest
 /// event, resolver summary. No ANSI codes — the caller does the CR rewrite.
 pub fn render(h: HudState, cl_summary: str, established: bool) -> str {
-    let base = "artery | ".clone()
+    let base = "artery | "
     let mut_out = base
     let n = h.samples.len()
     if n > 0 {
@@ -161,7 +161,8 @@ test "sparkline buckets and scaling" {
     // Monotonic values map to non-decreasing buckets.
     let ramp = [1u64, 2, 3, 4, 5, 6, 7, 8].to_vec()
     let s = sparkline(ramp)
-    assert s.len() == 8
+    // 8 block chars, 3 UTF-8 bytes each.
+    assert s.len() == 24
     assert s.contains("█")
     assert sparkline(ramp).contains("▁")
 }

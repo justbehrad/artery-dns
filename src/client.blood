@@ -52,6 +52,20 @@ pub const RECENT_CTRL_CAP: u64 = 64
 /// How often the HUD line is redrawn, milliseconds.
 pub const HUD_INTERVAL_MS: u64 = 500
 
+/// Second local listener: the HTTP proxy (CONNECT + PAC) when http_listen is
+/// configured (fixed token, like TOKEN_UDP / TOKEN_LISTENER).
+pub const TOKEN_HTTP_LISTENER: u64 = 3
+
+/// Token band for split-tunnel direct relay pairs (each socket: raw + base).
+pub const TOKEN_DIRECT_BASE: u64 = 3_000_000_000
+
+/// Token band for the DNS-forwarder UDP socket (raw fd + base).
+pub const TOKEN_DNSFWD_BASE: u64 = 4_000_000_000
+
+/// Per-direction relay buffer cap: a relay side stops being read while its
+/// outbound buffer holds more than this; its peer's writability re-arms it.
+pub const DIRECT_BUF_CAP: u64 = 262_144
+
 pub struct Conn {
     pub raw: u64
     pub fd: std.os.Fd
@@ -64,6 +78,35 @@ pub struct Conn {
     pub eof_pending: bool
     pub read_blocked: bool
     pub err_streak: u64
+    pub is_http: bool
+}
+
+/// One split-tunnel direct relay: the app socket (a) bridged to a locally
+/// dialed upstream socket (b). Both fds live in the poll set under
+/// raw + TOKEN_DIRECT_BASE; a_to_b carries app->upstream bytes, b_to_a the
+/// reverse. EOF/half-close per side; both-EOF with empty buffers tears down.
+pub struct DirectPair {
+    pub a_raw: u64
+    pub a_fd: std.os.Fd
+    pub b_raw: u64
+    pub b_fd: std.os.Fd
+    pub a_to_b: std.bytes.Bytes
+    pub b_to_a: std.bytes.Bytes
+    pub a_eof: bool
+    pub b_eof: bool
+    pub a_errs: u64
+    pub b_errs: u64
+    pub a_shut: bool
+    pub b_shut: bool
+}
+
+/// A direct-dial result staged by the CONNECT handler: the app socket's raw
+/// fd number paired with the freshly dialed upstream. Conn cannot carry the
+/// fd (a second linear field would break its partial-move flow), so the
+/// event loop pops the wait entry right after the state machine ran.
+pub struct DirectWait {
+    pub raw: u64
+    pub fd: std.os.Fd
 }
 
 /// One outstanding e2e probe (background re-scan) awaiting its HELLO_ACK.
@@ -128,6 +171,21 @@ pub struct Client {
     pub started_ns: u64
     pub hud: bool
     pub stats: Stats
+    // --- v2.1 additions (appended at the END so parallel client branches
+    // merge textually; do not reorder the fields above) ---
+    pub rules: Vec<artery.rules.Rule>
+    pub rules_default: str
+    pub directs: Vec<DirectPair>
+    pub http_listener: std.os.Fd
+    pub dns_udp: std.os.Fd
+    pub dns_target_hdr: std.bytes.Bytes
+    pub dns_pending: Map<str, artery.dnsfwd.DnsPending>
+    pub dns_qid: u16
+    pub dns_sweep_ns: u64
+    pub hud_state: artery.hud.HudState
+    pub last_sample_ns: u64
+    pub keepalive_ticks: u64
+    pub direct_waits: Vec<DirectWait>
 }
 
 pub fn now_ns() -> u64 needs { std.sys.Clock } {
@@ -201,6 +259,7 @@ pub fn send_hello(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clo
 /// SAME cid. Open streams and their buffers survive.
 pub fn force_rehello(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     cl.stats.rehellows = cl.stats.rehellows + 1
+    artery.hud.event(mut cl.hud_state, "rehello", now_ns())
     artery.sess.requeue_inflight_data(mut cl.send, mut cl.streams)
     send_hello(mut cl)
 }
@@ -255,8 +314,25 @@ fn conn_has_stream(cl: Client, sid: u16) -> bool {
 }
 
 /// One pump pass: retransmissions, stream packetization, polls, stream gc.
-pub fn pump(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+pub fn pump(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     let now = now_ns()
+    // HUD sampling: one per-second throughput delta per second (always kept,
+    // it is two u64 subs and a bounded ring push).
+    if now >= cl.last_sample_ns + 1_000_000_000 {
+        cl.last_sample_ns = now
+        artery.hud.sample(mut cl.hud_state, cl.stats.bytes_up, cl.stats.bytes_down, now)
+    }
+    // DNS forwarder sweep: reap relayed queries whose tunnel reply never came.
+    if now >= cl.dns_sweep_ns + 1_000_000_000 {
+        cl.dns_sweep_ns = now
+        let dead = artery.dnsfwd.reap_due(mut cl.dns_pending, now, artery.dnsfwd.PENDING_TIMEOUT_NS)
+        if dead.len() > 0 {
+            artery.log.info("dnsfwd: ${dead.len()} queries timed out waiting for the tunnel reply")
+        }
+        for sid in dead.view_of() {
+            close_stream(mut cl, sid)
+        }
+    }
     if now >= cl.last_rto_ns + 50_000_000 {
         cl.last_rto_ns = now
         let due = artery.sess.timed_out(mut cl.send, now)
@@ -306,6 +382,17 @@ pub fn pump(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, st
             let ack_state = artery.sess.recv_ack_state(cl.recv)
             let ack = artery.wire.make_ack(artery.sess.alloc_ctrl_seq(mut cl.send), ack_state.0, ack_state.1)
             transmit(mut cl, ack)
+            // Idle keepalive: every 3rd idle poll fires a ctrl-band PING
+            // (sess.make_ctrl_ping: never windowed, cannot wedge the DATA
+            // window) so an idle-but-healthy session shows the server a
+            // liveliness signal and is not GC'd while the app is quiet.
+            if cl.conns.len() == 0 && cl.directs.len() == 0 && cl.send.in_flight.len() == 0 {
+                cl.keepalive_ticks = cl.keepalive_ticks + 1
+                if cl.keepalive_ticks % 3 == 0 {
+                    let echo = artery.cryptoutil.random_bytes(8) catch { _ => Vec.filled<u8>(8, 7u8) }
+                    transmit(mut cl, artery.sess.make_ctrl_ping(mut cl.send, echo))
+                }
+            }
         }
     }
 }
@@ -391,7 +478,11 @@ pub fn on_datagram(mut cl: Client, move d: artery.wire.Datagram) needs { std.sys
     let plain = artery.sess.maybe_decompress(move stripped)
     let out = artery.sess.recv_datagram(mut cl.recv, plain)
     for del in out.deliveries.view_of() {
-        push_to_conn(mut cl, del.stream, del.data.view_of(), del.eof)
+        if cl.dns_pending.len() > 0 && artery.dnsfwd.pending_has_sid(cl.dns_pending, del.stream) {
+            dnsfwd_delivery(mut cl, del.stream, del.data.view_of(), del.eof)
+        } else {
+            push_to_conn(mut cl, del.stream, del.data.view_of(), del.eof)
+        }
     }
     let ack_state = artery.sess.recv_ack_state(cl.recv)
     let ack = artery.wire.make_ack(artery.sess.alloc_ctrl_seq(mut cl.send), ack_state.0, ack_state.1)
@@ -454,6 +545,7 @@ fn push_to_conn(mut cl: Client, sid: u16, data: [u8], eof: bool) needs { std.sys
     }
     flush_outbox(mut mut_c)
     if mut_c.eof_pending && mut_c.outbox.len() == 0 {
+        artery.hud.event(mut cl.hud_state, "stream-close", now_ns())
         std.sys.Net.close_quiet(move mut_c.fd)
         let _ = try {
             std.sys.Poll.deregister(mut cl.poll, raw.to_i32())?
@@ -471,7 +563,8 @@ fn push_to_conn(mut cl: Client, sid: u16, data: [u8], eof: bool) needs { std.sys
 }
 
 /// Closes a stream and its SOCKS connection, recycling the stream id.
-pub fn close_stream(mut cl: Client, sid: u16) needs { std.sys.Net, std.sys.Poll } {
+pub fn close_stream(mut cl: Client, sid: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    artery.hud.event(mut cl.hud_state, "stream-close", now_ns())
     let found: u64 = std.u64.MAX
     let items = cl.conns.view_linear()
     for i in 0..items.len() {
@@ -522,6 +615,7 @@ pub fn watchdog(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock
     if cl.established {
         if silence > limit {
             cl.stats.failovers = cl.stats.failovers + 1
+            artery.hud.event(mut cl.hud_state, "failover", now)
             // Strike only resolvers actually sent to since the last valid reply.
             let n = cl.bal.resolvers.len()
             for i in 0..n {
@@ -666,7 +760,7 @@ pub fn status_text(cl: Client) -> str needs { std.sys.Clock } {
 }
 
 /// Builds a client from config and runs the event loop until killed.
-pub fn run(move cfg: artery.config.ClientConfig) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Dns, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
+pub fn run(move cfg: artery.config.ClientConfig) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
     let addrs = Vec.new<str>()
     let sock_addrs = Vec.new<std.sys.SocketAddr>()
     let transports = Vec.new<artery.dnstransport.TransportState>()
@@ -726,6 +820,13 @@ pub fn run(move cfg: artery.config.ClientConfig) -> u8 needs { std.sys.Net, std.
 
 /// Aborts the process with a message; typed as producing an Fd so failure
 /// paths stay linear-clean. The OS reclaims everything on exit.
+/// Aborts the process with a message; typed as unit for catch arms of
+/// ()-returning calls (e.g. Net.bind). Unreachable code follows nothing.
+fn die_unit(msg: str) needs { std.sys.Stdio, std.os.Libc } {
+    std.sys.Stdio.eprintln(msg)
+    std.os.exit(1)
+}
+
 fn die_fd(msg: str) -> std.os.Fd needs { std.sys.Stdio, std.os.Libc } {
     std.sys.Stdio.eprintln(msg)
     std.os.exit(1)
@@ -758,11 +859,45 @@ fn start_client(
     move transports: Vec<artery.dnstransport.TransportState>,
     mode: u8,
     mtu: u64,
-) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.os.Libc } {
     let mirror_k = cfg.mirror_k
     let bal0 = artery.balancer.new(addrs, mode, mirror_k)
     let bal = artery.balancer.with_window(move bal0, cfg.window)
     let hud_flag = cfg.hud
+    // Optional HTTP proxy listener (CONNECT + PAC), bound before cfg moves.
+    let http_fd = if cfg.http_listen.len() > 0 {
+        let hpair = artery.config.parse_host_port(cfg.http_listen.clone(), 8080)
+        let haddr = match hpair {
+            .Some(hp) => std.sys.SocketAddr.from_ip(hp.0, hp.1),
+            .None => std.sys.SocketAddr.from_ip(artery.config.stub_ip(), 8080),
+        }
+        let hfd = std.sys.Net.listen(haddr, std.sys.ListenOptions {}) catch {
+            std.sys.IoError { .. } => die_fd("artery: cannot bind http_listen (port in use?)")
+        }
+        std.sys.Net.set_nonblocking(hfd, true) catch { std.sys.IoError { .. } => () }
+        artery.log.info("http proxy listener on ${cfg.http_listen} (CONNECT + /pac)")
+        hfd
+    } else {
+        std.os.Fd.virtual(0) ?? die_fd("artery: no fd slot for http listener")
+    }
+    // Optional plain-DNS forwarder: a UDP socket answering ordinary queries by
+    // relaying them through the tunnel to dns_forward (see src/dnsfwd.blood).
+    let dns_pair = bind_dns_forwarder(cfg)
+    let dns_fd = dns_pair.0
+    let dns_hdr = dns_pair.1
+    // Split-tunnel rules (B4a): unreadable/garbage files keep tunnel-everything.
+    let rules_got: Option<artery.rules.RulesFile> = if cfg.rules_file.len() > 0 {
+        artery.rules.load_rules_file(cfg.rules_file.clone())
+    } else {
+        Option.None
+    }
+    let rules_pair = match rules_got {
+        .Some(rf) => {
+            artery.log.info("split rules: ${rf.rules.len()} rules, default ${rf.default} (${cfg.rules_file})")
+            (rf.rules, rf.default)
+        },
+        .None => (Vec.new<artery.rules.Rule>(), "tunnel"),
+    }
     let cl = Client {
         cfg: cfg,
         keys: keys,
@@ -804,6 +939,19 @@ fn start_client(
         started_ns: now_ns(),
         hud: hud_flag,
         stats: Stats { queries_sent: 0, replies_seen: 0, retransmits: 0, bytes_up: 0, bytes_down: 0, streams_opened: 0, failovers: 0, rehellows: 0, dup_ctrl_dropped: 0 },
+        rules: rules_pair.0,
+        rules_default: rules_pair.1,
+        directs: Vec.new(),
+        http_listener: http_fd,
+        dns_udp: dns_fd,
+        dns_target_hdr: dns_hdr,
+        dns_pending: Map.new(),
+        dns_qid: 1,
+        dns_sweep_ns: 0,
+        hud_state: artery.hud.new_state(),
+        last_sample_ns: now_ns(),
+        keepalive_ticks: 0,
+        direct_waits: Vec.new(),
     }
     let verbose = cl.cfg.verbose
     let hud = cl.hud
@@ -858,6 +1006,19 @@ fn start_client(
         started_ns: _sn,
         hud: _hud,
         stats: _stats,
+        rules: _rules,
+        rules_default: _rdef,
+        directs: directs,
+        http_listener: http_listener,
+        dns_udp: dns_udp,
+        dns_target_hdr: _dth,
+        dns_pending: _dp,
+        dns_qid: _dq,
+        dns_sweep_ns: _ds,
+        hud_state: _hudst,
+        last_sample_ns: _lsn,
+        keepalive_ticks: _kt,
+        direct_waits: dwaits,
     } = cl
     std.sys.Net.close_quiet(move udp)
     std.sys.Net.close_quiet(move listener)
@@ -868,9 +1029,94 @@ fn start_client(
     Vec.drain_with<artery.dnstransport.ResolverTcp>(move tcp, |move c: artery.dnstransport.ResolverTcp| {
         std.sys.Net.close_quiet(move c.fd)
     })
+    std.sys.Net.close_quiet(move http_listener)
+    std.sys.Net.close_quiet(move dns_udp)
+    Vec.drain_with<DirectWait>(move dwaits, |move w: DirectWait| {
+        std.sys.Net.close_quiet(move w.fd)
+    })
+    Vec.drain_with<DirectPair>(move directs, |move p: DirectPair| {
+        let DirectPair {
+            a_raw: _ar,
+            a_fd: a_fd,
+            b_raw: _br,
+            b_fd: b_fd,
+            a_to_b: _atb,
+            b_to_a: _bta,
+            a_eof: _ae,
+            b_eof: _be,
+            a_errs: _aer,
+            b_errs: _ber,
+            a_shut: _ash,
+            b_shut: _bsh,
+        } = p
+        std.sys.Net.close_quiet(move a_fd)
+        std.sys.Net.close_quiet(move b_fd)
+    })
     std.crypto.AesGcmKey.wipe(mut keys.up_key)
     std.crypto.AesGcmKey.wipe(mut keys.down_key)
     code
+}
+
+/// Binds the plain-DNS forwarder socket (B4b): a UDP socket on dns_listen that
+/// relays ordinary queries through the tunnel to dns_forward. Returns the
+/// socket plus the compact target header for dns_forward; Option.None = off
+/// (or unusable dns_forward, which disables loudly at startup).
+fn bind_dns_forwarder(cfg: artery.config.ClientConfig) -> (std.os.Fd, std.bytes.Bytes) needs { std.sys.Net, std.sys.Stdio, std.os.Libc } {
+    if !(cfg.dns_listen.len() > 0) {
+        let v = std.os.Fd.virtual(0) ?? die_fd("artery: no fd slot for dns socket")
+        return (v, std.bytes.Bytes.new())
+    }
+    let fwd: Option<(std.sys.IpAddr, u16)> = match artery.config.parse_host_port(cfg.dns_forward, 53) {
+        .Some(f) => Option.Some(f),
+        .None => {
+            artery.log.error("dns_forward is not host:port; forwarder disabled")
+            Option.None
+        },
+    }
+    match fwd {
+        .Some(f) => {
+            let lpair = artery.config.parse_host_port(cfg.dns_listen, 5353)
+            let laddr = match lpair {
+                .Some(lp) => std.sys.SocketAddr.from_ip(lp.0, lp.1),
+                .None => std.sys.SocketAddr.from_ip(artery.config.stub_ip(), 5353),
+            }
+            let family = match f.0 {
+                .V4(_) => std.sys.IpFamily.V4,
+                .V6(_) => std.sys.IpFamily.V6,
+            }
+            let dfd = std.sys.Net.socket(family, std.sys.SockKind.Datagram) catch {
+                std.sys.IoError { .. } => die_fd("artery: cannot open dns_listen socket")
+            }
+            std.sys.Net.bind(dfd, laddr) catch {
+                std.sys.IoError { .. } => die_unit("artery: cannot bind dns_listen (port in use?)")
+            }
+            std.sys.Net.set_nonblocking(dfd, true) catch { std.sys.IoError { .. } => () }
+            let hdr = std.bytes.Bytes.with_capacity(19)
+            match f.0 {
+                .V4(v4) => {
+                    let o = v4.octets()
+                    hdr.push_byte(artery.socks5.ATYP_V4)
+                    for i in 0..4 {
+                        hdr.push_byte(o[i])
+                    }
+                },
+                .V6(v6) => {
+                    let o = v6.octets()
+                    hdr.push_byte(artery.socks5.ATYP_V6)
+                    for i in 0..16 {
+                        hdr.push_byte(o[i])
+                    }
+                },
+            }
+            hdr.push_u16_be(f.1)
+            artery.log.info("dns forwarder on ${cfg.dns_listen} -> ${cfg.dns_forward} (via tunnel)")
+            (dfd, hdr)
+        },
+        .None => {
+            let v = std.os.Fd.virtual(0) ?? die_fd("artery: no fd slot for dns socket")
+            (v, std.bytes.Bytes.new())
+        },
+    }
 }
 
 fn cl_down_hint(cfg: artery.config.ClientConfig) -> u64 {
@@ -888,11 +1134,19 @@ fn cl_down_hint_idle(cfg: artery.config.ClientConfig) -> u64 {
 }
 
 /// The event loop.
-fn serve(mut cl: Client, verbose: bool, hud: bool) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+fn serve(mut cl: Client, verbose: bool, hud: bool) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Dns } {
     let udp_raw = cl.udp.borrow().raw_fd().to_u64()
     let listener_raw = cl.listener.borrow().raw_fd().to_u64()
     watch_fd(mut cl, udp_raw, TOKEN_UDP, false) catch { std.sys.IoError { .. } => () }
     watch_fd(mut cl, listener_raw, TOKEN_LISTENER, false) catch { std.sys.IoError { .. } => () }
+    if cl.cfg.http_listen.len() > 0 {
+        let hl_raw = cl.http_listener.borrow().raw_fd().to_u64()
+        watch_fd(mut cl, hl_raw, TOKEN_HTTP_LISTENER, false) catch { std.sys.IoError { .. } => () }
+    }
+    if cl.cfg.dns_listen.len() > 0 {
+        let du_raw = cl.dns_udp.borrow().raw_fd().to_u64()
+        watch_fd(mut cl, du_raw, du_raw + TOKEN_DNSFWD_BASE, false) catch { std.sys.IoError { .. } => () }
+    }
     send_hello(mut cl)
     cl.last_reply_ns = now_ns()
     let events = Vec.new<std.sys.PollEvent>()
@@ -909,7 +1163,7 @@ fn serve(mut cl: Client, verbose: bool, hud: bool) -> u8 needs { std.sys.Net, st
         }
         if hud && now >= cl.last_hud_ns + HUD_INTERVAL_MS * 1_000_000 {
             cl.last_hud_ns = now
-            let line = hud_line(cl)
+            let line = artery.hud.render(cl.hud_state, artery.balancer.summary(cl.bal, now), cl.established)
             // Carriage-return rewrite: one line, no scrolling.
             let out = std.bytes.Bytes.with_capacity(line.len() + 8)
             out.push_byte(13)
@@ -932,6 +1186,12 @@ fn serve(mut cl: Client, verbose: bool, hud: bool) -> u8 needs { std.sys.Net, st
                     drain_udp(mut cl)
                 } else if tok == TOKEN_LISTENER {
                     accept_all(mut cl)
+                } else if tok == TOKEN_HTTP_LISTENER {
+                    accept_http_all(mut cl)
+                } else if tok >= TOKEN_DNSFWD_BASE {
+                    dnsfwd_readable(mut cl)
+                } else if tok >= TOKEN_DIRECT_BASE {
+                    direct_event(mut cl, tok - TOKEN_DIRECT_BASE, readable, writable)
                 } else if tok >= TOKEN_TCP_BASE {
                     tcp_readable(mut cl, tok - TOKEN_TCP_BASE)
                 } else {
@@ -1073,77 +1333,120 @@ fn handle_dns_reply(mut cl: Client, buf: [u8], from_idx: Option<u64>) needs { st
         send_hello(mut cl)
         return ()
     }
-    if ans.txt.len() < 20 {
-        return ()
-    }
-    let seq = ((ans.txt[0].to_u64() << 24) | (ans.txt[1].to_u64() << 16) | (ans.txt[2].to_u64() << 8) | ans.txt[3].to_u64()).to_u32()
-    let blob = Vec.new<u8>()
-    for i in 4..ans.txt.len() {
-        blob.push(ans.txt[i])
-    }
+    // Downlink candidates: EVERY TXT record. Resolvers inject decoy TXTs;
+    // src/scan.blood's open_reply already iterates ans.txts for its probes —
+    // the client session path now does the same (AEAD-open + decode + seq
+    // match per candidate, first valid wins). ans.txt (the first record) is
+    // the fallback when txts is empty.
+    let use_txts = ans.txts.len() > 0
+    let cand_count = if use_txts { ans.txts.len() } else { 1 }
     // Background probe replies (different cid) first: they verify the e2e path
     // per resolver without touching the session.
     let mut_probe_hit: bool = false
-    for i in 0..cl.probes.len() {
-        let p = cl.probes.get(i) ?? probe_dead()
-        let opened = artery.cryptoutil.open_down(p.keys, p.cid, seq, blob.view_of())
-        if opened is .Some(bytes) {
-            let dg: Option<artery.wire.Datagram> = try {
-                Option.Some(artery.wire.decode(bytes.view_of())?)
-            } catch {
-                std.Malformed { .. } => Option.None
+    for ci in 0..cand_count {
+        let txt = if use_txts {
+            ans.txts.get(ci) ?? Vec.new()
+        } else {
+            ans.txt.view_of().to_vec()
+        }
+        for pi in 0..cl.probes.len() {
+            let p = cl.probes.get(pi) ?? probe_dead()
+            let hit = match open_candidate(p.keys, p.cid, txt.view_of()) {
+                .Some(d) => d.kind == artery.wire.KIND_HELLO_ACK,
+                .None => false,
             }
-            if dg is .Some(d) {
-                if d.seq == seq && d.kind == artery.wire.KIND_HELLO_ACK {
-                    if idx is .Some(ix) {
-                        artery.balancer.on_probe_ok(mut cl.bal, ix)
-                    }
-                    mut_probe_hit = true
-                    break ()
+            if hit {
+                if idx is .Some(ix) {
+                    artery.balancer.on_probe_ok(mut cl.bal, ix)
                 }
+                mut_probe_hit = true
             }
+        }
+        if mut_probe_hit {
+            break ()
         }
     }
     if mut_probe_hit {
-        // Remove the matched probe (find by roundtrip).
+        // Remove every probe that validates against this reply's candidates.
         let mut_keep = Vec.new<ProbePending>()
-        for i in 0..cl.probes.len() {
-            let p = cl.probes.get(i) ?? probe_dead()
-            let again = artery.cryptoutil.open_down(p.keys, p.cid, seq, blob.view_of())
-            let hit = match again {
-                .Some(bytes2) => {
-                    let dg2: Option<artery.wire.Datagram> = try {
-                        Option.Some(artery.wire.decode(bytes2.view_of())?)
-                    } catch {
-                        std.Malformed { .. } => Option.None
-                    }
-                    match dg2 {
-                        .Some(d2) => d2.seq == seq && d2.kind == artery.wire.KIND_HELLO_ACK,
-                        .None => false,
-                    }
-                },
-                .None => false,
+        for pi in 0..cl.probes.len() {
+            let p = cl.probes.get(pi) ?? probe_dead()
+            let mut_hit: bool = false
+            for ci in 0..cand_count {
+                let txt = if use_txts {
+                    ans.txts.get(ci) ?? Vec.new()
+                } else {
+                    ans.txt.view_of().to_vec()
+                }
+                let probe_hit = match open_candidate(p.keys, p.cid, txt.view_of()) {
+                    .Some(d) => d.kind == artery.wire.KIND_HELLO_ACK,
+                    .None => false,
+                }
+                if probe_hit {
+                    mut_hit = true
+                }
             }
-            if !hit {
+            if !mut_hit {
                 mut_keep.push(p)
             }
         }
         cl.probes = mut_keep
         return ()
     }
-    let plain = artery.cryptoutil.open_down(cl.keys, cl.cid, seq, blob.view_of())
-    if plain is .Some(bytes) {
-        let dg: Option<artery.wire.Datagram> = try {
-            Option.Some(artery.wire.decode(bytes.view_of())?)
-        } catch {
-            std.Malformed { .. } => Option.None
+    // Session path: first candidate that opens with our keys and echoes its seq.
+    for ci in 0..cand_count {
+        let txt = if use_txts {
+            ans.txts.get(ci) ?? Vec.new()
+        } else {
+            ans.txt.view_of().to_vec()
         }
-        if dg is .Some(d) {
+        let got = open_candidate(cl.keys, cl.cid, txt.view_of())
+        if got is .Some(d) {
+            let dg = got ?? probe_dead_datagram()
+            cl.stats.bytes_down = cl.stats.bytes_down + dg.payload.len()
+            on_datagram(mut cl, artery.sess.strip_pad(move dg))
+            break ()
+        }
+    }
+}
+
+/// A dead datagram for unreachable branches (never delivered).
+fn probe_dead_datagram() -> artery.wire.Datagram {
+    artery.wire.Datagram { kind: 0, seq: 0, stream: 0, offset: 0, flags: 0, payload: Vec.new() }
+}
+
+/// AEAD-opens + decodes one TXT candidate (seq prefix + ciphertext||tag) and
+/// verifies the datagram echoes its seq. Mirrors the per-record logic of
+/// scan.blood's open_reply so resolver-injected decoys are ignored instead of
+/// desyncing the session.
+fn open_candidate(keys: artery.cryptoutil.SessionKeys, cid: [u8; 5], txt: [u8]) -> Option<artery.wire.Datagram> {
+    if txt.len() < 4 + artery.cryptoutil.TAG_LEN {
+        return .None
+    }
+    let seq = ((txt[0].to_u64() << 24) | (txt[1].to_u64() << 16) | (txt[2].to_u64() << 8) | txt[3].to_u64()).to_u32()
+    let blob = Vec.new<u8>()
+    for i in 4..txt.len() {
+        blob.push(txt[i])
+    }
+    let plain = artery.cryptoutil.open_down(keys, cid, seq, blob.view_of())
+    let bytes = match plain {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let dg: Option<artery.wire.Datagram> = try {
+        Option.Some(artery.wire.decode(bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    match dg {
+        .Some(d) => {
             if d.seq == seq {
-                cl.stats.bytes_down = cl.stats.bytes_down + d.payload.len()
-                on_datagram(mut cl, artery.sess.strip_pad(move d))
+                .Some(d)
+            } else {
+                .None
             }
-        }
+        },
+        .None => .None,
     }
 }
 
@@ -1359,7 +1662,7 @@ fn accept_one(mut cl: Client) -> bool needs { std.sys.Net, std.sys.Poll } {
     let raw = fd.borrow().raw_fd().to_u64()
     watch_fd(mut cl, raw, raw + TOKEN_BASE, false) catch { std.sys.IoError { .. } => () }
     cl.idle_backoff_ms = cl.cfg.idle_poll_ms
-    cl.conns.push(Conn { raw: raw, fd: fd, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), stream: 0, greeted: false, requested: false, read_closed: false, eof_pending: false, read_blocked: false, err_streak: 0 })
+    cl.conns.push(Conn { raw: raw, fd: fd, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), stream: 0, greeted: false, requested: false, read_closed: false, eof_pending: false, read_blocked: false, err_streak: 0, is_http: false })
     true
 }
 
@@ -1441,7 +1744,7 @@ fn maybe_unblock_conn(mut cl: Client, sid: u16) needs { std.sys.Net, std.sys.Pol
     }
 }
 
-fn read_conn(mut cl: Client, raw: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+fn read_conn(mut cl: Client, raw: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Dns } {
     cl.idle_backoff_ms = cl.cfg.idle_poll_ms
     let got = take_conn(mut cl, raw)
     let c = match got {
@@ -1453,6 +1756,13 @@ fn read_conn(mut cl: Client, raw: u64) needs { std.sys.Net, std.sys.Poll, std.sy
         // Reads are paused until pump drains the stream buffer.
         cl.conns.push(mut_c)
         return ()
+    }
+    // Bound the pre-CONNECT header buffer: an app that never finishes its
+    // greeting/request (or sends garbage) cannot grow the inbox forever.
+    if !mut_c.requested && mut_c.inbox.len() > 65536 {
+        mut_c.inbox.clear()
+        mut_c.read_closed = true
+        mut_c.eof_pending = true
     }
     if !mut_c.read_closed {
         let cap = stream_cap(cl)
@@ -1507,7 +1817,22 @@ fn read_conn(mut cl: Client, raw: u64) needs { std.sys.Net, std.sys.Poll, std.sy
             },
         }
     }
-    process_socks(mut cl, mut mut_c)
+    if mut_c.is_http {
+        process_http(mut cl, mut mut_c)
+    } else {
+        process_socks(mut cl, mut mut_c)
+    }
+    let up_fd_opt = take_direct_wait(mut cl, raw)
+    match up_fd_opt {
+        .Some(up_fd) => {
+            // Split-tunnel CONNECT decided direct: flush the success reply,
+            // then hand both sockets to the relay pair table.
+            flush_outbox(mut mut_c)
+            promote_direct(mut cl, mut_c, Option.Some(up_fd))
+            return ()
+        },
+        .None => (),
+    }
     put_conn(mut cl, mut_c, false)
 }
 
@@ -1558,8 +1883,11 @@ fn flush_outbox(mut c: Conn) needs { std.sys.Net } {
     }
 }
 
-/// Moves bytes through the SOCKS5 state machine and into the stream buffers.
-fn process_socks(mut cl: Client, mut c: Conn) needs { std.sys.Net, std.sys.Stdio } {
+/// Moves bytes through the SOCKS5 state machine. The CONNECT decision is the
+/// split-tunnel point (B4a): rules.decide says "tunnel" (stream through the
+/// tunnel, compact target header first) or "direct" (local dial + poll-loop
+/// relay pair).
+fn process_socks(mut cl: Client, mut c: Conn) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Dns } {
     if !c.greeted {
         let g = artery.socks5.parse_greeting(c.inbox.view_of())
         if g is .Some(n) {
@@ -1573,44 +1901,678 @@ fn process_socks(mut cl: Client, mut c: Conn) needs { std.sys.Net, std.sys.Stdio
         let req = artery.socks5.parse_request(c.inbox.view_of())
         if req is .Some(pair) {
             c.inbox.consume(pair.0)
-            let sid_got = artery.sess.alloc_id(mut cl.ids)
-            if sid_got is .None {
-                // Every stream id is live: refuse the CONNECT.
-                let reply = artery.socks5.build_reply(false)
-                c.outbox.push_bytes(reply.view_of())
-                c.read_closed = true
-                c.eof_pending = true
-                return ()
+            let v4: Option<[u8; 4]> = if pair.1.atyp == artery.socks5.ATYP_V4 {
+                artery.rules.v4_from_dotted(pair.1.host)
+            } else {
+                Option.None
             }
-            let sid = sid_got ?? 0
-            let reply = artery.socks5.build_reply(true)
-            c.outbox.push_bytes(reply.view_of())
-            c.stream = sid
-            let mut_st = artery.sess.StreamSend { id: sid, buf: Vec.new(), base_off: 0, acked_to: 0, eof_pending: false, eof_sent: false, total_bytes: 0 }
-            let target_bytes = artery.socks5.encode_target(pair.1)
-            mut_st.buf.push_bytes(target_bytes.view_of())
-            cl.streams.insert(sid, mut_st)
-            cl.stats.streams_opened = cl.stats.streams_opened + 1
-            c.requested = true
+            let v6: Option<[u8; 16]> = if pair.1.atyp == artery.socks5.ATYP_V6 {
+                Option.Some(pair.1.v6)
+            } else {
+                Option.None
+            }
+            if artery.rules.decide(cl.rules, cl.rules_default, pair.1.host, v4, v6) {
+                let ok = connect_tunnel(mut cl, mut c, pair.1)
+                let reply = artery.socks5.build_reply(ok)
+                c.outbox.push_bytes(reply.view_of())
+                if !ok {
+                    c.read_closed = true
+                    c.eof_pending = true
+                }
+            } else {
+                artery.log.info("split: ${pair.1.host} -> direct")
+                let ok = dial_into(mut cl, c.raw, pair.1)
+                if !ok {
+                    artery.log.warn("split: ${pair.1.host} direct dial failed")
+                }
+                let reply = artery.socks5.build_reply(ok)
+                c.outbox.push_bytes(reply.view_of())
+                if !ok {
+                    c.read_closed = true
+                    c.eof_pending = true
+                }
+            }
         }
     }
-    if c.requested && c.inbox.len() > 0 {
-        let st_got = cl.streams.remove(c.stream)
-        let st = match st_got {
-            .Some(v) => v,
-            .None => artery.sess.StreamSend { id: c.stream, buf: Vec.new(), base_off: 0, acked_to: 0, eof_pending: false, eof_sent: false, total_bytes: 0 },
+    if c.requested {
+        stream_app_bytes(mut cl, mut c)
+    }
+}
+
+/// Shared tunnel-stream open for a CONNECT target (compact target header
+/// first). Returns false when every stream id is live (refuse in-struct; the
+/// caller sends the right failure reply for its protocol).
+fn connect_tunnel(mut cl: Client, mut c: Conn, tgt: artery.socks5.Target) -> bool needs { std.sys.Clock } {
+    let sid_got = artery.sess.alloc_id(mut cl.ids)
+    if sid_got is .None {
+        c.read_closed = true
+        c.eof_pending = true
+        return false
+    }
+    let sid = sid_got ?? 0
+    c.stream = sid
+    let mut_st = artery.sess.StreamSend { id: sid, buf: Vec.new(), base_off: 0, acked_to: 0, eof_pending: false, eof_sent: false, total_bytes: 0 }
+    let target_bytes = artery.socks5.encode_target(tgt)
+    mut_st.buf.push_bytes(target_bytes.view_of())
+    cl.streams.insert(sid, mut_st)
+    cl.stats.streams_opened = cl.stats.streams_opened + 1
+    c.requested = true
+    artery.hud.event(mut cl.hud_state, "stream-open", now_ns())
+    true
+}
+
+/// Blocking local dial for split-tunnel "direct" targets; sets c.direct_up on
+/// success. Same documented limitation as the server's upstream dials and the
+/// resolver TCP fallback: std.sys.Net.connect blocks the loop for the connect
+/// RTT. Domains resolve through the SYSTEM resolver — names a censor poisons
+/// should stay on the default (tunnel) action.
+fn take_direct_wait(mut cl: Client, raw: u64) -> Option<std.os.Fd> {
+    let mut_found: u64 = std.u64.MAX
+    let items = cl.direct_waits.view_linear()
+    for i in 0..items.len() {
+        if items[i].raw == raw {
+            mut_found = i
+            break ()
         }
-        let mut_st = st
-        mut_st.buf.push_bytes(c.inbox.view_of())
-        mut_st.total_bytes = mut_st.total_bytes + c.inbox.len()
-        c.inbox.clear()
-        if mut_st.total_bytes > artery.sess.STREAM_BYTE_LIMIT {
-            // 4 GiB per-stream limit: complete gracefully (EOF after drain) and
-            // stop reading the app socket.
-            mut_st.eof_pending = true
+    }
+    if mut_found == std.u64.MAX {
+        return .None
+    }
+    let removed: Option<DirectWait> = try {
+        Option.Some(cl.direct_waits.swap_remove(mut_found)?)
+    } catch {
+        std.NotFound {} => Option.None
+    }
+    match removed {
+        .Some(dw) => {
+            let DirectWait { raw: _wraw, fd: wfd } = dw
+            .Some(wfd)
+        },
+        .None => .None,
+    }
+}
+
+/// Blocking local dial for split-tunnel "direct" targets; stages the upstream
+/// fd for `raw` on success. Same documented limitation as the server's
+/// upstream dials and the resolver TCP fallback: std.sys.Net.connect blocks
+/// the loop for the connect RTT. Domains resolve through the SYSTEM resolver
+/// — names a censor poisons should stay on the default (tunnel) action.
+fn dial_into(mut cl: Client, raw: u64, tgt: artery.socks5.Target) -> bool needs { std.sys.Net, std.sys.Dns } {
+    let addr: Option<std.sys.SocketAddr> = if tgt.atyp == artery.socks5.ATYP_V4 {
+        match artery.rules.v4_from_dotted(tgt.host) {
+            .Some(oct) => Option.Some(std.sys.SocketAddr.from_ip(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets(oct)), tgt.port)),
+            .None => Option.None,
+        }
+    } else if tgt.atyp == artery.socks5.ATYP_V6 {
+        Option.Some(std.sys.SocketAddr.from_ip(std.sys.IpAddr.V6(std.sys.Ipv6Addr.from_octets(tgt.v6)), tgt.port))
+    } else {
+        let addrs = std.sys.Dns.resolve(tgt.host) catch { _ => Vec.new() }
+        if addrs.len() == 0 {
+            Option.None
+        } else {
+            let first = addrs.get(0) ?? ""
+            let parsed: Option<std.sys.IpAddr> = try {
+                Option.Some(std.sys.IpAddr.parse(first)?)
+            } catch {
+                std.Malformed { .. } => Option.None
+            }
+            match parsed {
+                .Some(ip) => Option.Some(std.sys.SocketAddr.from_ip(ip, tgt.port)),
+                .None => Option.None,
+            }
+        }
+    }
+    let a = match addr {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let got: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.connect(a, Option.None)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let fd = match got {
+        .Some(v) => v,
+        .None => return false,
+    }
+    std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => () }
+    cl.direct_waits.push(DirectWait { raw: raw, fd: fd })
+    true
+}
+
+/// Appends CONNECTed app bytes to the connection's tunnel stream (split-direct
+/// relays carry their bytes in the DirectPair instead).
+fn stream_app_bytes(mut cl: Client, mut c: Conn) needs { std.sys.Stdio } {
+    if !(c.inbox.len() > 0) {
+        return ()
+    }
+    let st_got = cl.streams.remove(c.stream)
+    let st = match st_got {
+        .Some(v) => v,
+        .None => artery.sess.StreamSend { id: c.stream, buf: Vec.new(), base_off: 0, acked_to: 0, eof_pending: false, eof_sent: false, total_bytes: 0 },
+    }
+    let mut_st = st
+    mut_st.buf.push_bytes(c.inbox.view_of())
+    mut_st.total_bytes = mut_st.total_bytes + c.inbox.len()
+    c.inbox.clear()
+    if mut_st.total_bytes > artery.sess.STREAM_BYTE_LIMIT {
+        // 4 GiB per-stream limit: complete gracefully (EOF after drain) and
+        // stop reading the app socket.
+        mut_st.eof_pending = true
+        c.read_closed = true
+        artery.log.error("stream ${c.stream} hit the 4GiB per-stream limit; completing gracefully")
+    }
+    cl.streams.insert(c.stream, mut_st)
+}
+
+/// Moves bytes through the HTTP proxy state machine (B2 wiring): CONNECT
+/// takes the exact same split-tunnel decision as SOCKS; GET /pac serves the
+/// generated PAC pointing systems at the SOCKS listener; anything else gets a
+/// 405 and closes.
+fn process_http(mut cl: Client, mut c: Conn) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Dns } {
+    if c.requested {
+        stream_app_bytes(mut cl, mut c)
+        return ()
+    }
+    let req = artery.httpproxy.parse_request(c.inbox.view_of())
+    let r = match req {
+        .Some(v) => v,
+        .None => return (),
+    }
+    c.inbox.consume(r.consumed)
+    if r.is_pac {
+        let spair = artery.config.parse_host_port(cl.cfg.socks_listen.clone(), 1080)
+        let host = match spair {
+            .Some(sp) => artery.dnsfwd.ip_text(sp.0),
+            .None => "127.0.0.1",
+        }
+        let port = match spair {
+            .Some(sp) => sp.1,
+            .None => 1080,
+        }
+        let body = artery.httpproxy.build_pac_response(artery.httpproxy.pac_js(host, port))
+        c.outbox.push_bytes(body.view_of())
+        c.read_closed = true
+        c.eof_pending = true
+        return ()
+    }
+    if !r.is_connect {
+        let err = artery.httpproxy.build_error(405, "Method Not Allowed")
+        c.outbox.push_bytes(err.view_of())
+        c.read_closed = true
+        c.eof_pending = true
+        return ()
+    }
+    let tgt = target_from_http(r.target)
+    if artery.rules.decide(cl.rules, cl.rules_default, tgt.host, v4_of_target(tgt), v6_of_target(tgt)) {
+        let ok = connect_tunnel(mut cl, mut c, tgt)
+        let reply = artery.httpproxy.build_connect_reply(ok)
+        c.outbox.push_bytes(reply.view_of())
+        if !ok {
             c.read_closed = true
-            artery.log.error("stream ${c.stream} hit the 4GiB per-stream limit; completing gracefully")
+            c.eof_pending = true
         }
-        cl.streams.insert(c.stream, mut_st)
+    } else {
+        artery.log.info("split: ${tgt.host} -> direct (http)")
+        let ok = dial_into(mut cl, c.raw, tgt)
+        if !ok {
+            artery.log.warn("split: ${tgt.host} direct dial failed (http)")
+        }
+        let reply = artery.httpproxy.build_connect_reply(ok)
+        c.outbox.push_bytes(reply.view_of())
+        if !ok {
+            c.read_closed = true
+            c.eof_pending = true
+        }
+    }
+}
+
+fn v4_of_target(t: artery.socks5.Target) -> Option<[u8; 4]> {
+    if t.atyp == artery.socks5.ATYP_V4 {
+        artery.rules.v4_from_dotted(t.host)
+    } else {
+        .None
+    }
+}
+
+fn v6_of_target(t: artery.socks5.Target) -> Option<[u8; 16]> {
+    if t.atyp == artery.socks5.ATYP_V6 {
+        .Some(t.v6)
+    } else {
+        .None
+    }
+}
+
+/// Maps an HTTP CONNECT host onto the compact-target shape SOCKS uses, so the
+/// tunnel stream header and the decide() inputs are identical for both
+/// listeners.
+fn target_from_http(t: artery.httpproxy.HttpTarget) -> artery.socks5.Target {
+    if artery.rules.v4_from_dotted(t.host) is .Some(_) {
+        return artery.socks5.Target { atyp: artery.socks5.ATYP_V4, host: t.host.clone(), v6: [0u8; 16], port: t.port }
+    }
+    if t.host.contains(":") {
+        let parsed: Option<std.sys.IpAddr> = try {
+            Option.Some(std.sys.IpAddr.parse(t.host)?)
+        } catch {
+            std.Malformed { .. } => Option.None
+        }
+        let mut_v6 = [0u8; 16]
+        let have = match parsed {
+            .Some(ip) => match ip {
+                .V6(v6) => {
+                    let o = v6.octets()
+                    for i in 0..16 {
+                        mut_v6[i] = o[i]
+                    }
+                    true
+                },
+                .V4(_) => false,
+            },
+            .None => false,
+        }
+        if have {
+            return artery.socks5.Target { atyp: artery.socks5.ATYP_V6, host: "", v6: mut_v6, port: t.port }
+        }
+    }
+    artery.socks5.Target { atyp: artery.socks5.ATYP_DOMAIN, host: t.host.clone(), v6: [0u8; 16], port: t.port }
+}
+
+/// Accepts pending connections on the HTTP proxy listener.
+fn accept_http_all(mut cl: Client) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let keep = accept_one_http(mut cl)
+        if !keep {
+            break ()
+        }
+    }
+}
+
+fn accept_one_http(mut cl: Client) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let got: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.accept_nonblocking(cl.http_listener)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let fd = match got {
+        .Some(v) => v,
+        .None => return false,
+    }
+    std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => () }
+    let raw = fd.borrow().raw_fd().to_u64()
+    watch_fd(mut cl, raw, raw + TOKEN_BASE, false) catch { std.sys.IoError { .. } => () }
+    cl.idle_backoff_ms = cl.cfg.idle_poll_ms
+    // greeted=true: HTTP has no SOCKS method negotiation step.
+    cl.conns.push(Conn { raw: raw, fd: fd, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), stream: 0, greeted: true, requested: false, read_closed: false, eof_pending: false, read_blocked: false, err_streak: 0, is_http: true })
+    true
+}
+
+/// Moves a CONNECT'd app socket + its freshly dialed upstream into a
+/// DirectPair and registers both sides in the poll set.
+fn promote_direct(mut cl: Client, move c: Conn, move up_opt: Option<std.os.Fd>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Conn {
+        raw: a_raw,
+        fd: a_fd,
+        inbox: inbox,
+        outbox: _outbox,
+        stream: _stream,
+        greeted: _greeted,
+        requested: _requested,
+        read_closed: _rc,
+        eof_pending: _ep,
+        read_blocked: _rb,
+        err_streak: _es,
+        is_http: _ih,
+    } = c
+    let b_fd = match up_opt {
+        .Some(v) => v,
+        .None => {
+            std.sys.Net.close_quiet(move a_fd)
+            return ()
+        },
+    }
+    let b_raw = b_fd.borrow().raw_fd().to_u64()
+    std.sys.Net.set_nonblocking(b_fd, true) catch { std.sys.IoError { .. } => () }
+    let pair = DirectPair {
+        a_raw: a_raw,
+        a_fd: a_fd,
+        b_raw: b_raw,
+        b_fd: b_fd,
+        a_to_b: inbox,
+        b_to_a: std.bytes.Bytes.new(),
+        a_eof: false,
+        b_eof: false,
+        a_errs: 0,
+        b_errs: 0,
+        a_shut: false,
+        b_shut: false,
+    }
+    artery.hud.event(mut cl.hud_state, "split-direct", now_ns())
+    cl.directs.push(pair)
+    direct_rewatch(mut cl, a_raw, b_raw)
+}
+
+/// Recomputes both relay sides' poll interests from the pair's buffer state:
+/// a side is watched WRITABLE while it owes bytes to that socket, READABLE
+/// while it may accept bytes (paused past DIRECT_BUF_CAP), and dropped from
+/// the poll set while paused with nothing to write (its peer's writability
+/// event re-arms it).
+fn direct_rewatch(mut cl: Client, a_raw: u64, b_raw: u64) needs { std.sys.Poll } {
+    let mut_found: u64 = std.u64.MAX
+    let items = cl.directs.view_linear()
+    for i in 0..items.len() {
+        if items[i].a_raw == a_raw || items[i].b_raw == b_raw {
+            mut_found = i
+            break ()
+        }
+    }
+    if mut_found == std.u64.MAX {
+        return ()
+    }
+    let got: Option<DirectPair> = try {
+        Option.Some(cl.directs.swap_remove(mut_found)?)
+    } catch {
+        std.NotFound {} => Option.None
+    }
+    let p = match got {
+        .Some(v) => v,
+        .None => return (),
+    }
+    let mut_p = p
+    let a_owe = mut_p.b_to_a.len() > 0
+    let b_owe = mut_p.a_to_b.len() > 0
+    let a_watch = a_owe || (!mut_p.a_eof && mut_p.a_to_b.len() <= DIRECT_BUF_CAP)
+    let b_watch = b_owe || (!mut_p.b_eof && mut_p.b_to_a.len() <= DIRECT_BUF_CAP)
+    if a_watch {
+        watch_fd(mut cl, mut_p.a_raw, mut_p.a_raw + TOKEN_DIRECT_BASE, a_owe) catch { std.sys.IoError { .. } => () }
+    } else {
+        drop_poll(mut cl, mut_p.a_raw)
+    }
+    if b_watch {
+        watch_fd(mut cl, mut_p.b_raw, mut_p.b_raw + TOKEN_DIRECT_BASE, b_owe) catch { std.sys.IoError { .. } => () }
+    } else {
+        drop_poll(mut cl, mut_p.b_raw)
+    }
+    cl.directs.push(mut_p)
+}
+
+/// One poll event on a direct relay socket (`raw` is the plain fd number).
+fn direct_event(mut cl: Client, raw: u64, readable: bool, writable: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let mut_found: u64 = std.u64.MAX
+    let items = cl.directs.view_linear()
+    for i in 0..items.len() {
+        if items[i].a_raw == raw || items[i].b_raw == raw {
+            mut_found = i
+            break ()
+        }
+    }
+    if mut_found == std.u64.MAX {
+        drop_poll(mut cl, raw)
+        return ()
+    }
+    let got: Option<DirectPair> = try {
+        Option.Some(cl.directs.swap_remove(mut_found)?)
+    } catch {
+        std.NotFound {} => Option.None
+    }
+    let p = match got {
+        .Some(v) => v,
+        .None => return (),
+    }
+    let mut_p = p
+    let is_a = mut_p.a_raw == raw
+    cl.idle_backoff_ms = cl.cfg.idle_poll_ms
+    if readable {
+        direct_read_side(mut mut_p, is_a)
+    }
+    if writable || mut_p.a_to_b.len() > 0 || mut_p.b_to_a.len() > 0 {
+        flush_direct(mut mut_p)
+    }
+    if mut_p.a_eof && mut_p.b_eof && mut_p.a_to_b.len() == 0 && mut_p.b_to_a.len() == 0 {
+        // EOF both ways with nothing owed: tear the pair down.
+        let a_raw = mut_p.a_raw
+        let b_raw = mut_p.b_raw
+        let DirectPair {
+            a_raw: _ar,
+            a_fd: a_fd,
+            b_raw: _br,
+            b_fd: b_fd,
+            a_to_b: _atb,
+            b_to_a: _bta,
+            a_eof: _ae,
+            b_eof: _be,
+            a_errs: _aer,
+            b_errs: _ber,
+            a_shut: _ash,
+            b_shut: _bsh,
+        } = mut_p
+        std.sys.Net.close_quiet(move a_fd)
+        std.sys.Net.close_quiet(move b_fd)
+        drop_poll(mut cl, a_raw)
+        drop_poll(mut cl, b_raw)
+        artery.hud.event(mut cl.hud_state, "stream-close", now_ns())
+        return ()
+    }
+    let pair_a = mut_p.a_raw
+    let pair_b = mut_p.b_raw
+    cl.directs.push(mut_p)
+    direct_rewatch(mut cl, pair_a, pair_b)
+}
+
+/// Reads one relay side into its direction buffer; EOF (or a 3-error streak)
+/// marks the side closed and half-closes the peer once the tail drained.
+fn direct_read_side(mut p: DirectPair, from_a: bool) needs { std.sys.Net } {
+    if from_a {
+        let got_n: Option<u64> = try {
+            Option.Some(std.sys.Net.recv_upto(p.a_fd, mut p.a_to_b, 16384)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        match got_n {
+            .Some(n) => {
+                if n == 0 {
+                    p.a_eof = true
+                } else {
+                    p.a_errs = 0
+                }
+            },
+            .None => {
+                // Most likely EAGAIN; repeated errors close the side.
+                p.a_errs = p.a_errs + 1
+                if p.a_errs >= 3 {
+                    p.a_eof = true
+                }
+            },
+        }
+        if p.a_eof && p.a_to_b.len() == 0 && !p.b_shut {
+            std.sys.Net.shutdown_write(p.b_fd) catch { std.sys.IoError { .. } => () }
+            p.b_shut = true
+        }
+    } else {
+        let got_n: Option<u64> = try {
+            Option.Some(std.sys.Net.recv_upto(p.b_fd, mut p.b_to_a, 16384)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        match got_n {
+            .Some(n) => {
+                if n == 0 {
+                    p.b_eof = true
+                } else {
+                    p.b_errs = 0
+                }
+            },
+            .None => {
+                p.b_errs = p.b_errs + 1
+                if p.b_errs >= 3 {
+                    p.b_eof = true
+                }
+            },
+        }
+        if p.b_eof && p.b_to_a.len() == 0 && !p.a_shut {
+            std.sys.Net.shutdown_write(p.a_fd) catch { std.sys.IoError { .. } => () }
+            p.a_shut = true
+        }
+    }
+}
+
+/// Drains both direction buffers into their target sockets until empty or
+/// back-pressured (send returned 0 / EAGAIN).
+fn flush_direct(mut p: DirectPair) needs { std.sys.Net } {
+    loop {
+        if p.a_to_b.len() == 0 {
+            break ()
+        }
+        let sent: Option<u64> = try {
+            Option.Some(std.sys.Net.send_from(p.b_fd, p.a_to_b, 0)?)
+        } catch {
+            std.sys.IoError { .. } => Option.Some(0)
+        }
+        let n = sent ?? 0
+        if n == 0 {
+            break ()
+        }
+        p.a_to_b.consume(n)
+    }
+    loop {
+        if p.b_to_a.len() == 0 {
+            break ()
+        }
+        let sent: Option<u64> = try {
+            Option.Some(std.sys.Net.send_from(p.a_fd, p.b_to_a, 0)?)
+        } catch {
+            std.sys.IoError { .. } => Option.Some(0)
+        }
+        let n = sent ?? 0
+        if n == 0 {
+            break ()
+        }
+        p.b_to_a.consume(n)
+    }
+}
+
+/// Readable event on the DNS-forwarder socket (B4b): drain plain UDP DNS
+/// queries and relay each through its own tunnel stream to dns_forward.
+fn dnsfwd_readable(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if !(cl.cfg.dns_listen.len() > 0) {
+        return ()
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        buf.clear()
+        let info: Option<std.sys.DatagramInfo> = try {
+            Option.Some(std.sys.Net.recv_from(cl.dns_udp, mut buf, 65535)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        if info is .None {
+            break ()
+        }
+        if info is .Some(di) {
+            dnsfwd_query(mut cl, di.addr, buf.view_of())
+        }
+    }
+}
+
+/// Relays one plain DNS query through a fresh tunnel stream: stream bytes =
+/// compact target header for dns_forward + RFC 7766 framed query (id rewritten
+/// to our private counter), then stream EOF so the server half-closes the
+/// upstream after forwarding. The pending table maps addr|qid back.
+fn dnsfwd_query(mut cl: Client, qaddr: std.sys.SocketAddr, q: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if !artery.dnsfwd.is_query(q) {
+        return ()
+    }
+    let mut_addr_text = ""
+    let mut_qport: u16 = 0
+    let mut_ip = artery.config.stub_ip()
+    match qaddr {
+        .V4 { ip: v4ip, port: v4port } => {
+            mut_ip = std.sys.IpAddr.V4(v4ip)
+            mut_qport = v4port
+            mut_addr_text = artery.dnsfwd.ip_text(mut_ip)
+        },
+        .V6 { ip: v6ip, port: v6port, scope_id: _scope } => {
+            mut_ip = std.sys.IpAddr.V6(v6ip)
+            mut_qport = v6port
+            mut_addr_text = artery.dnsfwd.ip_text(mut_ip)
+        },
+    }
+    let ip = mut_ip
+    let client_qid = artery.dnsfwd.query_id(q).to_u16()
+    let key = artery.dnsfwd.pending_key(mut_addr_text, client_qid.to_u64())
+    let sid_got = artery.sess.alloc_id(mut cl.ids)
+    if sid_got is .None {
+        return ()
+    }
+    let sid = sid_got ?? 0
+    let pq = artery.dnsfwd.next_private_qid(cl.dns_qid)
+    cl.dns_qid = pq
+    let mut_q = std.bytes.Bytes.with_capacity(q.len())
+    mut_q.push_bytes(q)
+    artery.dnsfwd.rewrite_qid(mut mut_q, pq)
+    let framed = artery.dnsfwd.frame_dns_query(mut_q.view_of())
+    let mut_st = artery.sess.StreamSend { id: sid, buf: Vec.new(), base_off: 0, acked_to: 0, eof_pending: true, eof_sent: false, total_bytes: 0 }
+    mut_st.buf.push_bytes(cl.dns_target_hdr.view_of())
+    mut_st.buf.push_bytes(framed.view_of())
+    cl.streams.insert(sid, mut_st)
+    let entry = artery.dnsfwd.DnsPending { sid: sid, client_qid: client_qid, ip: ip, port: mut_qport, sent_ns: now_ns(), inbox: std.bytes.Bytes.new() }
+    let inserted = artery.dnsfwd.pending_insert(mut cl.dns_pending, key, entry)
+    if !inserted {
+        // Stub retransmit or table full: tear the just-made stream back down.
+        let _ = cl.streams.remove(sid)
+        artery.sess.release_id(mut cl.ids, sid)
+        return ()
+    }
+    cl.stats.streams_opened = cl.stats.streams_opened + 1
+    artery.hud.event(mut cl.hud_state, "dnsfwd", now_ns())
+    cl.idle_backoff_ms = cl.cfg.idle_poll_ms
+}
+
+/// Stream delivery for a DNS-forwarded query: reassemble the framed reply,
+/// rewrite the id back to the client's original, answer the UDP querier, BYE
+/// the stream. EOF without a complete frame (or corruption) cleans up.
+fn dnsfwd_delivery(mut cl: Client, sid: u16, data: [u8], eof: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let took = artery.dnsfwd.pending_take_by_sid(mut cl.dns_pending, sid)
+    let got = match took {
+        .Some(v) => v,
+        .None => {
+            close_stream(mut cl, sid)
+            return ()
+        },
+    }
+    let pair = got
+    let key = pair.0
+    let mut_entry = pair.1
+    mut_entry.inbox.push_bytes(data)
+    let mut_done: bool = false
+    let mut_done = loop {
+        let step_got = artery.dnsfwd.take_framed_reply(mut_entry.inbox)
+        let step = match step_got {
+            .Some(v) => v,
+            .None => break mut_done,
+        }
+        if step.1 == 0 {
+            // Zero-length prefix = corruption: drop without replying.
+            break true
+        }
+        let out = artery.dnsfwd.reply_with_qid(step.0.view_of(), mut_entry.client_qid)
+        let addr = std.sys.SocketAddr.from_ip(mut_entry.ip, mut_entry.port)
+        let _sent: Option<u64> = try {
+            Option.Some(std.sys.Net.send_to(cl.dns_udp, addr, out.view_of())?)
+        } catch {
+            std.sys.IoError { .. } => Option.Some(0)
+        }
+        break true
+    }
+    if !mut_done && eof {
+        // Upstream closed without a complete framed reply: give up quietly.
+        mut_done = true
+    }
+    if mut_done {
+        let bye = artery.sess.make_bye(artery.sess.alloc_ctrl_seq(mut cl.send), sid)
+        transmit(mut cl, bye)
+        close_stream(mut cl, sid)
+    } else {
+        // Wait for the rest of the frame (or the 5 s sweep): put it back.
+        cl.dns_pending.insert(key, mut_entry)
     }
 }
