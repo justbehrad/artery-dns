@@ -511,3 +511,113 @@ test "fuzz: bit-flipped queries never trap parse_response" {
         let _ = ok
     }
 }
+
+/// Maximum EDNS0 padding block (RFC 8467 guidance: pad in multiples of 468).
+pub const MAX_PAD_BLOCK: u64 = 468
+
+/// EDNS0 padding option code (RFC 7830 section 5: "Padding").
+pub const OPT_PAD: u16 = 12
+
+/// Builds a DNS query like `build_query`, but the OPT record carries an EDNS0
+/// padding option (code 12) whose zero-byte data pads the TOTAL query length up
+/// to the next multiple of `pad_block` (capped at 468 per RFC 8467; 0 disables
+/// padding and returns byte-identical `build_query` output).
+///
+/// Wire layout of the padded OPT rdata: option code (u16 BE = 12), option
+/// length (u16 BE = padlen), then `padlen` zero bytes — so rdlen = 4 + padlen
+/// and total = unpadded_total + 4 + padlen ≡ 0 (mod block). `padlen` may be 0
+/// when the unpadded total already lands on the boundary (the 4-byte option
+/// header is still emitted, keeping the output size deterministic).
+pub fn build_query_padded(id: u16, qname_wire: [u8], edns_size: u16, pad_block: u64) -> std.bytes.Bytes {
+    if pad_block == 0 {
+        return build_query(id, qname_wire, edns_size)
+    }
+    let block = if pad_block > MAX_PAD_BLOCK { MAX_PAD_BLOCK } else { pad_block }
+    let unpadded = 12 + qname_wire.len() + 4 + 11 // header + question + OPT, empty rdata
+    let with_opt_hdr = unpadded + 4 // + option code(2) + option length(2)
+    let rem = with_opt_hdr % block
+    let padlen = if rem == 0 { 0 } else { block - rem }
+    let b = std.bytes.Bytes.with_capacity(with_opt_hdr + padlen)
+    b.push_u16_be(id)
+    b.push_u16_be(0x0100) // RD=1
+    b.push_u16_be(1) // qdcount
+    b.push_u16_be(0)
+    b.push_u16_be(0)
+    b.push_u16_be(1) // arcount (OPT)
+    b.push_bytes(qname_wire)
+    b.push_u16_be(RT_TXT)
+    b.push_u16_be(CLASS_IN)
+    b.push_byte(0) // root name for OPT
+    b.push_u16_be(RT_OPT)
+    b.push_u16_be(edns_size)
+    b.push_u32_be(0) // extended rcode / version / DO=0
+    b.push_u16_be((4 + padlen).to_u16()) // rdlen
+    b.push_u16_be(OPT_PAD) // option code
+    b.push_u16_be(padlen.to_u16()) // option length
+    for _i in 0..padlen {
+        b.push_byte(0u8)
+    }
+    b
+}
+
+test "padded query: alignment, passthrough, rdlen, and server compat" {
+    let name = std.bytes.Bytes.new()
+    push_qname(mut name, "abcdefgh", "mzxw6ytb", "t.example.com", 252)
+    // Alignment: total lands on the block boundary for several block sizes.
+    for block in [8u64, 64, 100, 468] {
+        let q = build_query_padded(0x1234, name.view_of(), 1232, block)
+        assert q.len() % block == 0
+    }
+    // Block 0 is a byte-identical passthrough of build_query.
+    let plain = build_query(0x1234, name.view_of(), 1232)
+    let zero = build_query_padded(0x1234, name.view_of(), 1232, 0)
+    let a = Vec.new<u8>()
+    let b = Vec.new<u8>()
+    for x in plain.view_of() {
+        a.push(x)
+    }
+    for x in zero.view_of() {
+        b.push(x)
+    }
+    assert a == b
+    // Oversized blocks clamp to the RFC 8467 cap: 468 and 9999 agree.
+    let capped = build_query_padded(0x1234, name.view_of(), 1232, MAX_PAD_BLOCK)
+    let over = build_query_padded(0x1234, name.view_of(), 1232, 9999)
+    let c = Vec.new<u8>()
+    let d = Vec.new<u8>()
+    for x in capped.view_of() {
+        c.push(x)
+    }
+    for x in over.view_of() {
+        d.push(x)
+    }
+    assert c == d
+    assert capped.len() % MAX_PAD_BLOCK == 0
+    // OPT rdata is well-formed: rdlen = 4 + padlen at the right offset.
+    let q = build_query_padded(0x1234, name.view_of(), 1232, 64)
+    let opt_at = 12 + name.len() + 4
+    let full = q.view_of()
+    let rdlen = (full[opt_at + 9].to_u64() << 8) | full[opt_at + 10].to_u64()
+    let padlen = rdlen - 4
+    assert q.len() == opt_at + 11 + rdlen
+    assert (full[opt_at + 11].to_u64() << 8) | full[opt_at + 12].to_u64() == 12 // option code = Padding
+    assert (full[opt_at + 13].to_u64() << 8) | full[opt_at + 14].to_u64() == padlen
+    assert padlen < 64 // header counted toward the alignment
+    // The question is untouched: a server can still extract it and answer.
+    let question = question_bytes(q.view_of())?
+    let plain_question = question_bytes(plain.view_of())?
+    let qv = Vec.new<u8>()
+    let pv = Vec.new<u8>()
+    for x in question {
+        qv.push(x)
+    }
+    for x in plain_question {
+        pv.push(x)
+    }
+    assert qv == pv
+    let resp = build_txt_response(0x1234, name.view_of(), [72u8, 105u8], 255, false, 65535)
+    let ans = parse_response(resp.view_of())?
+    assert ans.rcode == RCODE_NOERROR
+    assert ans.txt.len() == 2
+    assert ans.txt[0] == 72u8
+}
