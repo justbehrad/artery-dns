@@ -30,6 +30,27 @@ pub struct ScanResult {
     pub max_ping: u64
 }
 
+/// One per-resolver row of `resolvers.json` (written by `run_with_save` /
+/// `artery scan --save`): the file the client's balancer seeder consumes via
+/// `load_history` so restarts keep the freshly measured resolver health (A2).
+@derive(std.Json)
+pub struct SavedScan {
+    pub addr: str
+    pub rtt_ms: u64
+    pub reachable: bool
+    pub rcode: u64
+    pub tunnel_ok: bool
+    pub max_ping: u64
+}
+
+/// Whole saved scan file: the `saved_unix_ms` timestamp plus one row per
+/// probed resolver, in scan order.
+@derive(std.Json)
+pub struct SavedHistory {
+    pub saved_unix_ms: u64
+    pub results: Vec<SavedScan>
+}
+
 /// Minimum meaningful probe payload (DATAGRAM header alone is ~5 bytes).
 pub const MIN_PROBE: u64 = 24
 
@@ -175,7 +196,15 @@ fn open_reply(keys: artery.cryptoutil.SessionKeys, cid: [u8; 5], reply: [u8], ex
 
 /// Scans every resolver sequentially; prints findings. Exit code: 0 when at
 /// least one resolver verified end-to-end, 1 otherwise (CI/check friendly).
-pub fn run(move domain: str, psk_b64: str, resolvers: Vec<str>, timeout_ms: u64, csv: bool) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { std.Malformed, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.sys.IoError } {
+pub fn run(move domain: str, psk_b64: str, resolvers: Vec<str>, timeout_ms: u64, csv: bool) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { std.Malformed, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.sys.IoError } {
+    run_with_save(move domain, psk_b64, resolvers, timeout_ms, csv, "")?
+}
+
+/// Same scan as `run`, plus: when `save_path` is non-empty, writes a
+/// `resolvers.json` (one SavedScan row per result under a top-level
+/// `saved_unix_ms`) so the client seeder can reseed balancer health via
+/// `load_history`. A failed write is reported but never changes the exit code.
+pub fn run_with_save(move domain: str, psk_b64: str, resolvers: Vec<str>, timeout_ms: u64, csv: bool, save_path: str) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { std.Malformed, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.sys.IoError } {
     if !artery.config.domain_ok(domain) {
         artery.log.error("invalid domain")
         return 1
@@ -222,11 +251,53 @@ pub fn run(move domain: str, psk_b64: str, resolvers: Vec<str>, timeout_ms: u64,
     }
     std.sys.Net.close_quiet(move udp)
     print_results(results, csv)
+    if save_path.len() > 0 {
+        let saved_unix_ms = (std.time.wall_ns() / 1_000_000).to_u64()
+        if !save_history(save_path, results, saved_unix_ms) {
+            artery.log.warn("scan: could not write ${save_path}")
+        }
+    }
     if count_usable(results) > 0 {
         0
     } else {
         1
     }
+}
+
+/// Serializes a finished scan to the `resolvers.json` text (pure; std.json
+/// encoding of SavedHistory with `saved_unix_ms` at the top level).
+fn encode_history(results: Vec<ScanResult>, saved_unix_ms: u64) -> str {
+    let rows = Vec.new<SavedScan>()
+    for r in results.view_of() {
+        rows.push(SavedScan { addr: r.addr.clone(), rtt_ms: r.rtt_ms, reachable: r.reachable, rcode: r.rcode.to_u64(), tunnel_ok: r.tunnel_ok, max_ping: r.max_ping })
+    }
+    std.json.encode<SavedHistory>(SavedHistory { saved_unix_ms: saved_unix_ms, results: rows })
+}
+
+/// Parses saved-scan text back into rows. Any structural problem (bad JSON,
+/// missing fields, wrong shape) yields .None — never a trap, never partial rows.
+fn parse_history(text: str) -> Option<Vec<SavedScan>> {
+    let got = std.json.decode<SavedHistory>(text) catch { std.json.Bad {} => return .None }
+    .Some(got.results)
+}
+
+/// Writes `resolvers.json` atomically (the client may read it while a scan is
+/// still finishing). Returns false when the write failed; the caller logs it.
+fn save_history(path: str, results: Vec<ScanResult>, saved_unix_ms: u64) -> bool needs { std.sys.Fs } {
+    let text = encode_history(results, saved_unix_ms)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+/// Loads a previously saved scan for the client's balancer seeder (A2): reads
+/// `path` and parses it. Any error — unreadable file, malformed text, bad
+/// shape — yields .None so startup never depends on a stale file.
+pub fn load_history(path: str) -> Option<Vec<SavedScan>> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    parse_history(text)
 }
 
 fn show_addr(ip: std.sys.IpAddr, port: u16) -> str {
@@ -408,4 +479,53 @@ test "scan result csv line" {
     assert r.addr == "8.8.8.8"
     assert r.tunnel_ok
     assert r.rcode == 3
+}
+
+priv fn two_results() -> Vec<ScanResult> {
+    let results = Vec.new<ScanResult>()
+    results.push(ScanResult { addr: "8.8.8.8:53", rtt_ms: 42, reachable: true, rcode: 3, tunnel_ok: true, max_ping: 180 })
+    results.push(ScanResult { addr: "9.9.9.9:53", rtt_ms: 0, reachable: false, rcode: 0, tunnel_ok: false, max_ping: 0 })
+    results
+}
+
+test "saved history json roundtrips rows and fields" {
+    let text = encode_history(two_results(), 1700000000123)
+    // Top-level timestamp, one object per result, field names stable.
+    assert text.contains("\"saved_unix_ms\":1700000000123")
+    assert text.contains("\"addr\":\"8.8.8.8:53\"")
+    assert text.contains("\"tunnel_ok\":true")
+    let got = parse_history(text) ?? Vec.new()
+    assert got.len() == 2
+    let first = got.get(0) ?? SavedScan { addr: "", rtt_ms: 0, reachable: false, rcode: 0, tunnel_ok: false, max_ping: 0 }
+    assert first.addr == "8.8.8.8:53"
+    assert first.rtt_ms == 42
+    assert first.reachable
+    assert first.rcode == 3
+    assert first.tunnel_ok
+    assert first.max_ping == 180
+    let second = got.get(1) ?? SavedScan { addr: "", rtt_ms: 0, reachable: false, rcode: 0, tunnel_ok: false, max_ping: 0 }
+    assert second.addr == "9.9.9.9:53"
+    assert !second.reachable
+    assert !second.tunnel_ok
+    // Garbage of every shape yields .None, never a trap or partial rows.
+    assert parse_history("") is .None
+    assert parse_history("not json at all") is .None
+    assert parse_history("{}") is .None
+    assert parse_history("{\"saved_unix_ms\":1}") is .None
+    assert parse_history("{\"saved_unix_ms\":1,\"results\":[{\"addr\":42}]}") is .None
+}
+
+test "save then load through the filesystem layer" {
+    provide { std.sys.MemFs } {
+        assert save_history("/resolvers.json", two_results(), 1700000000456)
+        let got = load_history("/resolvers.json")
+        assert got is .Some
+        let rows = got ?? Vec.new()
+        assert rows.len() == 2
+        let first = rows.get(0) ?? SavedScan { addr: "", rtt_ms: 0, reachable: false, rcode: 0, tunnel_ok: false, max_ping: 0 }
+        assert first.addr == "8.8.8.8:53"
+        assert first.max_ping == 180
+        // Missing or unreadable files yield .None instead of failing startup.
+        assert load_history("/never-written.json") is .None
+    }
 }
