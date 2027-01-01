@@ -14,10 +14,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Blood toolchain
+        # Pinned 0.0.30 for reproducible CI (bump deliberately, together with
+        # package.blood expectations). Windows uses the official PowerShell
+        # installer — the POSIX installer is not available on windows runners.
         run: |
-          curl -fsSL https://blood-lang.org/install.sh -o install-blood.sh
-          sh install-blood.sh
-          echo "$HOME/.blood/bin" >> $GITHUB_PATH
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -o install-blood.ps1
+            powershell -ExecutionPolicy Bypass -File install-blood.ps1
+            echo "$LOCALAPPDATA\Programs\Blood\bin" >> $GITHUB_PATH
+          else
+            curl -fsSL https://blood-lang.org/install.sh -o install-blood.sh
+            sh install-blood.sh --version 0.0.30
+            echo "$HOME/.blood/bin" >> $GITHUB_PATH
+          fi
         shell: bash
       - name: Check
         run: blood check
