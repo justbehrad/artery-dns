@@ -1,0 +1,672 @@
+/// Artery HUD — a terminal GUI (TUI) dashboard prototype for the artery DNS
+/// tunnel, built with Blood's own `pkg/tui` (the same language the engine is
+/// written in). This is the P0 deliverable of the GUI roadmap
+/// (`gui/ROADMAP-GUI.md`): a real, runnable phase-2 HUD that upgrades the
+/// one-line `--hud` into a full-screen dashboard.
+///
+/// Two modes:
+///   - interactive (default): full-screen `tui.run` loop — works in Windows
+///     Terminal, macOS Terminal, Linux and Termux on Android (any 256-color
+///     terminal; no GPU, no Vulkan, no C toolkit needed).
+///   - `--snapshot [0..3]`: renders one deterministic frame of tab N into
+///     memory with `tui.TestApp` and prints its ANSI to stdout (used for
+///     screenshots and golden tests; needs no terminal at all).
+///
+/// Everything on screen is demo data shaped exactly like artery's real HUD
+/// path (`src/hud.blood`): the throughput ring, the event ring, resolver
+/// health rows, split-tunnel rules. Wiring this data to the live client is
+/// roadmap GUI-3 (status-json/control socket) — see gui/ROADMAP-GUI.md.
+///
+/// NOTE: this is a SEPARATE Blood package (`gui/prototype/package.blood`);
+/// the engine package at the repo root does not depend on it, so it can never
+/// affect `blood check/test/build` of the tunnel itself.
+namespace arteryhud
+
+// ---------- palette (matches the planned Windows/Android GUI theme) ----------
+
+fn c_ok() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x4ade80) }
+fn c_bad() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0xf87171) }
+fn c_warn() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0xfbbf24) }
+fn c_accent() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x67e8f9) }
+fn c_quiet() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x94a3b8) }
+fn c_sel() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x93c5fd) }
+
+// ---------- model ----------
+
+/// One row of the resolver-health table (mirrors `artery scan` output shape).
+pub struct ResRow {
+    pub addr: str = ""
+    pub rtt_ms: u64 = 0
+    pub rcode: u64 = 0
+    pub tunnel_ok: bool = false
+    pub max_query: u64 = 0
+    pub alive: bool = false
+}
+
+/// One split-tunnel rule (mirrors `rules_file` entries).
+pub struct RuleRow {
+    pub kind: str = ""
+    pub value: str = ""
+    pub action: str = ""
+}
+
+/// One recent tunnel event (mirrors hud.blood's event ring).
+pub struct EvRow {
+    pub kind: str = ""
+    pub detail: str = ""
+    pub when: str = ""
+}
+
+/// One log line (level-badge + text).
+pub struct LogRow {
+    pub level: str = ""
+    pub time: str = ""
+    pub msg: str = ""
+}
+
+/// The whole dashboard state. Blood has no module globals: the app owns one
+/// State, exactly like the engine owns one HudState.
+pub struct State {
+    pub tab: u64 = 0
+    pub established: bool = true
+    pub domain: str = ""
+    pub mode: str = ""
+    pub uptime: str = ""
+    pub window: u64 = 32
+    pub up_rate: u64 = 0
+    pub down_rate: u64 = 0
+    pub samples: Vec<u64> = Vec.new()
+    pub paused: bool = false
+    pub resolvers: Vec<ResRow> = Vec.new()
+    pub sel: u64 = 0
+    pub rules_default: str = "tunnel"
+    pub rules: Vec<RuleRow> = Vec.new()
+    pub events: Vec<EvRow> = Vec.new()
+    pub logs: Vec<LogRow> = Vec.new()
+}
+
+@derive(Copy)
+pub enum Msg {
+    Tab(u64)
+    SelUp
+    SelDown
+    Refresh
+    Pause
+}
+
+fn dead_res() -> ResRow { ResRow {} }
+fn empty_rule() -> RuleRow { RuleRow {} }
+fn empty_ev() -> EvRow { EvRow {} }
+fn empty_log() -> LogRow { LogRow {} }
+
+// ---------- demo data (deterministic; wired to the live client in GUI-3) ----------
+
+fn demo_state() -> State {
+    let mut_res = Vec.new<ResRow>()
+    mut_res.push(ResRow { addr: "8.8.8.8:53", rtt_ms: 38, rcode: 3, tunnel_ok: true, max_query: 117, alive: true })
+    mut_res.push(ResRow { addr: "1.1.1.1:53", rtt_ms: 42, rcode: 3, tunnel_ok: true, max_query: 117, alive: true })
+    mut_res.push(ResRow { addr: "9.9.9.9:53", rtt_ms: 61, rcode: 3, tunnel_ok: true, max_query: 117, alive: true })
+    mut_res.push(ResRow { addr: "tcp://5.9.9.9:53", rtt_ms: 88, rcode: 3, tunnel_ok: true, max_query: 117, alive: true })
+    mut_res.push(ResRow { addr: "tls://dns.quad9.net:853", rtt_ms: 74, rcode: 0, tunnel_ok: true, max_query: 117, alive: true })
+    mut_res.push(ResRow { addr: "https://dns.quad9.net/dns-query", rtt_ms: 96, rcode: 0, tunnel_ok: true, max_query: 117, alive: true })
+    mut_res.push(ResRow { addr: "https://dns.shecan.ir/dns-query", rtt_ms: 120, rcode: 0, tunnel_ok: true, max_query: 117, alive: true })
+    mut_res.push(ResRow { addr: "tcp://217.218.155.155:53", rtt_ms: 133, rcode: 3, tunnel_ok: true, max_query: 113, alive: true })
+    mut_res.push(ResRow { addr: "4.2.2.4:53", rtt_ms: 0, rcode: 0, tunnel_ok: false, max_query: 0, alive: false })
+    mut_res.push(ResRow { addr: "85.15.1.15:53", rtt_ms: 0, rcode: 0, tunnel_ok: false, max_query: 0, alive: false })
+    let mut_rules = Vec.new<RuleRow>()
+    mut_rules.push(RuleRow { kind: "DOMAIN-SUFFIX", value: "bank.example", action: "direct" })
+    mut_rules.push(RuleRow { kind: "DOMAIN-SUFFIX", value: "idpay.ir", action: "direct" })
+    mut_rules.push(RuleRow { kind: "IP-CIDR", value: "192.168.0.0/16", action: "direct" })
+    mut_rules.push(RuleRow { kind: "IP-CIDR", value: "fd00::/8", action: "direct" })
+    mut_rules.push(RuleRow { kind: "DOMAIN", value: "speedtest.example", action: "tunnel" })
+    let mut_events = Vec.new<EvRow>()
+    mut_events.push(EvRow { kind: "est", detail: "HELLO_ACK cid=3f9a1 window=32", when: "1h12m" })
+    mut_events.push(EvRow { kind: "failover", detail: "8.8.8.8:53 -> 1.1.1.1:53 (3 silent rounds)", when: "9m" })
+    mut_events.push(EvRow { kind: "rehello", detail: "watchdog re-HELLO ok, 2 packets requeued", when: "9m" })
+    mut_events.push(EvRow { kind: "stream-open", detail: "socks5 127.0.0.1:40212 -> github.com:443", when: "2m" })
+    mut_events.push(EvRow { kind: "split-direct", detail: "bank.example dialed locally", when: "1m" })
+    mut_events.push(EvRow { kind: "dnsfwd", detail: "127.0.0.1:5354 answered 6 queries (tunnel)", when: "40s" })
+    let mut_logs = Vec.new<LogRow>()
+    mut_logs.push(LogRow { level: "info", time: "12:04:11", msg: "HELLO_ACK est=1 window=32 down_hint=1100" })
+    mut_logs.push(LogRow { level: "info", time: "12:04:12", msg: "pool: 8 resolvers seeded from resolvers.json" })
+    mut_logs.push(LogRow { level: "warn", time: "12:09:03", msg: "resolver 4.2.2.4:53 silent x3 -> cooldown 30s" })
+    mut_logs.push(LogRow { level: "info", time: "12:09:03", msg: "failover: picking 1.1.1.1:53 (rtt 42ms, tunnel ok)" })
+    mut_logs.push(LogRow { level: "info", time: "12:09:05", msg: "rehello: watchdog re-HELLO acked in 1 RTT" })
+    mut_logs.push(LogRow { level: "info", time: "12:14:41", msg: "stream#7 open socks5 -> github.com:443" })
+    mut_logs.push(LogRow { level: "info", time: "12:15:02", msg: "split: bank.example -> direct (rules_file)" })
+    mut_logs.push(LogRow { level: "info", time: "12:15:20", msg: "dnsfwd: 6 answers through tunnel (avg 480ms)" })
+    mut_logs.push(LogRow { level: "error", time: "12:16:44", msg: "upstream dial timeout github.com:443 (retry 1/3)" })
+    mut_logs.push(LogRow { level: "info", time: "12:16:47", msg: "stream#7 retransmit ok (sack base 412 mask 0x9)" })
+    // Throughput ring: 120 one-second down-samples, shaped like a live tunnel.
+    let mut_s = Vec.new<u64>()
+    for i in 0..120 {
+        let v = 900 + (i * 137) % 1500
+        mut_s.push(v)
+    }
+    State {
+        tab: 0
+        established: true
+        domain: "t.yourdomain.com"
+        mode: "failover"
+        uptime: "1h 12m 40s"
+        window: 32
+        up_rate: 214
+        down_rate: 1867
+        samples: mut_s
+        paused: false
+        resolvers: mut_res
+        sel: 0
+        rules_default: "tunnel"
+        rules: mut_rules
+        events: mut_events
+        logs: mut_logs
+    }
+}
+
+/// `r` / Refresh: perturbs the demo numbers deterministically so the screen
+/// visibly reacts (real re-scan arrives with GUI-3).
+fn refresh_demo(mut s: State) {
+    let n = s.resolvers.len()
+    for i in 0..n {
+        let r = s.resolvers.get(i) ?? dead_res()
+        if r.alive {
+            let drift = (i * 7 + 13) % 11
+            let nr = ResRow { addr: r.addr, rtt_ms: r.rtt_ms + drift, rcode: r.rcode, tunnel_ok: r.tunnel_ok, max_query: r.max_query, alive: r.alive }
+            let _old = s.resolvers.replace(i, nr) catch { _ => dead_res() }
+        }
+    }
+    let last = s.samples.get(s.samples.len() - 1) ?? 0
+    s.samples.push(last * 110 / 100 + 120)
+    if s.samples.len() > 120 {
+        s.samples = s.samples.slice(s.samples.len() - 120, s.samples.len())
+    }
+    s.down_rate = s.samples.get(s.samples.len() - 1) ?? 0
+    s.up_rate = 180 + (s.down_rate % 220)
+}
+
+// ---------- helpers (same math as src/hud.blood, reused on purpose) ----------
+
+/// UTF-8 block sparkline ("▁▂▃▄▅▆▇█"), max-normalized — identical algorithm
+/// to artery.hud.sparkline so the GUI and the one-line HUD agree.
+fn sparkline(vals: Vec<u64>) -> str {
+    if vals.len() == 0 {
+        return ""
+    }
+    let take = if vals.len() > 64 { vals.slice(vals.len() - 64, vals.len()) } else { vals }
+    let blocks = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"].to_vec()
+    let mut_max: u64 = 0
+    for v in take.view_of() {
+        if v > mut_max {
+            mut_max = v
+        }
+    }
+    let mut_out = ""
+    for v in take.view_of() {
+        let bucket = if mut_max == 0 { 0 } else { (v * 7) / mut_max }
+        mut_out.push(blocks.get(bucket) ?? "▁")
+    }
+    mut_out
+}
+
+/// Bytes/s in human units (integer math) — same as artery.hud.rate_str.
+fn rate_str(bps: u64) -> str {
+    if bps >= 1_000_000 {
+        let t = (bps * 10) / 1_000_000
+        "${t / 10}.${t % 10}MB/s"
+    } else if bps >= 1_000 {
+        let t = (bps * 10) / 1_000
+        "${t / 10}.${t % 10}KB/s"
+    } else {
+        "${bps}B/s"
+    }
+}
+
+/// Pads (or cuts) an ASCII string to an exact cell width. Demo strings are
+/// ASCII constants; untrusted text must go through terminal.sanitize first
+/// (the live client wiring in GUI-3 does exactly that).
+/// Cuts an ASCII string to w cells (no padding) — keeps side-by-side panels
+/// from overflowing into each other.
+fn clip(s: str, w: u64) -> str {
+    if s.len() > w {
+        return s[0..w].clone()
+    }
+    s.clone()
+}
+
+fn pad_to(s: str, w: u64) -> str {
+    let mut_out = s.clone()
+    let n = s.len()
+    if n > w {
+        return s[0..w].clone()
+    }
+    for _i in n..w {
+        mut_out.push(" ")
+    }
+    mut_out
+}
+
+// ---------- drawing ----------
+
+/// Section title row: accent dot + bold label.
+fn section(mut v: tui.View<Msg>, label: str) {
+    v.row(tui.Box { gap: 1 }) { mut v =>
+        v.text("●", foreground: c_accent())
+        v.text(label, foreground: c_quiet(), bold: true)
+    }
+}
+
+/// Dashboard tab: tunnel + throughput cards, events, mini resolver summary.
+fn draw_dash(s: State, mut v: tui.View<Msg>) {
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: .all(1), gap: 1 }) { mut v =>
+        tui.kit.panel(mut v, "tunnel", "TUNNEL") { mut v =>
+            v.row(tui.Box { gap: 1 }) { mut v =>
+                if s.established {
+                    v.text("●", foreground: c_ok(), bold: true)
+                    v.text("ESTABLISHED", foreground: c_ok(), bold: true)
+                } else {
+                    v.text("○", foreground: c_warn(), bold: true)
+                    v.text("CONNECTING", foreground: c_warn(), bold: true)
+                }
+                v.text("· ${s.mode} · up ${s.uptime}", foreground: c_quiet())
+            }
+            v.text("domain ${s.domain}   cwnd ${s.window} (AIMD)   psks 2", foreground: c_quiet())
+            v.row(tui.Box { gap: 2 }) { mut v =>
+                v.text("↓ ${rate_str(s.down_rate)}", foreground: c_accent(), bold: true)
+                v.text("↑ ${rate_str(s.up_rate)}", foreground: c_ok(), bold: true)
+                if s.paused {
+                    v.text("PAUSED", foreground: c_warn(), bold: true)
+                }
+                v.button("pausebtn", "(p) pause", .Pause)
+            }
+            v.text(sparkline(s.samples), foreground: c_accent())
+        }
+        tui.kit.panel(mut v, "ev", "EVENTS") { mut v =>
+            let shown = if s.events.len() < 5 { s.events.len() } else { 5 }
+            for i in 0..shown {
+                let e = s.events.get(i) ?? empty_ev()
+                let color = if e.kind == "failover" || e.kind == "error" {
+                    c_bad()
+                } else if e.kind == "est" || e.kind == "stream-open" {
+                    c_ok()
+                } else {
+                    c_accent()
+                }
+                let st_when: tui.Style = tui.Style { foreground: c_quiet() }
+                let st_kind: tui.Style = tui.Style { foreground: color, bold: true }
+                let st_detail: tui.Style = tui.Style { foreground: c_quiet() }
+                v.rich { v =>
+                    v.span(pad_to(e.when, 6), st_when)
+                    v.span(pad_to(e.kind, 13), st_kind)
+                    v.span(clip(e.detail, 62), st_detail)
+                }
+            }
+        }
+        tui.kit.panel(mut v, "pool", "RESOLVER POOL (top 4 of ${s.resolvers.len()})") { mut v =>
+            let shown = if s.resolvers.len() < 4 { s.resolvers.len() } else { 4 }
+            for i in 0..shown {
+                let r = s.resolvers.get(i) ?? dead_res()
+                let color = if r.alive { c_ok() } else { c_bad() }
+                let st_addr: tui.Style = tui.Style { foreground: c_quiet() }
+                let st_rtt: tui.Style = tui.Style { foreground: c_accent() }
+                let st_state: tui.Style = tui.Style { foreground: color, bold: true }
+                v.rich { v =>
+                    v.span(pad_to(clip(r.addr, 30), 31), st_addr)
+                    v.span(pad_to("${r.rtt_ms}ms", 8), st_rtt)
+                    if r.alive {
+                        v.span("● alive", st_state)
+                    } else {
+                        v.span("● dead", st_state)
+                    }
+                }
+            }
+        }
+    }
+}
+fn draw_resolvers(s: State, mut v: tui.View<Msg>) {
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: .all(1), gap: 1 }) { mut v =>
+        section(mut v, "RESOLVER HEALTH — e2e verified (timestamp-echo, replay-proof)")
+        let st_head: tui.Style = tui.Style { foreground: c_quiet(), bold: true }
+        v.rich { v =>
+            v.span(pad_to("  RESOLVER", 31), st_head)
+            v.span(pad_to("RTT", 8), st_head)
+            v.span(pad_to("RCODE", 7), st_head)
+            v.span(pad_to("TUNNEL", 8), st_head)
+            v.span(pad_to("MAX_Q", 7), st_head)
+            v.span("STATE", st_head)
+        }
+        let n = s.resolvers.len()
+        for i in 0..n {
+            let r = s.resolvers.get(i) ?? dead_res()
+            let selected = i == s.sel
+            let base_fg = if selected { c_sel() } else { c_quiet() }
+            let st_addr: tui.Style = tui.Style { foreground: base_fg, bold: selected }
+            let st_rtt: tui.Style = tui.Style { foreground: c_accent(), bold: selected }
+            let st_num: tui.Style = tui.Style { foreground: c_quiet(), bold: selected }
+            let cursor = if selected { "> " } else { "  " }
+            v.rich { v =>
+                v.span(pad_to("${cursor}${clip(r.addr, 27)}", 31), st_addr)
+                v.span(pad_to("${r.rtt_ms}ms", 8), st_rtt)
+                v.span(pad_to("${r.rcode}", 7), st_num)
+                if r.tunnel_ok {
+                    v.span(pad_to("yes", 8), tui.Style { foreground: c_ok(), bold: selected })
+                } else {
+                    v.span(pad_to("no", 8), tui.Style { foreground: c_bad(), bold: selected })
+                }
+                v.span(pad_to("${r.max_query}", 7), st_num)
+                if r.alive {
+                    v.span("● alive", tui.Style { foreground: c_ok(), bold: true })
+                } else {
+                    v.span("● dead", tui.Style { foreground: c_bad(), bold: true })
+                }
+            }
+        }
+        v.row(tui.Box { gap: 2 }) { mut v =>
+            v.button("rescan", "(r) rescan pool", .Refresh)
+            v.text("keep query_payload <= smallest max_query (117)", foreground: c_quiet(), dim: true)
+        }
+    }
+}
+/// Rules tab: split-tunnel rules + tunnel DNS forwarder status.
+fn draw_rules(s: State, mut v: tui.View<Msg>) {
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: .all(1), gap: 1 }) { mut v =>
+        section(mut v, "SPLIT TUNNEL — first match wins (rules_file)")
+        v.row(tui.Box { height: .fixed(1) }) { mut v =>
+            v.text(pad_to("KIND", 16), bold: true, foreground: c_quiet())
+            v.text(pad_to("VALUE", 28), bold: true, foreground: c_quiet())
+            v.text("ACTION", bold: true, foreground: c_quiet())
+        }
+        let n = s.rules.len()
+        for i in 0..n {
+            let r = s.rules.get(i) ?? empty_rule()
+            v.row(tui.Box { height: .fixed(1) }) { mut v =>
+                v.text(pad_to(r.kind, 16), foreground: c_accent())
+                v.text(pad_to(r.value, 28), foreground: c_quiet())
+                if r.action == "direct" {
+                    v.text("DIRECT", foreground: c_warn(), bold: true)
+                } else {
+                    v.text("TUNNEL", foreground: c_ok(), bold: true)
+                }
+            }
+        }
+        tui.kit.panel(mut v, "def", "DEFAULT + LISTENERS") { mut v =>
+            v.row(tui.Box { gap: 1 }) { mut v =>
+                v.text("unmatched targets:", foreground: c_quiet())
+                v.text("${s.rules_default}", foreground: c_ok(), bold: true)
+            }
+            v.text("socks5    127.0.0.1:1080 (auth off)", foreground: c_quiet())
+            v.text("http      127.0.0.1:8080 + /pac", foreground: c_quiet())
+            v.text("dnsfwd    127.0.0.1:5354 -> 1.1.1.1:53 via tunnel", foreground: c_quiet())
+        }
+    }
+}
+
+/// Logs tab: leveled log tail (PSK redaction is enforced upstream).
+fn draw_logs(s: State, mut v: tui.View<Msg>) {
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: .all(1), gap: 1 }) { mut v =>
+        section(mut v, "LOG TAIL (share button redacts the psk before export)")
+        let n = s.logs.len()
+        for i in 0..n {
+            let l = s.logs.get(i) ?? empty_log()
+            let color = if l.level == "error" {
+                c_bad()
+            } else if l.level == "warn" {
+                c_warn()
+            } else {
+                c_accent()
+            }
+            let st_time: tui.Style = tui.Style { foreground: c_quiet() }
+            let st_level: tui.Style = tui.Style { foreground: color, bold: true }
+            let st_msg: tui.Style = tui.Style { foreground: c_quiet() }
+            v.rich { v =>
+                v.span(pad_to(l.time, 10), st_time)
+                v.span(pad_to(l.level, 7), st_level)
+                v.span(l.msg, st_msg)
+            }
+        }
+    }
+}
+
+/// The whole screen: tabs strip, tab body, status bar, key hints.
+fn draw(s: State, mut v: tui.View<Msg>) {
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        let tab_items = [tui.kit.TabItem { label: "1 Dashboard" }, tui.kit.TabItem { label: "2 Resolvers" }, tui.kit.TabItem { label: "3 Rules" }, tui.kit.TabItem { label: "4 Logs" }].to_vec()
+        tui.kit.tabs(mut v, "tabs", tab_items, s.tab)
+        if s.tab == 0 {
+            draw_dash(s, mut v)
+        } else if s.tab == 1 {
+            draw_resolvers(s, mut v)
+        } else if s.tab == 2 {
+            draw_rules(s, mut v)
+        } else {
+            draw_logs(s, mut v)
+        }
+        let left = "artery v2.1.0 · ${s.domain} · ${s.mode}"
+        tui.kit.status_bar(mut v, "status", left, "hud prototype v0.1.0 (pkg/tui)")
+        let hints = [
+            tui.kit.KeyHint { key: "1-4", label: "tab" },
+            tui.kit.KeyHint { key: "↑↓", label: "select" },
+            tui.kit.KeyHint { key: "r", label: "rescan" },
+            tui.kit.KeyHint { key: "p", label: "pause" },
+            tui.kit.KeyHint { key: "q", label: "quit" },
+        ].to_vec()
+        tui.kit.key_hints(mut v, "hints", hints)
+    }
+}
+
+// ---------- update ----------
+
+fn update(mut s: State, msg: Msg) -> tui.Action {
+    match msg {
+        .Tab(i) => {
+            s.tab = i
+            .Redraw
+        },
+        .SelUp => {
+            if s.sel > 0 {
+                s.sel = s.sel - 1
+            }
+            .Redraw
+        },
+        .SelDown => {
+            if s.sel + 1 < s.resolvers.len() {
+                s.sel = s.sel + 1
+            }
+            .Redraw
+        },
+        .Refresh => {
+            refresh_demo(mut s)
+            .Redraw
+        },
+        .Pause => {
+            s.paused = !s.paused
+            .Redraw
+        },
+    }
+}
+
+/// Keyboard events that produced no widget message land here. Digits switch
+/// tabs directly on the state; q/ESC quit; Ctrl-C falls through to .None and
+/// the runtime exits cleanly.
+fn on_event(mut s: State, ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord('1', 0), ev) {
+        s.tab = 0
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('2', 0), ev) {
+        s.tab = 1
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('3', 0), ev) {
+        s.tab = 2
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('4', 0), ev) {
+        s.tab = 3
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(ui.tokens.KEY_UP, 0), ev) {
+        if s.sel > 0 {
+            s.sel = s.sel - 1
+        }
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(ui.tokens.KEY_DOWN, 0), ev) {
+        if s.sel + 1 < s.resolvers.len() {
+            s.sel = s.sel + 1
+        }
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('r', 0), ev) {
+        refresh_demo(mut s)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('p', 0), ev) {
+        s.paused = !s.paused
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('q', 0), ev) {
+        return .Quit
+    }
+    if tui.matches_chord(tui.chord(ui.tokens.KEY_ESCAPE, 0), ev) {
+        return .Quit
+    }
+    .None
+}
+
+// ---------- entry ----------
+
+/// Interactive mode: the real full-screen loop (Windows Terminal / tmux /
+/// Termux all work — pkg/tui needs only a VT terminal, no GPU stack).
+fn interactive_run() -> u8 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
+    let config = tui.RunConfig { title: "artery hud" }
+    let rt = tui.Runtime.new<Msg>(100, 32, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(16)
+    defer std.sync.Channel.release(inbox)
+    let st = demo_state()
+    let status = tui.run(
+        mut rt, mut st, config, wake, inbox,
+        { mut s, mut v => draw(s, mut v) },
+        { mut s, move msg => update(mut s, msg) },
+        { mut s, ev, _ => on_event(mut s, ev) },
+    )
+    if status == 0 { 0 } else { 1 }
+}
+
+/// Snapshot mode: `arteryhud --snapshot [0..3]` renders tab N headlessly via
+/// tui.TestApp and prints the frame's ANSI to stdout (screenshots + golden
+/// tests). No terminal, no host services beyond print.
+fn snapshot_run() -> u8 needs { std.os.Libc, std.sys.Env } {
+    let args = std.os.args()
+    let mut_tab: u64 = 0
+    let n = args.len()
+    for i in 0..n {
+        if (args.get(i) ?? "") == "--snapshot" {
+            let t = args.get(i + 1) ?? ""
+            let v = try {
+                std.num.parse_u64(t)?
+            } catch {
+                std.Malformed { .. } => 0,
+                std.Overflow {} => 0,
+            }
+            mut_tab = if v > 3 { 3 } else { v }
+        }
+    }
+    let app = tui.TestApp.new<Msg>(100, 32)
+    let mut_state = demo_state()
+    mut_state.tab = mut_tab
+    if mut_tab == 1 {
+        mut_state.sel = 1
+    }
+    app.draw { mut v => draw(mut_state, mut v) }
+    std.os.print(app.ansi_str()) catch { _ => () }
+    std.os.print("\n") catch { _ => () }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.os.Libc, std.sys.Host, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        let args = std.os.args()
+        let mut_snap = false
+        let n = args.len()
+        for i in 0..n {
+            if (args.get(i) ?? "") == "--snapshot" {
+                mut_snap = true
+            }
+        }
+        if mut_snap {
+            return snapshot_run()
+        }
+        return interactive_run()
+    }
+}
+
+// ---------- tests ----------
+
+test "dashboard renders all sections on the default tab" {
+    let app = tui.TestApp.new<Msg>(100, 32)
+    let state = demo_state()
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("ESTABLISHED")
+    assert app.contains("TUNNEL")
+    assert app.contains("RESOLVER POOL")
+    assert app.contains("EVENTS")
+    assert app.contains("failover")
+    assert app.contains("KB/s")
+    assert app.contains("█") || app.contains("▁")
+}
+
+test "resolvers tab lists the pool and honors selection" {
+    let app = tui.TestApp.new<Msg>(100, 32)
+    let mut_state = demo_state()
+    mut_state.tab = 1
+    mut_state.sel = 2
+    app.draw { mut v => draw(mut_state, mut v) }
+    assert app.contains("RESOLVER HEALTH")
+    assert app.contains("tls://dns.quad9.net:853")
+    assert app.contains("● dead")
+    assert app.contains("> ")
+}
+
+test "rules and logs tabs render" {
+    let app = tui.TestApp.new<Msg>(100, 32)
+    let mut_state = demo_state()
+    mut_state.tab = 2
+    app.draw { mut v => draw(mut_state, mut v) }
+    assert app.contains("SPLIT TUNNEL")
+    assert app.contains("192.168.0.0/16")
+    assert app.contains("DIRECT")
+    let app2 = tui.TestApp.new<Msg>(100, 32)
+    mut_state.tab = 3
+    app2.draw { mut v => draw(mut_state, mut v) }
+    assert app2.contains("LOG TAIL")
+    assert app2.contains("HELLO_ACK")
+}
+
+test "update handles tab switching and refresh" {
+    let mut_s = demo_state()
+    match update(mut mut_s, .Tab(2)) {
+        .Redraw => (),
+        _ => assert false,
+    }
+    assert mut_s.tab == 2
+    match update(mut mut_s, .Refresh) {
+        .Redraw => (),
+        _ => assert false,
+    }
+    assert mut_s.down_rate > 0
+    match update(mut mut_s, .Pause) {
+        .Redraw => (),
+        _ => assert false,
+    }
+    assert mut_s.paused
+}
+
+test "sparkline and rate helpers agree with the engine's HUD math" {
+    assert rate_str(0) == "0B/s"
+    assert rate_str(1_000) == "1.0KB/s"
+    assert rate_str(1_500_000) == "1.5MB/s"
+    let ramp = [1u64, 2, 3, 4, 5, 6, 7, 8].to_vec()
+    assert sparkline(ramp).len() == 24
+}
