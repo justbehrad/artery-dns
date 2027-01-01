@@ -47,6 +47,15 @@
 - The `update` command only *reports* newer releases; it never downloads or
   executes anything (a censorware tool must not have a silent self-updater).
 
+- The DoH/DoT transports (A4) terminate TLS with the `tls.awslc` backend:
+  AWS-LC itself is an audited library, but this Blood binding is early and
+  **unaudited**, and the ClientHello it emits is a normal *library*
+  fingerprint — not browser-like (no uTLS mimicry exists in Blood's TLS), so
+  resolvers reached this way are distinguishable by TLS fingerprinting, and
+  SNI (and any DoH URL path) remains visible plaintext to any on-path
+  observer. ECH is not available. See docs/DOH.md for the full threat-model
+  discussion.
+
 ## Reporting
 
 See SECURITY contact in the repository README / issue tracker. Please include
