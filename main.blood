@@ -200,6 +200,14 @@ fn apply_client_flags(move cfg: artery.config.ClientConfig, args: Vec<str>) -> a
     if got_lang is .Some(v) {
         cfg.lang = artery.i18n.normalize_lang(v.clone())
     }
+    // C2 SNI family (HYBRID-TRANSPORTS §2), opt-in flags mirroring the config.
+    let got_sni = flag_value(args, "--tls-sni-override")
+    if got_sni is .Some(v) {
+        cfg.tls_sni_override = v.clone()
+    }
+    if has_flag(args, "--tls-insecure") {
+        cfg.tls_insecure = true
+    }
     let got_res = flag_value(args, "--resolvers")
     if got_res is .Some(v) {
         cfg.resolvers = Vec.new()
@@ -243,7 +251,7 @@ fn client_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.R
     let problems = artery.config.validate_client(cfg)
     if problems.len() > 0 {
         for p in problems.view_of() {
-            artery.log.error(p.clone())
+            artery.log.error(p)
         }
         return 1
     }
@@ -401,7 +409,7 @@ fn share_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.En
         return 1
     }
     let note = flag_value(args, "--note") ?? ""
-    let link = artery.config.encode_share(cfg.domain, cfg.psk, cfg.resolvers, cfg.mode, note)
+    let link = artery.config.encode_share(cfg.domain, cfg.psk, cfg.resolvers, cfg.mode, note, cfg.tls_sni_override)
     std.sys.Stdio.write_out("$link\n")?
     std.sys.Stdio.eprintln(artery.i18n.t(lang, "share.hint"))
     if has_flag(args, "--qr") {
@@ -444,6 +452,7 @@ fn import_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { 
     mut_cfg.psk = share.psk.clone()
     mut_cfg.mode = share.mode.clone()
     mut_cfg.resolvers = share.resolvers.clone()
+    mut_cfg.tls_sni_override = share.tls_sni_override.clone()
     let out_path = flag_value(args, "--out") ?? "client.json"
     let json = std.json.encode<artery.config.ClientConfig>(mut_cfg)
     if out_path == "-" {
