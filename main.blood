@@ -34,7 +34,11 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.S
         return server_cmd(args.slice(1, args.len()))?
     }
     if cmd == "client" {
-        return client_cmd(args.slice(1, args.len()))?
+        // The client may use DoH/DoT resolvers (tls.awslc). Only this
+        // subcommand pays for the TLS layer init; other commands stay pure.
+        provide { tls.awslc.Sys, tls.awslc.Live } {
+            return client_cmd(args.slice(1, args.len()))?
+        }
     }
     if cmd == "scan" {
         return scan_cmd(args.slice(1, args.len()))?
@@ -234,7 +238,7 @@ fn parse_u64_or(s: str, fallback: u64) -> u64 {
     parsed
 }
 
-fn client_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Env, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
+fn client_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Env, std.os.Libc, tls.Tls } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
     let cfg = load_client_cfg(args)?
     let problems = artery.config.validate_client(cfg)
     if problems.len() > 0 {

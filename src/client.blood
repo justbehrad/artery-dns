@@ -62,6 +62,10 @@ pub const TOKEN_DIRECT_BASE: u64 = 3_000_000_000
 /// Token band for the DNS-forwarder UDP socket (raw fd + base).
 pub const TOKEN_DNSFWD_BASE: u64 = 4_000_000_000
 
+/// Token space for TLS-transport resolver connections (DoH/DoT: raw fd +
+/// base), far above both the connection and TCP bands so no token collides.
+pub const TOKEN_TLS_BASE: u64 = 5_000_000_000
+
 /// Per-direction relay buffer cap: a relay side stops being read while its
 /// outbound buffer holds more than this; its peer's writability re-arms it.
 pub const DIRECT_BUF_CAP: u64 = 262_144
@@ -186,6 +190,14 @@ pub struct Client {
     pub last_sample_ns: u64
     pub keepalive_ticks: u64
     pub direct_waits: Vec<DirectWait>
+    // A4: DoH/DoT transports (src/dotransport.blood). tls_slots[i] describes
+    // resolver i (active = the entry was https:// or tls://), aligned BY
+    // INDEX with resolver_addrs/transports; tls_conns holds the live TLS
+    // exchanges; tls_roots is the OS trust store loaded once at startup
+    // (.None when no TLS resolver is configured).
+    pub tls_slots: Vec<artery.dotransport.TlsSlot>
+    pub tls_conns: Vec<artery.dotransport.TlsDnsConn>
+    pub tls_roots: Option<tls.TrustStore>
 }
 
 pub fn now_ns() -> u64 needs { std.sys.Clock } {
@@ -201,7 +213,7 @@ fn resolver_addr_of(addrs: Vec<std.sys.SocketAddr>, i: u64) -> std.sys.SocketAdd
 /// Encrypts a datagram and sends it as a DNS query through the resolver pool.
 /// v2 framing: u8 key_id | u32 seq BE | ciphertext || 16B tag (then base32 into
 /// the QNAME after the cid label).
-pub fn transmit(mut cl: Client, d: artery.wire.Datagram) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+pub fn transmit(mut cl: Client, d: artery.wire.Datagram) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
     let body = artery.wire.encode(d)
     let blob = artery.cryptoutil.seal_up(cl.keys, cl.cid, d.seq, body.view_of())
     let framed = std.bytes.Bytes.with_capacity(5 + blob.len())
@@ -224,8 +236,14 @@ pub fn transmit(mut cl: Client, d: artery.wire.Datagram) needs { std.sys.Net, st
         let mut_stamps = stamps
         mut_stamps.push(now)
         cl.sent_stamps.insert(target, mut_stamps)
+        let tls_slot = match cl.tls_slots.get_view(target) {
+            .Some(sv) => sv.active,
+            .None => false,
+        }
         let trans_got = cl.transports.get(target) ?? artery.dnstransport.new_transport(false)
-        if trans_got.prefer_tcp {
+        if tls_slot {
+            artery.dotransport.tls_send(mut cl, target, q.view_of())
+        } else if trans_got.prefer_tcp {
             tcp_send(mut cl, target, q.view_of())
         } else {
             let addr = resolver_addr_of(cl.resolver_addrs, target)
@@ -247,7 +265,7 @@ pub fn transmit(mut cl: Client, d: artery.wire.Datagram) needs { std.sys.Net, st
 /// Sends HELLO (session setup / re-HELLO) through the pool. HELLO consumes a
 /// DATA-band sequence number (alloc_seq) so the server can resynchronize its
 /// receive window right after it.
-pub fn send_hello(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+pub fn send_hello(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
     let d = artery.wire.make_hello(artery.sess.alloc_seq(mut cl.send), now_ns() / 1_000_000, 0, cl.down_hint.to_u16())
     cl.hello_sent_ns = now_ns()
     transmit(mut cl, d)
@@ -257,7 +275,7 @@ pub fn send_hello(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clo
 /// unacknowledged uplink into the streams' send buffers (they will be
 /// re-packetized at fresh sequence numbers), then send a fresh HELLO with the
 /// SAME cid. Open streams and their buffers survive.
-pub fn force_rehello(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+pub fn force_rehello(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
     cl.stats.rehellows = cl.stats.rehellows + 1
     artery.hud.event(mut cl.hud_state, "rehello", now_ns())
     artery.sess.requeue_inflight_data(mut cl.send, mut cl.streams)
@@ -314,7 +332,7 @@ fn conn_has_stream(cl: Client, sid: u16) -> bool {
 }
 
 /// One pump pass: retransmissions, stream packetization, polls, stream gc.
-pub fn pump(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+pub fn pump(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } {
     let now = now_ns()
     // HUD sampling: one per-second throughput delta per second (always kept,
     // it is two u64 subs and a bounded ring push).
@@ -414,7 +432,7 @@ fn ctrl_seen(cl: Client, seq: u32) -> bool {
 }
 
 /// Handles one decrypted downlink datagram.
-pub fn on_datagram(mut cl: Client, move d: artery.wire.Datagram) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+pub fn on_datagram(mut cl: Client, move d: artery.wire.Datagram) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
     cl.last_reply_ns = now_ns()
     cl.silent_rounds = 0
     if d.kind == artery.wire.KIND_HELLO_ACK {
@@ -607,7 +625,7 @@ pub fn close_stream(mut cl: Client, sid: u16) needs { std.sys.Net, std.sys.Poll,
 /// after SILENT_ROUNDS_LIMIT consecutive silent rounds the client re-HELLOs
 /// over the surviving session (streams survive). While unestablished, keep
 /// re-HELLOing on the same cadence.
-pub fn watchdog(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub fn watchdog(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, tls.Tls } {
     let now = now_ns()
     let round = jittered(cl.cfg.timeout_ms)
     if now < cl.last_watchdog_ns + round * 1_000_000 {
@@ -764,18 +782,38 @@ pub fn status_text(cl: Client) -> str needs { std.sys.Clock } {
 }
 
 /// Builds a client from config and runs the event loop until killed.
-pub fn run(move cfg: artery.config.ClientConfig) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
+pub fn run(move cfg: artery.config.ClientConfig) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
     let addrs = Vec.new<str>()
     let sock_addrs = Vec.new<std.sys.SocketAddr>()
     let transports = Vec.new<artery.dnstransport.TransportState>()
+    let tls_slots = Vec.new<artery.dotransport.TlsSlot>()
     for r in cfg.resolvers.view_of() {
-        let parsed = artery.dnstransport.parse_resolver(r.clone(), 53)
-        if parsed is .Some(triple) {
-            addrs.push(r.clone())
-            sock_addrs.push(std.sys.SocketAddr.from_ip(triple.0, triple.1))
-            transports.push(artery.dnstransport.new_transport(triple.2))
+        let ep_got = artery.dotransport.parse_endpoint(r.clone())
+        if ep_got is .Some(ep) {
+            // TLS resolver (DoH/DoT): resolve the host once for the TCP
+            // connect; SNI and the Host header keep the hostname.
+            let ip_got = artery.dotransport.resolve_endpoint_host(ep.host)
+            match ip_got {
+                .Some(ip) => {
+                    addrs.push(r.clone())
+                    sock_addrs.push(std.sys.SocketAddr.from_ip(ip, ep.port))
+                    transports.push(artery.dnstransport.new_transport(false))
+                    tls_slots.push(artery.dotransport.TlsSlot { active: true, ep: ep })
+                },
+                .None => {
+                    artery.log.error("skipping unusable TLS resolver (cannot resolve ${ep.host}): ${r}")
+                },
+            }
         } else {
-            artery.log.error("skipping unusable resolver: ${r}")
+            let parsed = artery.dnstransport.parse_resolver(r.clone(), 53)
+            if parsed is .Some(triple) {
+                addrs.push(r.clone())
+                sock_addrs.push(std.sys.SocketAddr.from_ip(triple.0, triple.1))
+                transports.push(artery.dnstransport.new_transport(triple.2))
+                tls_slots.push(artery.dotransport.TlsSlot { active: false, ep: artery.dotransport.DohEndpoint { host: "", port: 0, path: "", dot: true } })
+            } else {
+                artery.log.error("skipping unusable resolver: ${r}")
+            }
         }
     }
     if addrs.len() == 0 {
@@ -801,6 +839,24 @@ pub fn run(move cfg: artery.config.ClientConfig) -> u8 needs { std.sys.Net, std.
     } else {
         artery.balancer.MODE_FAILOVER
     }
+    // A4: DoH/DoT resolver entries. Endpoints are parsed here, hostnames are
+    // resolved once (startup, blocking) and the OS trust store is loaded when
+    // any TLS resolver is configured — a TLS resolver without roots is a hard
+    // startup error, never a silent downgrade to plain DNS.
+    let trust_got: Option<tls.TrustStore> = if artery.dotransport.needs_trust(cfg.resolvers) {
+        let t = artery.dotransport.load_trust()
+        if t is .None {
+            artery.log.error("TLS resolvers configured but no CA bundle found (tried /etc/ssl/certs/ca-certificates.crt, /etc/pki/tls/certs/ca-bundle.crt, /etc/ssl/cert.pem, SSL_CERT_FILE); install ca-certificates or set SSL_CERT_FILE")
+            return 1
+        }
+        t
+    } else {
+        .None
+    }
+    let trust = match trust_got {
+        .Some(v) => v,
+        .None => tls.TrustStore.new(),
+    }
     // Log level is read from config at each gating decision (pre-1.0 Blood has
     // no mutable module state for a global switch).
     let _ = artery.log.normalize_level(cfg.log_level)
@@ -819,7 +875,7 @@ pub fn run(move cfg: artery.config.ClientConfig) -> u8 needs { std.sys.Net, std.
         std.sys.IoError { .. } => die_fd("artery: cannot bind socks_listen (port in use?)")
     }
     std.sys.Net.set_nonblocking(listener, true) catch { std.sys.IoError { .. } => () }
-    start_client(cfg, keys, psk, key_id, cid, poll, listener, udp, sock_addrs, addrs, transports, mode, mtu)
+    start_client(cfg, keys, psk, key_id, cid, poll, listener, udp, sock_addrs, addrs, transports, tls_slots, trust, mode, mtu)
 }
 
 /// Aborts the process with a message; typed as producing an Fd so failure
@@ -861,9 +917,11 @@ fn start_client(
     move sock_addrs: Vec<std.sys.SocketAddr>,
     move addrs: Vec<str>,
     move transports: Vec<artery.dnstransport.TransportState>,
+    move tls_slots: Vec<artery.dotransport.TlsSlot>,
+    move trust: tls.TrustStore,
     mode: u8,
     mtu: u64,
-) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.os.Libc } {
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.os.Libc, tls.Tls } {
     let mirror_k = cfg.mirror_k
     let bal0 = artery.balancer.new(addrs, mode, mirror_k)
     let bal = artery.balancer.with_window(move bal0, cfg.window)
@@ -956,6 +1014,12 @@ fn start_client(
         last_sample_ns: now_ns(),
         keepalive_ticks: 0,
         direct_waits: Vec.new(),
+        tls_slots: tls_slots,
+        tls_conns: Vec.new(),
+        tls_roots: match trust.len() > 0 {
+            true => .Some(trust),
+            false => .None,
+        },
     }
     let verbose = cl.cfg.verbose
     let hud = cl.hud
@@ -1023,6 +1087,9 @@ fn start_client(
         last_sample_ns: _lsn,
         keepalive_ticks: _kt,
         direct_waits: dwaits,
+        tls_slots: _slots,
+        tls_conns: tls_conns,
+        tls_roots: _roots,
     } = cl
     std.sys.Net.close_quiet(move udp)
     std.sys.Net.close_quiet(move listener)
@@ -1056,6 +1123,8 @@ fn start_client(
         std.sys.Net.close_quiet(move a_fd)
         std.sys.Net.close_quiet(move b_fd)
     })
+    // A4: close TLS-transport connections (TLS object + socket).
+    artery.dotransport.tls_drain(move tls_conns)
     std.crypto.AesGcmKey.wipe(mut keys.up_key)
     std.crypto.AesGcmKey.wipe(mut keys.down_key)
     code
@@ -1138,7 +1207,7 @@ fn cl_down_hint_idle(cfg: artery.config.ClientConfig) -> u64 {
 }
 
 /// The event loop.
-fn serve(mut cl: Client, verbose: bool, hud: bool) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Dns } {
+fn serve(mut cl: Client, verbose: bool, hud: bool) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Dns, tls.Tls } {
     let udp_raw = cl.udp.borrow().raw_fd().to_u64()
     let listener_raw = cl.listener.borrow().raw_fd().to_u64()
     watch_fd(mut cl, udp_raw, TOKEN_UDP, false) catch { std.sys.IoError { .. } => () }
@@ -1156,6 +1225,7 @@ fn serve(mut cl: Client, verbose: bool, hud: bool) -> u8 needs { std.sys.Net, st
     let events = Vec.new<std.sys.PollEvent>()
     try {
         loop {
+        artery.dotransport.tls_pump(mut cl)
         pump(mut cl)
         watchdog(mut cl)
         maybe_scan(mut cl)
@@ -1192,6 +1262,12 @@ fn serve(mut cl: Client, verbose: bool, hud: bool) -> u8 needs { std.sys.Net, st
                     accept_all(mut cl)
                 } else if tok == TOKEN_HTTP_LISTENER {
                     accept_http_all(mut cl)
+                } else if tok >= TOKEN_TLS_BASE {
+                    if writable {
+                        artery.dotransport.tls_writable(mut cl, tok - TOKEN_TLS_BASE)
+                    } else {
+                        artery.dotransport.tls_readable(mut cl, tok - TOKEN_TLS_BASE)
+                    }
                 } else if tok >= TOKEN_DNSFWD_BASE {
                     dnsfwd_readable(mut cl)
                 } else if tok >= TOKEN_DIRECT_BASE {
@@ -1246,7 +1322,7 @@ fn drop_poll(mut cl: Client, raw: u64) needs { std.sys.Poll } {
     }
 }
 
-fn drain_udp(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+fn drain_udp(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
     // One buffer reused across the whole drain (v2: no per-datagram allocation).
     let buf = std.bytes.Bytes.with_capacity(65535)
     loop {
@@ -1268,7 +1344,9 @@ fn drain_udp(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, s
 
 /// Parses one DNS reply (UDP or TCP), scores the resolver, and dispatches the
 /// decrypted datagram. `from_idx` is Some for TCP (address is not comparable).
-fn handle_dns_reply(mut cl: Client, buf: [u8], from_idx: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+/// pub: the DoH/DoT transports (src/dotransport.blood) dispatch extracted DNS
+/// messages through this same path.
+pub fn handle_dns_reply(mut cl: Client, buf: [u8], from_idx: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
     if buf.len() < 12 {
         return ()
     }
@@ -1562,7 +1640,7 @@ fn flush_tcp(mut c: artery.dnstransport.ResolverTcp) needs { std.sys.Net } {
 
 /// Readable event on a resolver TCP connection: read, extract framed DNS
 /// messages, dispatch them, then close (one in-flight query per connection).
-fn tcp_readable(mut cl: Client, raw: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+fn tcp_readable(mut cl: Client, raw: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
     let mut_found: u64 = std.u64.MAX
     let items = cl.tcp.view_linear()
     for i in 0..items.len() {
@@ -2584,7 +2662,7 @@ fn dnsfwd_query(mut cl: Client, qaddr: std.sys.SocketAddr, q: [u8]) needs { std.
 /// Stream delivery for a DNS-forwarded query: reassemble the framed reply,
 /// rewrite the id back to the client's original, answer the UDP querier, BYE
 /// the stream. EOF without a complete frame (or corruption) cleans up.
-fn dnsfwd_delivery(mut cl: Client, sid: u16, data: [u8], eof: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+fn dnsfwd_delivery(mut cl: Client, sid: u16, data: [u8], eof: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
     let took = artery.dnsfwd.pending_take_by_sid(mut cl.dns_pending, sid)
     let got = match took {
         .Some(v) => v,

@@ -50,6 +50,24 @@ automatically tries the same resolver over TCP/53 and remembers the working
 transport (reverting after 4 TCP failures). Servers open a TCP listener when
 `listen_tcp` is set; TCP conns idle > 30 s are collected.
 
+TLS transports (A4) ride the same DNS messages inside TLS 1.3:
+
+- `https://host[:port][/path]` — **DoH** (RFC 8484). Default port 443, path
+  `/dns-query`. One GET per exchange: `GET <path>?dns=<base64url(query wire)>`
+  with `Host`, `Accept: application/dns-message`, `Connection: close` (ALPN
+  `http/1.1`). The reply must answer HTTP 200; the DNS message is the
+  Content-Length-bounded body, or read-to-end when no Content-Length is
+  present. There is no base32/base64 around the tunnel payload beyond the
+  `?dns=` parameter encoding — the same wire bytes as the UDP path.
+- `tls://host[:port]` — **DoT** (RFC 7858). Default port 853. RFC 7766
+  framing inside TLS, one query per connection, closed after the reply
+  (RFC 9150: no ALPN offer).
+- Both resolve the entry's hostname once at startup; SNI always carries the
+  hostname (never the IP), certificate chains are validated against the OS
+  trust store, and startup fails loudly when a TLS resolver is configured
+  without a usable trust store. A failed or timed-out TLS exchange strikes
+  the resolver exactly like a UDP timeout, so pool rotation is uniform.
+
 ## Framing
 
 Framed uplink payload (after base32):
