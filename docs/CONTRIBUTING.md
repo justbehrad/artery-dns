@@ -30,6 +30,32 @@ updated PROTOCOL.md section** in the same PR.
 - Every bug fixed here ships with a regression test (see the sess tests for
   the pattern: seq wrap, EOF, re-HELLO resync, id reuse…).
 
+## Lint policy
+
+`blood lint` warnings block CI. `blood-lint.json` allow-lists exactly two rule
+codes — `empty_catch_swallow` and `silent_catch` — because this codebase's
+non-blocking IO idiom IS `catch IoError => fallback` (EAGAIN handling,
+best-effort `set_nonblocking`); that pattern accounted for ~70 of the 107
+findings that kept CI red before v2.1. Everything else (unwired_export,
+conditional_assert, needless_clone, ...) is enforced: if you introduce one,
+fix it. Structural rules have caught real dead code (the unwired HTTP proxy,
+unwired keepalives) — keep them loud.
+
+## Local end-to-end test
+
+`tests/e2e/e2e.sh` runs the REAL pipeline with no mocks: it builds nothing
+itself (pass the binary), starts a fake recursive resolver (tests/e2e/
+forwarder.py), the artery server, the client, and an HTTP origin, then pulls
+traffic through SOCKS5, HTTP CONNECT, plain-HTTP forward proxying, and a
+52 KB multi-packet transfer. It found the v2.0 server startup crash, the
+stream-id recycling bug, the never-wired HTTP listener and an event-loop DoS.
+Run it before merging anything that touches client.blood, server.blood or
+sess.blood — it needs the binary, python3 and curl only:
+
+```sh
+blood build -o artery && bash tests/e2e/e2e.sh ./artery
+```
+
 ## PR checklist
 
 1. `blood check`, `blood test`, `blood lint` all clean.

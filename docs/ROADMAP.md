@@ -1,147 +1,99 @@
-# Artery roadmap (post-v2) — work split for contributors
+# Artery roadmap
 
-v2 shipped the audited correctness/security/transport backlog (see
-CHANGELOG.md). This file is the **master plan for what comes next**, split
-into two independent tracks so multiple contributors can work **without
-stepping on each other**. Read the "Working together" section first.
+**Status after v2.1 (2027-01-02):** every item of the old post-v2 roadmap
+(A1–A6, B1–B6) is delivered or explicitly re-scoped below — nothing was
+silently dropped. The old "parked" ideas are resolved the same way. What
+follows is the NEW plan, ordered by impact on people who need the tunnel
+during a blackout.
 
----
+## Delivered in v2.1 (for the record)
 
-## Working together without breaking each other
+| Old item | Where it landed |
+|---|---|
+| A1 per-resolver congestion polish / pacing | `sess.pacing_gap_ns` + client pump (`pacing`, default on); burst shaping test |
+| A2 resolver pool intelligence | `scan --save resolvers.json`, `history_file` seeding, throughput accounting (`on_reply_bytes`), port-5353 entries already generic |
+| A3 robustness fuzzing | property tests for b32/dnsmsg/sess with fixed PRNG seeds; byte-exact v2 interop vectors (`src/wirevectors.blood`) |
+| A4 DoH/DoT transports | `https://` (RFC 8484) + `tls://` (RFC 7858), AWS-LC TLS, live-verified; `docs/DOH.md` |
+| A5 fragmentation/pacing extras | EDNS0 padding (`edns_pad`, RFC 8467-style); the 63-char label split was already exact; TTL-cached negative answers evaluated and *rejected* (changes visible behavior per resolver, fragile win — see "declined") |
+| A6 multipath aggregation v2 | RTT-aware retransmit routing (`pick_fastest`); aggregate-mode window split was already in |
+| B1 Android experience | `scripts/install-termux.sh`, DEPLOY/README Termux sections, GUIDE-FA; QR handled honestly: `share --qr` prints local-rendering instructions — **never** paste PSK links into web QR generators |
+| B2 GUI/dashboard | HUD phase 1 (throughput, sparkline, events ring); tray/Tauri app stays below |
+| B3 onboarding to zero | `artery setup` wizard (unattended flags), hardened idempotent `install-server.sh`, `docs/GUIDE-FA.md` |
+| B4 split tunneling + DNS server mode | `rules.blood` + `rules_file`, local-dial relay; `dns_listen`/`dns_forward` tunnel DNS forwarder |
+| B5 i18n | `src/i18n.blood`, `--lang fa`, client `lang`; Persian guide |
+| B6 server admin surface | config (`admin_listen`/`control_token`, loopback-validated) is in; the control-socket protocol is re-scoped below |
+| Parked: interop test vectors | DONE — `src/wirevectors.blood` + PROTOCOL.md section |
+| Parked: reproducible builds | DONE — pinned toolchain 0.0.30, committed package.lock, SOURCE_DATE_EPOCH in release CI |
+| Parked: free-infrastructure recipes | DONE — `docs/FREE-INFRA.md` (dated, honest caveats) |
+| Parked: Tor bootstrap channel | re-scoped below |
 
-### File ownership (the one rule)
+## New roadmap (what actually comes next)
 
-Every file in `src/` has ONE owner track. You only edit files your track
-owns. Shared files are frozen contracts — changing them requires a sync PR
-tagged `contract:` that BOTH tracks review.
+### Track C — filter resistance (the point)
 
-| File(s) | Owner | Notes |
-|---|---|---|
-| `src/sess.blood`, `src/balancer.blood`, `src/dnstransport.blood` | **Track A** | transport/ARQ core |
-| `src/client.blood`, `src/server.blood` | **Track A** (structure) + Track B (features, see below) | A owns the event loops; B adds *feature modules* A has wired entry points for |
-| `src/wire.blood`, `src/cryptoutil.blood` | **frozen contract** | changes = breaking protocol → `contract:` PR + version bump |
-| `src/config.blood` | **frozen contract** | add fields freely, but validation semantics need both tracks' OK |
-| `src/socks5.blood`, `src/httpproxy.blood`, `src/log.blood`, `src/scan.blood` | **Track B** | proxy surface + diagnostics |
-| `main.blood` | **Track B** | CLI/UX |
-| `docs/*.md`, `examples/*` | whoever ships the feature | update in the same PR |
+1. **DoH/DoT end-to-end hardening** (P1, M) — the transports work and are
+   live-verified; harden the edges: connection reuse across queries (one TLS
+   session per resolver instead of per exchange), scanner probes for
+   `https://`/`tls://` entries (today the scanner probes UDP only), and
+   retry semantics when a TLS resolver fails its handshake mid-session.
+2. **Server-side DoH/DoT fronting recipe** (P1, M) — a documented reverse
+   proxy (nginx/Caddy) fronting the artery NS over 443 so the authoritative
+   endpoint itself is reachable when only HTTPS egress survives.
+3. **SNI strategy** (P2, M) — document and test fronting domains / domain
+   fronting viability honestly per provider; ECH when Blood's TLS grows it.
+4. **Traffic-shaping study** (P2, S) — measure how `pad_pow2` + pacing +
+   idle backoff actually look on the wire vs a normal resolver's traffic;
+   publish the capture methodology.
 
-### Branch & PR workflow
+### Track D — operations & reach
 
-1. **Branch naming**: `a/<feature>` for Track A, `b/<feature>` for Track B —
-   e.g. `a/doh-transport`, `b/android-termux`.
-2. **One feature per branch**, rebased on `main` before opening a PR. Never
-   merge your own PR.
-3. **Small PRs**: one feature, tests included, docs updated. A PR that touches
-   a frozen-contract file must be labeled `contract:` and mentioned in the
-   group chat BEFORE the work starts, so the other track plans around it.
-4. **The compiler is the referee**: `blood check && blood test && blood lint`
-   must pass; CI enforces it on every PR. Because Blood is strict about
-   ownership, merge conflicts usually show up as compile errors — fix on your
-   branch after rebasing, never "quick patches" on main.
-5. **Interfaces over implementations**: when your feature needs something from
-   the other track's file, don't reach in — add a small `pub fn` to your own
-   file and let the other track wire it. The v2 integration succeeded exactly
-   this way (see CHANGELOG).
+1. **`artery admin` control surface** (P1, M) — `admin_listen`/
+   `control_token` config is in and validated (loopback-only, token ≥ 16
+   chars); ship the loopback JSON control protocol: live sessions, per-PSK
+   stats, hot PSK add/remove with graceful reload. Contract: touches
+   `server.blood`.
+2. **Android APK** (P2, L) — thin wrapper (VPNService + SOCKS) around the
+   artery binary, studying SlipNet's client; the binary stays the engine.
+3. **Desktop tray/GUI phase 2** (P2, M) — spawn/manage the client, configs in
+   `~/.artery/`.
+4. **Reproducible release attestation** (P2, S) — publish the toolchain hash
+   + build recipe next to SHA256SUMS so third parties can reproduce.
 
-### Sequencing (agreed priority)
+### Track E — correctness depth
 
-Phase 1 (both tracks, parallel): A1–A3 + B1–B3 below.
-Phase 2: the frozen-contract items (A4 DoH needs `contract:` on wire/crypto).
-Phase 3: platform (Android/GUI) once Phase 1 stabilizes.
+1. **Live e2e in CI** (P1, S) — run `tests/e2e/e2e.sh` on ubuntu-latest per
+   push (it needs only the built binary + python3).
+2. **Fuzz the parsers against a corpus** (P2, M) — seed the property tests
+   from real captures (decoy TXT, compressed QNAMEs, TC replies).
+3. **Interop vectors expansion** (P2, S) — add PONG/BYE/OPEN_ERR vectors and
+   a padded-query vector to `src/wirevectors.blood`.
 
----
+## Explicitly declined (and why — so nobody re-litigates blindly)
 
-## Track A — transports, stealth, throughput (network core)
+- **TTL-cached negative answers during scan/keepalive** (old A5): the win
+  depends on per-resolver cache behavior we cannot control or verify from the
+  client, and it makes probe traffic look different from ordinary NXDOMAIN
+  traffic. The plain probe is already one query per resolver.
+- **QUIC-based downlink** (old parked item): Blood's `quic` package exists
+  (early, ngtcp2+OpenSSL) but would double the FFI surface and pull OpenSSL
+  into a tool that currently ships only AWS-LC; the ARQ over TXT replies
+  already achieves most of the win at much smaller framing. Revisit if the
+  `quic` package matures and field data shows downlink congestion loss
+  dominating.
+- **Tor bootstrap fetch of `artery://` configs** (old parked item): the
+  client has no Tor stack and embedding one is a large, auditable surface;
+  the practical path today is distributing share links over any surviving
+  channel (the link itself is AEAD-protected content, not metadata-free
+  transport). Revisit only with a real user need from the field.
+- **Web QR generation** (old B1 stretch): a QR containing the PSK pasted into
+  a website is a credential leak; `share --qr` instead prints offline
+  rendering instructions (`qrencode -t ANSIUTF8`).
 
-### A1. Per-resolver congestion polish — P1, S
-`src/balancer.blood`, `src/sess.blood`. AIMD is in; add per-resolver windows
-instead of one global window (each resolver gets its own cwnd), and BBR-lite
-pacing between queries (spread the window's worth of queries over the RTT
-instead of bursting). Tests: burst shaping under 30 q/s caps.
+## Working together
 
-### A2. Resolver pool intelligence — P1, M
-`src/balancer.blood`, `src/client.blood`. Persist the scanner's results
-(`resolvers.json`: rtt/tunnel_ok history), score resolvers by measured
-throughput (not just RTT), auto-refresh from the background re-scan, and
-support DNS-over-TCP to port 5353 resolvers. Tests with the balancer's fake
-clock.
-
-### A3. Robustness fuzzing — P1, M
-Property tests for `b32`, `dnsmsg`, `sess` (random truncation/mutation must
-never panic; AEAD-open failures must stay silent). Blood's `blood test
---seeds` supports randomized runs.
-
-### A4. DoH / DoT transports — P0 for worst-case filtering, L, `contract:`
-The single biggest win under TLS-aware filtering: tunnel DNS over HTTPS/443
-through a CDN-fronted hostname so the traffic looks like ordinary HTTPS.
-Needs: TLS client in Blood (`pkg/tls` in the ecosystem or a std addition),
-x25519+HKDF key share, uTLS-style fingerprint mimicry if available. **This is
-a breaking protocol addition → `contract:` PR**: new resolver schemes
-`https://…`, a DoH relay config on the server (reverse proxy → the artery NS
-must still be reachable as authoritative). Reference: VayDNS's DoH/DoT
-implementation. Do NOT start before A1–A2 land.
-
-### A5. Fragmentation/pacing extras — P2, M
-Query splitting across label boundaries to dodge per-query length caps, EDNS
-padding records (RFC 8467 style) when transports allow them, TTL exploitation
-(cached negative answers to reduce query counts during scan/keepalive).
-
-### A6. Multipath aggregation v2 — P2, M
-`mode: aggregate` currently splits the window; extend it to split a SINGLE
-stream's bytes across resolvers with per-resolver RTT-aware scheduling (the
-mirror-dedup machinery is already there).
-
-## Track B — product, platform, onboarding (user surface)
-
-### B1. Android experience — P0, M→L
-Phase 1 (now): arm64 Termux instructions with a ready `install-termux.sh`,
-plus a one-command `artery share --qr`-free QR path via any QR site of the
-config URL. Phase 2: a minimal APK wrapping the binary with VPNService +
-SOCKS (study SlipNet's client and SocksDroid; keep artery's binary the engine
-so the APK stays thin).
-
-### B2. GUI/dashboard — P1, M
-Phase 1: `--hud` upgrades (per-resolver sparkline, throughput graph, recent
-events ring) using the status data already exposed by
-`client.status_text`/`hud_line`. Phase 2: a small desktop tray app (Tauri or
-native) that spawns/manages the client; configs live in `~/.artery/`.
-
-### B3. Onboarding to zero — P1, M
-`artery setup` interactive wizard (domain → key → scan → write config →
-systemd unit printout), `install-server.sh` hardening (idempotent, unattended
-mode), and a `docs/GUIDE-FA.md` illustrated Persian quick start for
-non-technical users (screenshots of Termux + Firefox proxy settings).
-
-### B4. Split tunneling + DNS server mode — P1, L
-Client-side rules (`rules.json`: DOMAIN-SUFFIX/IP-CIDR → direct|tunnel,
-mihomo-style) enforced in the SOCKS/HTTP listeners, plus
-`--dns-listen 127.0.0.1:5353` answering A/AAAA through the tunnel. Needs a
-`contract:` touch on `client.blood` (Track A co-review).
-
-### B5. i18n — P2, M
-Persian/English CLI strings (`src/i18n.blood`), `--lang fa`, and keeping
-README.fa.md + DEPLOY.fa.md synced with every user-facing change.
-
-### B6. Server admin surface — P2, M
-`artery admin` local control socket: live sessions, per-PSK stats, hot add/
-remove PSKs, graceful reload (SIGHUP). Needs a `contract:` touch on
-`server.blood`.
-
----
-
-## Ideas parked (revisit when the above lands)
-
-- **QUIC-based downlink** (Slipstream-style) for multipath congestion quality.
-- **Tor/Snowflake bootstrap channel**: fetch `artery://` configs over Tor
-  bridges when even DNS is dead (client-side fetch only; never tunnel through
-  untrusted exits).
-- **Free-infrastructure recipes** (verified 2027-01): eu.org / DigitalPlat
-  free domains → Cloudflare free DNS (parent zone) → Oracle Cloud Always Free
-  VPS (A1 halved to 2 OCPU/12 GB in June 2026; watch idle reclamation) →
-  GitHub Releases for binaries → Cloudflare Worker on YOUR own domain for
-  signed config bootstrap (`workers.dev` is commonly blocked; custom domains
-  survive). UptimeRobot free UDP monitor + healthchecks.io dead-man switch.
-- **Reproducible builds**: pinned toolchain + `SOURCE_DATE_EPOCH` so release
-  hashes are rebuildable (needed before signatures mean much).
-- **Interop test vectors**: canned HELLO/HELLO_ACK/DATA/ACK byte fixtures with
-  a fixed PSK/cid so a second implementation can be tested offline.
+Same file-ownership model as before (see `docs/CONTRIBUTING.md`): branch
+`c/<feature>` for Track C, `d/<feature>` for Track D/E, one feature per
+branch, `blood check && blood lint && blood test --engine vm` green (plus
+`tests/e2e/e2e.sh` for anything touching the event loops), wire changes need
+PROTOCOL.md in the same PR, and `blood lint` warnings are release blockers —
+the two idioms allowed in `blood-lint.json` are documented there.

@@ -18,6 +18,32 @@ SOCKS5/HTTP app ──► artery client ──► recursive resolvers ──► 
 
 ---
 
+## What v2.1 adds over v2.0
+
+The v2 wire protocol is unchanged — 2.0 and 2.1 interoperate (the framing is
+now frozen by byte-exact [interop vectors](docs/PROTOCOL.md)). v2.1 is about
+surviving more kinds of blocking and finishing the product surface:
+
+- **DoH + DoT transports** — resolver entries `https://host/path` (RFC 8484)
+  and `tls://host:853` (RFC 7858). When plain UDP/53 and even TCP/53 DNS are
+  blocked but HTTPS passes, the tunnel rides inside ordinary-looking TLS.
+  LIVE-verified against public resolvers; honest fingerprint limits in
+  [docs/DOH.md](docs/DOH.md).
+- **HTTP proxy that actually works + plain-HTTP forward proxying** — v2's
+  `http_listen` was never bound; v2.1 serves CONNECT + PAC and absolute-URI
+  GET/POST/HEAD.
+- **Split tunneling** (`rules_file`) — DOMAIN-SUFFIX / IP-CIDR (v4+v6) rules
+  decide tunnel vs local dial per target.
+- **Tunnel DNS forwarder** (`dns_listen`) — a local DNS listener answered
+  through the tunnel, so apps that ignore proxy settings still resolve.
+- **Pacing + throughput-aware pool + scan history** (`pacing`, `history_file`,
+  `artery scan --save`) — gentler query patterns, smarter resolver choice.
+- **EDNS0 padding** (`edns_pad`), control-band keepalives, decoy-TXT
+  hardening, `artery setup` wizard, en/fa CLI (`--lang fa`), upgraded HUD.
+- **Real end-to-end testing** — `tests/e2e/e2e.sh` runs the whole tunnel
+  locally (client → fake resolver → server → origin) and found four serious
+  v2 bugs, including a server startup crash that had shipped undetected.
+
 ## What v2 adds over v1
 
 v1 was a working core; v2 makes it survivable and operable. The full rationale
@@ -206,7 +232,7 @@ files. Key v2 knobs:
 | `socks_listen` / `http_listen` | `127.0.0.1:1080` / off | local proxies (HTTP listener also serves `/pac`) |
 | `domain` | – | your delegated tunnel subdomain |
 | `psk` / `psks` | – | single key / named multi-user key list (server) |
-| `resolvers` | – | `ip`, `ip:port`, `udp://…`, `tcp://…` entries |
+| `resolvers` | – | `ip`, `ip:port`, `udp://…`, `tcp://…`, `tls://…` (DoT), `https://…` (DoH) |
 | `mode` | `failover` | `failover` / `roundrobin` / `mirror` / `aggregate` |
 | `query_payload` | `110` | uplink plaintext per query (validated vs the domain budget) |
 | `down_payload` / `edns_size` | `1100` / `1232` | reply budgets (server honors the client's `down_hint`) |
@@ -218,6 +244,11 @@ files. Key v2 knobs:
 | `max_qps_per_src` | `20` | per-source token bucket (server, pre-auth) |
 | `allow_targets` / `blocked_targets` | empty | server egress filter (domain suffixes) |
 | `scan_interval_ms` | `0` | background e2e re-scan of the resolver pool |
+| `history_file` | empty | `resolvers.json` from `scan --save`; seeds pool health |
+| `rules_file` | empty | split-tunnel rules (DOMAIN-SUFFIX / IP-CIDR → direct\|tunnel) |
+| `dns_listen` / `dns_forward` | off / `1.1.1.1:53` | local DNS answered through the tunnel |
+| `edns_pad` / `pacing` | off / on | EDNS0 query padding / RTT-spread sending |
+| `lang` | `en` | CLI strings language (`en` \| `fa`) |
 | `socks_user` / `socks_pass` | empty | optional SOCKS5 auth |
 | `lang` | `en` | CLI messages language: `en` / `fa` (Persian) |
 | `log_level` / `hud` | `info` / `false` | quiet/error/info/debug / live status line |

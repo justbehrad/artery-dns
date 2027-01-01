@@ -1,5 +1,80 @@
 # Changelog
 
+## 2.1.0 — 2027-01-02 (v2 protocol unchanged; big survivability + product release)
+
+No wire-format change: 2.0 clients and 2.1 servers interoperate (byte-exact
+interop vectors now freeze the v2 framing — see docs/PROTOCOL.md).
+
+### Anti-filtering / transports
+
+- **DoH + DoT client transports** (roadmap A4): resolver entries
+  `https://host[:port][/path]` (RFC 8484) and `tls://host[:853]` (RFC 7858).
+  TLS 1.3 via AWS-LC (audited) — layers are provided only for the client
+  subcommand. LIVE-VERIFIED against cloudflare-dns.com:443 and 1.1.1.1:853
+  (real rcode-0 answers); `scripts/doh_smoke.blood` reproduces the check.
+  Honest limits: AWS-LC's ClientHello is a library fingerprint (no uTLS
+  mimicry), SNI is plaintext, ECH unavailable — this defeats plain-UDP DNS
+  blocking, not SNI-targeted blocking.
+- **EDNS0 padding option** (roadmap A5, `edns_pad`, RFC 8467-style).
+- **Pacing** (roadmap A1, `pacing`, default on): new uplink data is spread
+  over the measured RTT (srtt/cwnd per packet) instead of bursting; watchdog
+  and poll cadence keep their jitter.
+- Retransmissions route to the **fastest healthy resolver** (roadmap A6);
+  per-resolver **throughput accounting** (roadmap A2) feeds health scoring;
+  `history_file` seeds balancer health from `artery scan --save resolvers.json`.
+
+### Correctness (found by the new local e2e harness — tests/e2e/)
+
+- **Server crashed at startup** for any real domain: the FNV domain-tag
+  overflowed u64 (blood traps). Regression-tested; `tests/e2e/e2e.sh` found it
+  in five minutes — the v2 server had never once run end-to-end.
+- **The second tunnel stream usually broke**: stream-id recycling was unsound
+  (client EOF pending/lost while the server kept the old life's state — its
+  fresh bytes were dropped as stale retransmissions and the target never
+  dialed). Stream ids are now strictly monotonic per session, and session
+  reassembly self-heals a genuinely reincarnated id.
+- `suffix_match` could trap slicing attacker-controlled UTF-8 CONNECT targets
+  (authenticated remote DoS) — now byte-wise (ends_with + byte()).
+- Wall-clock step backwards (NTP) would trap every elapsed-time subtraction
+  and kill long-running tunnels — all sites go through a saturating helper.
+- Unparseable HTTP-proxy requests busy-looped the event loop (CPU DoS);
+  non-SOCKS bytes on the SOCKS port likewise — both answered and closed.
+
+### Product (roadmap B1/B2/B3/B4/B5)
+
+- **HTTP proxy listener actually works**: `http_listen` was never bound in
+  v2 (dead feature). Now CONNECT + PAC + 405, split-tunnel aware — plus
+  **plain-HTTP forward proxying** (absolute-URI GET/POST/HEAD, origin-form
+  rewrite), which v2 shipped without.
+- **Split tunneling** (`rules_file`): DOMAIN-SUFFIX / DOMAIN / IP-CIDR (v4+v6)
+  rules with a default action; `direct` targets dial locally with a bounded
+  poll-band relay (backpressure, half-close). Applied to SOCKS and HTTP.
+- **Tunnel DNS forwarder** (`dns_listen` / `dns_forward`): a local UDP DNS
+  listener relaying queries through the tunnel (RFC 7766 framing inside a
+  stream, private query-id rewriting, 5 s reaping).
+- **`artery setup`** interactive wizard (i18n-aware, unattended flags) writing
+  server.json/client.json/systemd unit; `scan --save`; `check --timeout`;
+  `share --qr` guidance (local-only QR — never paste PSK links into web QR
+  sites); version 2.1.0.
+- **HUD upgrade**: throughput bytes/s, sparkline, recent events ring.
+- **i18n**: en/fa CLI strings, `--lang fa`, client `lang` field.
+- **Keepalive**: control-band PINGs on idle polls (never wedge the window).
+- **Downlink decoy hardening**: every TXT candidate is AEAD-tested, matching
+  the scanner, so resolver-injected decoy records cannot starve the session.
+- Packaging: `install-server.sh` hardening (idempotent, unattended, checksum
+  verified), `install-termux.sh`, docs/GUIDE-FA.md (Persian user guide),
+  docs/DOH.md, docs/FREE-INFRA.md (free-stack recipes, dated caveats).
+- Tests: 133+ unit (fuzz/property for b32/dnsmsg/sess with fixed PRNG seeds),
+  byte-exact v2 interop vectors, and the local e2e harness (8 live checks).
+
+### CI
+
+- Green for the first time in the repo's history: the lint gate ships with a
+  documented blood-lint.json (the non-blocking-IO catch idiom was 70 of the
+  107 pre-existing findings), windows uses the PowerShell installer, the
+  toolchain is pinned (0.0.30) and package.lock is committed (reproducible
+  dependency hashes). Release builds add SOURCE_DATE_EPOCH.
+
 ## 2.0.0 — 2027-01-01 (protocol v2)
 
 Breaking protocol change: v1 clients/servers can never interoperate with v2
