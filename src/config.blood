@@ -254,8 +254,16 @@ pub fn budget_for(domain: str) -> u64 {
     uplink_budget(domain)
 }
 
-/// Applies a named profile: "stealth" | "balanced" | "fast". Unknown names keep
-/// the config unchanged. `fast` still respects the per-domain budget at validation.
+/// Applies a named profile:
+///
+///   stealth | balanced | fast | blackout | whitelist | public
+///
+/// `blackout` / `whitelist` / `public` are the RESOLVER-BANK presets: they
+/// fill `resolvers` from the embedded community bank (src/resolvers_ir.blood,
+/// ~750 Iranian ISP resolvers that keep answering during blackouts) ONLY when
+/// the user configured no resolvers of their own — a user's explicit
+/// `--resolvers` list is never overridden. Additive by design: the pool's
+/// strikes/failover degrade a dead bank entry back to the rest of the list.
 pub fn apply_preset(move cfg: ClientConfig, name: str) -> ClientConfig {
     if name == "stealth" {
         cfg.query_payload = 60
@@ -272,6 +280,40 @@ pub fn apply_preset(move cfg: ClientConfig, name: str) -> ClientConfig {
         cfg.poll_ms = 80
         cfg.timeout_ms = 700
         cfg.window = 32
+    } else if name == "blackout" {
+        // Full community bank, round-robin: rotation spreads probes and
+        // per-resolver rate-limit pressure across hundreds of entries while
+        // the balancer learns RTTs and strikes out the dead ones.
+        if cfg.resolvers.len() == 0 {
+            cfg.resolvers = artery.resolvers_ir.list()
+        }
+        cfg.mode = "roundrobin"
+        cfg.timeout_ms = 1500
+        cfg.poll_ms = 120
+        cfg.window = 32
+        cfg.pad_pow2 = true
+        cfg.mirror_k = 2
+    } else if name == "whitelist" {
+        // Whitelisting-ISP scenario: those resolvers forward, but slowly and
+        // with tighter caps. Narrow payloads + patient timeouts.
+        if cfg.resolvers.len() == 0 {
+            cfg.resolvers = artery.resolvers_ir.list()
+        }
+        cfg.mode = "failover"
+        cfg.query_payload = 90
+        cfg.timeout_ms = 2000
+        cfg.poll_ms = 180
+        cfg.window = 16
+        cfg.pad_pow2 = true
+    } else if name == "public" {
+        // Foreign public fallbacks only — for networks where ISP resolvers
+        // are all filtered but international UDP DNS still passes.
+        if cfg.resolvers.len() == 0 {
+            cfg.resolvers = artery.resolvers_ir.public_fallbacks()
+        }
+        cfg.mode = "mirror"
+        cfg.mirror_k = 2
+        cfg.timeout_ms = 900
     }
     // "balanced" (default) and unknown names: keep values as-is.
     cfg
@@ -542,6 +584,27 @@ test "share link roundtrip" {
     }
     assert decode_share("https://nope") is .None
     assert decode_share("artery://@@@") is .None
+}
+
+test "bank presets fill only when empty and never override the user" {
+    let b = apply_preset(default_client_cfg(), "blackout")
+    assert b.mode == "roundrobin"
+    assert b.resolvers.len() >= 600
+    let mut_user = default_client_cfg()
+    mut_user.resolvers = ["9.9.9.9"].to_vec()
+    let kept = apply_preset(mut_user, "blackout")
+    assert kept.resolvers.len() == 1
+    assert kept.mode == "roundrobin"
+    let w = apply_preset(default_client_cfg(), "whitelist")
+    assert w.mode == "failover"
+    assert w.query_payload == 90
+    assert w.resolvers.len() >= 600
+    let p = apply_preset(default_client_cfg(), "public")
+    assert p.mode == "mirror"
+    assert p.resolvers.len() == 5
+    // unknown preset: unchanged
+    let u = apply_preset(default_client_cfg(), "nope")
+    assert u.resolvers.len() == 0
 }
 
 test "presets change the right knobs" {

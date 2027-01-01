@@ -214,9 +214,10 @@ fn apply_client_flags(move cfg: artery.config.ClientConfig, args: Vec<str>) -> a
         let text = std.sys.Fs.read_text(v.clone()) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
         for line in text.lines() {
             let t = line.trim()
-            if t.len() > 0 {
-                cfg.resolvers.push(t.clone())
+            if t.len() == 0 || t.starts_with("#") || t.starts_with(";") {
+                continue ()
             }
+            cfg.resolvers.push(t.clone())
         }
     }
     if has_flag(args, "--hud") {
@@ -337,12 +338,39 @@ fn collect_resolvers(args: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
         let text = std.sys.Fs.read_text(v.clone()) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
         for line in text.lines() {
             let t = line.trim()
-            if t.len() > 0 {
-                resolvers.push(t.clone())
+            if t.len() == 0 || t.starts_with("#") || t.starts_with(";") {
+                continue ()
             }
+            resolvers.push(t.clone())
         }
     }
     resolvers
+}
+
+/// Keeps at most `limit` entries by even stride (1 = first only, 0 = all).
+/// A 750-entry bank scanned sequentially would take many minutes at 1.5 s
+/// timeouts; `--limit 40` samples it spread across the whole file instead of
+/// only the head (thefeed-style: probe wide, rank by latency, then scan the
+/// survivors in full).
+fn sample_stride(move list: Vec<str>, limit: u64) -> Vec<str> {
+    let n = list.len()
+    if limit == 0 || n <= limit {
+        return list
+    }
+    let out = Vec.new<str>()
+    let stride = (n + limit - 1) / limit
+    loop (mut_i: u64 = 0) {
+        if mut_i >= limit {
+            break ()
+        }
+        let at = mut_i * stride
+        if at >= n {
+            break ()
+        }
+        out.push(list.get(at) ?? "")
+        continue(mut_i + 1)
+    }
+    out
 }
 
 fn scan_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
@@ -364,7 +392,9 @@ fn scan_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Ran
         std.sys.Stdio.eprintln(artery.i18n.t(lang, "scan.need_args"))
         return 1
     }
-    artery.scan.run_with_save(domain, psk, resolvers, timeout_ms, csv, save_path)?
+    let limit = parse_u64_or(flag_value(args, "--limit") ?? "", 0)
+    let sampled = sample_stride(resolvers, limit)
+    artery.scan.run_with_save(domain, psk, sampled, timeout_ms, csv, save_path)?
 }
 
 /// Quick self-test: probe every configured resolver end-to-end; exit 0 only if
@@ -528,6 +558,21 @@ test "flag parsing" {
     assert has_flag(args, "--domain")
     assert flag_value(args, "--domain") == Option.Some("t.example.com")
     assert flag_value(args, "--missing") is .None
+}
+
+test "stride sampling keeps spread and honors limits" {
+    let l = ["a", "b", "c", "d", "e", "f", "g", "h", "i"].to_vec()
+    let all = sample_stride(l.clone(), 0)
+    assert all.len() == 9
+    let three = sample_stride(l.clone(), 3)
+    assert three.len() == 3
+    assert three[0] == "a"
+    assert three[2] == "g"
+    let one = sample_stride(l.clone(), 1)
+    assert one.len() == 1
+    assert one[0] == "a"
+    let big = sample_stride(l.clone(), 20)
+    assert big.len() == 9
 }
 
 test "numeric flag fallback" {

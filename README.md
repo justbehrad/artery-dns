@@ -68,7 +68,9 @@ lives in [docs/PROTOCOL.md](docs/PROTOCOL.md) and [CHANGELOG.md](CHANGELOG.md):
   resolvers that randomize case).
 - **Product surface** — `artery://` share links, `share`/`import`/`check`/
   `update` commands, an HTTP-CONNECT proxy + PAC file next to SOCKS5, optional
-  SOCKS auth, `--hud` live status, presets (`--preset stealth|balanced|fast`),
+  SOCKS auth, `--hud` live status, presets (`--preset stealth|balanced|fast|blackout|whitelist|public` — the
+  last three fill the embedded 754-entry Iranian resolver bank when you
+  configure no resolvers yourself),
   profiles, a real CLI dashboard of resolver health.
 
 ## Features

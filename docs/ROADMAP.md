@@ -61,6 +61,15 @@ and the acceptance checklist every hybrid PR must pass).
    user's own domain relaying `/dns-query` to the VPS over the existing
    TCP-DNS path; `docs/HYBRID-TRANSPORTS.md` §3 is the recipe, ship it as
    DEPLOY docs + a worked example config.
+3b. **Bank scanner v2 — CIDR probe + /24 expansion** (P2, M; adopted from
+   thefeed's scanner): probe IP ranges (`x.y.z.0/24`) to DISCOVER new
+   working resolvers, and when an entry verifies tunnel_ok, sample its /24
+   neighbors (same ISP, usually same fate) into a second ranked pass;
+   results fold back into the bank via `scan --save` + `history_file`.
+   Ship behind `scan --expand-24` with a hard candidate cap. The embedded
+   bank (`resolvers_ir`, 754 entries) and the `blackout`/`whitelist`/
+   `public` presets landed in 2.1; `scan --limit N` stride sampling exists
+   for cheap wide passes.
 4. **Non-blocking dials** (P1, M) — audit O-01, the biggest remaining
    availability bug (one slow upstream freezes the loop).
 5. **Traffic-shaping study** (P2, S) — measure how `pad_pow2` + pacing +
