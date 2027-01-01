@@ -1,37 +1,86 @@
-/// Configuration structs and small helpers shared by the CLI subcommands.
+/// Configuration structs, budget math, validation, presets and share-URI helpers.
+///
+/// v2 adds: TCP transport, multi-PSK servers, egress filters, congestion knobs,
+/// padding/compression switches, log levels, HUD, HTTP proxy listener, and the
+/// `artery://` share-link format. Validation is loud: a bad config aborts at
+/// startup with a specific message instead of silently degrading (the v1 failure
+/// mode that produced 0.0.0.0 stub addresses and doomed queries).
 namespace artery.config
+
+/// One configured PSK on the server (multi-user). `key` is base64, 32 raw bytes.
+@derive(std.Json)
+pub struct PskEntry {
+    pub name: str = ""
+    pub key: str = ""
+}
 
 /// Server configuration (`server.json`).
 @derive(std.Json)
 pub struct ServerConfig {
     pub listen: str = "0.0.0.0:53"
+    pub listen_tcp: str = ""       // e.g. "0.0.0.0:5353"; empty = TCP transport off
     pub domain: str = ""
-    pub psk: str = ""              // base64, 32 raw bytes
+    pub psk: str = ""              // base64, 32 raw bytes (single-user; legacy)
+    pub psks: Vec<PskEntry> = Vec.new()  // multi-user; each derives its own key_id
     pub upstream: str = "direct"   // "direct" | "tcp:host:port"
     pub max_sessions: u64 = 256
     pub down_payload: u64 = 1100   // max TXT payload bytes per reply
-    pub verbose: bool = false
+    pub edns_size: u16 = 1232      // advertised reply budget (client sends its own)
+    pub window: u64 = 16           // max in-flight downlink packets
+    pub initial_window: u64 = 4    // AIMD slow-start floor
+    pub rto_min_ms: u64 = 300
+    pub rto_max_ms: u64 = 3000
+    pub max_qps_per_src: u64 = 20  // per-source token bucket; 0 = off
+    pub pad_pow2: bool = true      // pad plaintexts to power-of-two sizes
+    pub compress: bool = false     // deflate DATA payloads when it saves bytes
+    pub allow_targets: Vec<str> = Vec.new()      // egress filter (domain suffixes); empty = all
+    pub blocked_targets: Vec<str> = Vec.new()    // egress deny list
+    pub log_level: str = "info"    // quiet | error | info | debug
+    pub verbose: bool = false      // legacy: implies "debug" behavior for stats
 }
 
 /// Client configuration (`client.json`).
 @derive(std.Json)
 pub struct ClientConfig {
     pub socks_listen: str = "127.0.0.1:1080"
+    pub http_listen: str = ""      // e.g. "127.0.0.1:8080"; empty = HTTP proxy off
     pub domain: str = ""
     pub psk: str = ""              // base64, 32 raw bytes — same as the server's
-    pub resolvers: Vec<str> = Vec.new()
-    pub mode: str = "failover"     // failover | roundrobin | mirror
+    pub resolvers: Vec<str> = Vec.new()  // bare / "udp://host:port" / "tcp://host:port"
+    pub mode: str = "failover"     // failover | roundrobin | mirror | aggregate
     pub mirror_k: u64 = 2
-    pub query_payload: u64 = 120   // uplink bytes per DNS query (qname budget)
+    pub query_payload: u64 = 110   // uplink plaintext bytes per DNS query (validated vs budget)
     pub down_payload: u64 = 1100   // TXT payload the client can parse per reply
-    pub window: u64 = 32           // in-flight packet cap
+    pub edns_size: u16 = 1232
+    pub window: u64 = 32           // max in-flight packet cap (congestion ceiling)
+    pub initial_window: u64 = 4    // AIMD slow-start floor
+    pub rto_min_ms: u64 = 300
+    pub rto_max_ms: u64 = 3000
     pub poll_ms: u64 = 100         // poll interval while streams are open
-    pub idle_poll_ms: u64 = 2000   // keepalive poll when idle
+    pub idle_poll_ms: u64 = 2000   // keepalive poll when idle (backs off to idle_backoff_max_ms)
+    pub idle_backoff_max_ms: u64 = 60000
     pub timeout_ms: u64 = 900      // watchdog: no reply for this long -> failover
-    pub verbose: bool = false
+    pub pad_pow2: bool = true      // pad plaintexts to power-of-two sizes (stealth)
+    pub compress: bool = false     // deflate DATA payloads when it saves bytes
+    pub scan_interval_ms: u64 = 0  // background e2e re-scan; 0 = off
+    pub socks_user: str = ""       // optional SOCKS5 user/pass auth
+    pub socks_pass: str = ""
+    pub hud: bool = false          // live status line while running
+    pub log_level: str = "info"    // quiet | error | info | debug
+    pub verbose: bool = false      // legacy: implies "debug" behavior for stats
 }
 
-/// Scanner options are CLI flags only; the scanner prints findings as JSON.
+/// `artery://` share links: the whole client bootstrap in one pasteable string.
+@derive(std.Json)
+pub struct ShareConfig {
+    pub v: u64 = 2
+    pub domain: str = ""
+    pub psk: str = ""
+    pub resolvers: Vec<str> = Vec.new()
+    pub mode: str = "failover"
+    pub note: str = ""
+}
+
 /// Base64 (standard alphabet, no padding) helpers used for PSKs and key output.
 pub fn b64_encode(data: [u8]) -> str {
     let n = std.enc.base64_encoded_len(data.len(), std.enc.Base64.StandardNoPad)
@@ -44,13 +93,47 @@ pub fn b64_decode(s: str) -> Vec<u8> fails { std.Malformed } {
     std.enc.base64_decode_vec(s, std.enc.Base64.StandardNoPad)?
 }
 
+/// URL-safe base64 (no padding) for share links (survives chat apps verbatim).
+pub fn b64url_encode(data: [u8]) -> str {
+    let n = std.enc.base64_encoded_len(data.len(), std.enc.Base64.UrlNoPad)
+    let out = Vec.filled<u8>(n, 0u8)
+    let _ = std.enc.base64_encode_into(data, std.enc.Base64.UrlNoPad, mut out)
+    std.bytes.to_str(out.view_of()) catch { std.Malformed { .. } => "" }
+}
+
+pub fn b64url_decode(s: str) -> Vec<u8> fails { std.Malformed } {
+    std.enc.base64_decode_vec(s, std.enc.Base64.UrlNoPad)?
+}
+
+/// Parses "host:port", "host", "[v6]:port", bare "v6". Bad input is .None —
+/// callers must fail loudly at startup (v1 silently substituted 0.0.0.0 here).
 pub fn parse_host_port(s: str, default_port: u16) -> Option<(std.sys.IpAddr, u16)> {
+    if s.starts_with("[") {
+        // [v6]:port
+        let close = s.find("]") catch { std.NotFound {} => return .None }
+        let inner = s[1..close].clone()
+        let ip = std.sys.IpAddr.parse(inner) catch { std.Malformed { .. } => return .None }
+        let rest = s[close + 1..s.len()].clone()
+        if rest.starts_with(":") {
+            let port = try {
+                std.num.parse_u64(rest[1..rest.len()].clone())?
+            } catch {
+                std.Malformed { .. } => 0,
+                std.Overflow {} => 0,
+            }
+            if port == 0 || port > 65535 {
+                return .None
+            }
+            return .Some((ip, port.to_u16()))
+        }
+        return .Some((ip, default_port))
+    }
     let parts = s.split(":")
     if parts.len() == 1 {
-        let ip = std.sys.IpAddr.parse(parts[0]) catch { std.Malformed { .. } => stub_ip() }
+        let ip = std.sys.IpAddr.parse(parts[0]) catch { std.Malformed { .. } => return .None }
         .Some((ip, default_port))
     } else if parts.len() == 2 {
-        let ip = std.sys.IpAddr.parse(parts[0]) catch { std.Malformed { .. } => stub_ip() }
+        let ip = std.sys.IpAddr.parse(parts[0]) catch { std.Malformed { .. } => return .None }
         let port = try {
             std.num.parse_u64(parts[1])?
         } catch {
@@ -63,7 +146,7 @@ pub fn parse_host_port(s: str, default_port: u16) -> Option<(std.sys.IpAddr, u16
         .Some((ip, port.to_u16()))
     } else {
         // Bare IPv6 (no port): contains more than one ':'.
-        let ip = std.sys.IpAddr.parse(s) catch { std.Malformed { .. } => stub_ip() }
+        let ip = std.sys.IpAddr.parse(s) catch { std.Malformed { .. } => return .None }
         .Some((ip, default_port))
     }
 }
@@ -101,20 +184,230 @@ pub fn domain_ok(domain: str) -> bool {
     true
 }
 
-/// Uplink QNAME budget: 252 wire bytes minus the cid label (9) and domain.
-pub fn uplink_budget(domain: str) -> u64 {
-    // Wire: len(1)+cid(8) + payload labels + domain + zero. Start from 252 and
-    // subtract the parts we cannot shrink.
-    let mut_dom: u64 = 1
+/// Wire length of the tunnel domain when encoded as DNS labels.
+pub fn domain_wire_len(domain: str) -> u64 {
+    let mut_dom: u64 = 0
     for label in domain.split(".") {
         if label.len() > 0 {
             mut_dom = mut_dom + 1 + label.len()
         }
     }
-    let fixed = 252 - (1 + 8) - mut_dom
-    // Base32 inflates bytes by 8/5; label framing costs one byte per 63 chars.
-    let b32_chars = fixed - (fixed / 64)
-    artery.b32.decoded_len(b32_chars) - 8
+    mut_dom
+}
+
+/// The largest uplink PLAINTEXT payload that fits one DNS query for `domain`.
+///
+/// v2 accounting (exact, replaces the v1 estimate that silently destroyed
+/// payloads): framed = key_id(1) + seq(4) + ciphertext(=plaintext) + tag(16),
+/// so framing costs 21 bytes; base32 inflates by 8/5; labels split at 63 chars;
+/// the QNAME budget is 253 wire bytes total (cid label 9 incl. length byte,
+/// one separator before the domain, terminating zero).
+/// Max base32 chars c with c + ceil(c/63) <= budget (labels split at 63).
+pub fn budget_chars(budget: u64) -> u64 {
+    loop (c: u64 = budget) {
+        if c == 0 {
+            return 0
+        }
+        let labels = (c + 62) / 63
+        if c + labels <= budget {
+            return c
+        }
+        continue(c - 1)
+    }
+}
+
+/// Max framed bytes f with encoded_len(f) = (f*8+4)/5 <= c, minus the 21-byte
+/// v2 framing (key_id 1 + seq 4 + GCM tag 16). Returns the max PLAINTEXT bytes.
+pub fn chars_to_payload(c: u64) -> u64 {
+    let f_max = (c * 5) / 8
+    if f_max < 21 + 8 {
+        return 0
+    }
+    f_max - 21
+}
+
+pub fn uplink_budget(domain: str) -> u64 {
+    let domwire = domain_wire_len(domain)
+    // QNAME wire: cid label(1+8) + payload labels(L + c, length-prefixed —
+    // no dots on the wire) + domain labels(domwire) + zero terminator(1) <= 253.
+    if 253 < 9 + domwire + 1 {
+        return 0
+    }
+    let budget = 253 - 9 - domwire - 1
+    if budget < 9 {
+        return 0
+    }
+    chars_to_payload(budget_chars(budget))
+}
+
+/// Name of the uplink budget check used in error messages.
+pub fn budget_for(domain: str) -> u64 {
+    uplink_budget(domain)
+}
+
+/// Applies a named profile: "stealth" | "balanced" | "fast". Unknown names keep
+/// the config unchanged. `fast` still respects the per-domain budget at validation.
+pub fn apply_preset(move cfg: ClientConfig, name: str) -> ClientConfig {
+    if name == "stealth" {
+        cfg.query_payload = 60
+        cfg.window = 8
+        cfg.poll_ms = 150
+        cfg.mode = "failover"
+        cfg.pad_pow2 = true
+        cfg.compress = false
+        cfg.timeout_ms = 1200
+        cfg.idle_poll_ms = 3000
+    } else if name == "fast" {
+        cfg.pad_pow2 = false
+        cfg.compress = true
+        cfg.poll_ms = 80
+        cfg.timeout_ms = 700
+        cfg.window = 32
+    }
+    // "balanced" (default) and unknown names: keep values as-is.
+    cfg
+}
+
+/// Validates a client config; returns one message per problem (empty = ok).
+pub fn validate_client(cfg: ClientConfig) -> Vec<str> {
+    let problems = Vec.new<str>()
+    if !domain_ok(cfg.domain) {
+        problems.push("invalid tunnel domain: ${cfg.domain} (use lowercase labels like t.yourdomain.com)".clone())
+    }
+    let psk_ok = try {
+        let _ = psk_bytes(cfg.psk.clone())?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    if !psk_ok {
+        problems.push("psk must be the base64 output of `artery keygen` (32 raw bytes)".clone())
+    }
+    if cfg.resolvers.len() == 0 {
+        problems.push("no resolvers configured (--resolvers or --resolver-file)".clone())
+    }
+    for r in cfg.resolvers.view_of() {
+        if !resolver_entry_ok(r.clone()) {
+            problems.push("bad resolver entry: ${r} (use ip, ip:port, udp://ip:port or tcp://ip:port)".clone())
+        }
+    }
+    let budget = uplink_budget(cfg.domain)
+    if cfg.query_payload > budget {
+        problems.push("query_payload ${cfg.query_payload} exceeds the ${budget}-byte budget for domain ${cfg.domain}; lower query_payload (scan's max_ping reports this) or use a shorter domain".clone())
+    }
+    if cfg.query_payload < 8 {
+        problems.push("query_payload below 8 bytes cannot carry any datagram".clone())
+    }
+    if cfg.down_payload > 65000 {
+        problems.push("down_payload above 65000 overflows the DNS TXT length field".clone())
+    }
+    if cfg.window < cfg.initial_window {
+        problems.push("window must be >= initial_window".clone())
+    }
+    if cfg.http_listen.len() > 0 {
+        if parse_host_port(cfg.http_listen.clone(), 8080) is .None {
+            problems.push("bad http_listen address: ${cfg.http_listen}".clone())
+        }
+    }
+    if parse_host_port(cfg.socks_listen.clone(), 1080) is .None {
+        problems.push("bad socks_listen address: ${cfg.socks_listen}".clone())
+    }
+    problems
+}
+
+/// Validates a server config; returns one message per problem (empty = ok).
+pub fn validate_server(cfg: ServerConfig) -> Vec<str> {
+    let problems = Vec.new<str>()
+    if !domain_ok(cfg.domain) {
+        problems.push("invalid tunnel domain: ${cfg.domain}".clone())
+    }
+    let mut_have_psk: bool = false
+    if cfg.psk.len() > 0 {
+        let ok = try {
+            let _ = psk_bytes(cfg.psk.clone())?
+            true
+        } catch {
+            std.Malformed { .. } => false
+        }
+        if !ok {
+            problems.push("bad psk (must be base64 of 32 bytes)".clone())
+        }
+        mut_have_psk = true
+    }
+    for p in cfg.psks.view_of() {
+        let ok = try {
+            let _ = psk_bytes(p.key.clone())?
+            true
+        } catch {
+            std.Malformed { .. } => false
+        }
+        if !ok {
+            problems.push("bad psk entry \"${p.name}\" (must be base64 of 32 bytes)".clone())
+        }
+        mut_have_psk = true
+    }
+    if !mut_have_psk {
+        problems.push("server needs --psk or psks entries".clone())
+    }
+    if cfg.down_payload > 65000 {
+        problems.push("down_payload above 65000 overflows the DNS TXT length field".clone())
+    }
+    if cfg.edns_size < 512 {
+        problems.push("edns_size below 512 is not a legal DNS payload size".clone())
+    }
+    if cfg.window < cfg.initial_window {
+        problems.push("window must be >= initial_window".clone())
+    }
+    if parse_host_port(cfg.listen.clone(), 53) is .None {
+        problems.push("bad listen address: ${cfg.listen}".clone())
+    }
+    if cfg.listen_tcp.len() > 0 {
+        if parse_host_port(cfg.listen_tcp.clone(), 5353) is .None {
+            problems.push("bad listen_tcp address: ${cfg.listen_tcp}".clone())
+        }
+    }
+    problems
+}
+
+/// Cheap syntax check for a resolver entry (udp://, tcp://, bare host[:port]).
+pub fn resolver_entry_ok(entry: str) -> bool {
+    if entry.starts_with("udp://") {
+        return parse_host_port(entry[6..entry.len()].clone(), 53) is .Some
+    }
+    if entry.starts_with("tcp://") {
+        return parse_host_port(entry[6..entry.len()].clone(), 53) is .Some
+    }
+    parse_host_port(entry.clone(), 53) is .Some
+}
+
+/// Builds an `artery://` share link from the essential client settings.
+pub fn encode_share(domain: str, psk: str, resolvers: Vec<str>, mode: str, note: str) -> str {
+    let sc = ShareConfig { v: 2, domain: domain.clone(), psk: psk.clone(), resolvers: resolvers.clone(), mode: mode.clone(), note: note.clone() }
+    let json = std.json.encode<ShareConfig>(sc)
+    let payload = std.bytes.of_str(json)
+    let out = "artery://".clone()
+    out.push(b64url_encode(payload.view_of()))
+    out
+}
+
+/// Parses an `artery://` share link. Returns .None on any structural error;
+/// callers still run full config validation afterwards.
+pub fn decode_share(link: str) -> Option<ShareConfig> {
+    if !link.starts_with("artery://") {
+        return .None
+    }
+    let body = link[9..link.len()].clone()
+    if body.len() == 0 {
+        return .None
+    }
+    let raw = b64url_decode(body) catch { std.Malformed { .. } => return .None }
+    let text = std.bytes.to_str(raw.view_of()) catch { std.Malformed { .. } => return .None }
+    let decoded: Option<ShareConfig> = try {
+        Option.Some(std.json.decode<ShareConfig>(text)?)
+    } catch {
+        std.json.Bad {} => Option.None
+    }
+    decoded
 }
 
 test "psk decoding enforces length" {
@@ -138,10 +431,131 @@ test "domain validation" {
     assert !domain_ok("space domain.com")
 }
 
-test "uplink budget stays sane" {
-    let b1 = uplink_budget("t.example.com")
-    assert b1 > 60
-    assert b1 < 160
-    let b2 = uplink_budget("x.io")
-    assert b2 > b1
+test "uplink budget is exact for the README domain" {
+    // t.yourdomain.com -> domwire 17 ("yourdomain" is 10 chars) -> budget 226
+    // -> c=222 -> f=138 -> 117 bytes. A 118-byte payload would NOT fit.
+    assert domain_wire_len("t.yourdomain.com") == 17
+    assert budget_chars(226) == 222
+    assert chars_to_payload(222) == 117
+    let b = uplink_budget("t.yourdomain.com")
+    assert b == 117
+    let b2 = uplink_budget("t.example.com")
+    assert b2 > b
+    assert uplink_budget("a.very.long.tunnel.subdomain.example.com") > 0
+}
+
+test "parse_host_port handles v6 brackets and rejects garbage" {
+    assert parse_host_port("1.2.3.4", 53) == Option.Some((std.sys.IpAddr.parse("1.2.3.4")?, 53u16))
+    assert parse_host_port("1.2.3.4:5353", 53) is .Some
+    assert parse_host_port("not an ip", 53) is .None
+    assert parse_host_port("1.2.3.4:99999", 53) is .None
+    let v6 = parse_host_port("[2001:db8::1]:5353", 53)
+    assert v6 is .Some
+}
+
+test "resolver entry check" {
+    assert resolver_entry_ok("1.1.1.1")
+    assert resolver_entry_ok("tcp://9.9.9.9:53")
+    assert resolver_entry_ok("udp://8.8.8.8")
+    assert !resolver_entry_ok("nonsense ip")
+}
+
+test "share link roundtrip" {
+    let resolvers = ["1.1.1.1", "tcp://9.9.9.9:53"].to_vec()
+    let link = encode_share("t.example.com", "AAAA", resolvers, "mirror", "test")
+    assert link.starts_with("artery://")
+    let back = decode_share(link.clone())
+    assert back is .Some
+    if back is .Some(sc) {
+        assert sc.domain == "t.example.com"
+        assert sc.psk == "AAAA"
+        assert sc.resolvers.len() == 2
+        assert sc.mode == "mirror"
+        assert sc.note == "test"
+    }
+    assert decode_share("https://nope") is .None
+    assert decode_share("artery://@@@") is .None
+}
+
+test "presets change the right knobs" {
+    let cfg = apply_preset(default_client_cfg(), "stealth")
+    assert cfg.query_payload == 60
+    assert cfg.pad_pow2
+    assert !cfg.compress
+    let fast = apply_preset(default_client_cfg(), "fast")
+    assert fast.compress
+    assert !fast.pad_pow2
+}
+
+/// Canonical client defaults (shared by main's flag application and tests).
+pub fn default_client_cfg() -> ClientConfig {
+    ClientConfig {
+        socks_listen: "127.0.0.1:1080",
+        http_listen: "",
+        domain: "",
+        psk: "",
+        resolvers: Vec.new(),
+        mode: "failover",
+        mirror_k: 2,
+        query_payload: 110,
+        down_payload: 1100,
+        edns_size: 1232,
+        window: 32,
+        initial_window: 4,
+        rto_min_ms: 300,
+        rto_max_ms: 3000,
+        poll_ms: 100,
+        idle_poll_ms: 2000,
+        idle_backoff_max_ms: 60000,
+        timeout_ms: 900,
+        pad_pow2: true,
+        compress: false,
+        scan_interval_ms: 0,
+        socks_user: "",
+        socks_pass: "",
+        hud: false,
+        log_level: "info",
+        verbose: false,
+    }
+}
+
+/// Canonical server defaults (shared by main's flag application).
+pub fn default_server_cfg() -> ServerConfig {
+    ServerConfig {
+        listen: "0.0.0.0:53",
+        listen_tcp: "",
+        domain: "",
+        psk: "",
+        psks: Vec.new(),
+        upstream: "direct",
+        max_sessions: 256,
+        down_payload: 1100,
+        edns_size: 1232,
+        window: 16,
+        initial_window: 4,
+        rto_min_ms: 300,
+        rto_max_ms: 3000,
+        max_qps_per_src: 20,
+        pad_pow2: true,
+        compress: false,
+        allow_targets: Vec.new(),
+        blocked_targets: Vec.new(),
+        log_level: "info",
+        verbose: false,
+    }
+}
+
+test "client config validation" {
+    let mut_cfg = default_client_cfg()
+    mut_cfg.domain = "t.example.com"
+    mut_cfg.psk = b64_encode(Vec.filled<u8>(32, 9u8))
+    mut_cfg.resolvers = ["1.1.1.1"].to_vec()
+    assert validate_client(mut_cfg).len() == 0
+    let mut_bad = default_client_cfg()
+    mut_bad.domain = "t.yourdomain.com"
+    mut_bad.psk = b64_encode(Vec.filled<u8>(32, 9u8))
+    mut_bad.resolvers = ["1.1.1.1"].to_vec()
+    mut_bad.query_payload = 500
+    let probs = validate_client(mut_bad)
+    assert probs.len() == 1
 }

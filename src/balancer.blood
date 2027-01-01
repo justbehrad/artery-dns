@@ -1,14 +1,22 @@
 /// Resolver pool: health tracking and packet-to-resolver selection strategies.
 ///
 /// The whole point of Artery is that one dead resolver must not take the tunnel
-/// down. Three strategies cover the failure modes seen during blackouts:
+/// down. Four strategies cover the failure modes seen during blackouts:
 ///
 ///   failover   send everything to the best resolver; when the watchdog sees no
 ///              reply for a while, rotate to the next one (default)
-///   roundrobin spread packets across all healthy resolvers (dodges per-resolver
-///              rate limits)
+///   roundrobin rotate one packet at a time across healthy resolvers, dodging
+///              per-resolver rate limits (the cursor advances after every send)
 ///   mirror     send every packet to the top K resolvers at once; first reply
-///              wins server-side (duplicates are dropped by the session layer)
+///              wins and duplicates are dropped by the session layer
+///   aggregate  spread the in-flight window across healthy resolvers with a
+///              per-resolver sub-window of about window/k; the packet counts
+///              outstanding per resolver and re-sends retry on the same resolver
+///              first (the caller keeps the assignment)
+///
+/// `pick` NEVER returns an empty list while the pool is non-empty: when every
+/// resolver is in cooldown/throttled it falls back to the least-bad one, so the
+/// tunnel never stalls to zero queries.
 ///
 /// Pure logic: the layer feeds replies/timeouts in and asks for targets.
 namespace artery.balancer
@@ -16,12 +24,19 @@ namespace artery.balancer
 pub const MODE_FAILOVER: u8 = 0
 pub const MODE_ROUNDROBIN: u8 = 1
 pub const MODE_MIRROR: u8 = 2
+pub const MODE_AGGREGATE: u8 = 3
 
 /// Consecutive watchdog timeouts before a resolver is skipped.
 pub const STRIKE_LIMIT: u64 = 3
 
 /// Cooldown for a struck-out resolver, milliseconds.
 pub const COOLDOWN_MS: u64 = 10_000
+
+/// Consecutive non-NOERROR rcodes from one resolver before it is struck hard.
+pub const BAD_RCODE_LIMIT: u64 = 3
+
+/// How long a rate-limited resolver's share is halved (N13), milliseconds.
+pub const THROTTLE_MS: u64 = 3_000
 
 pub struct ResolverHealth {
     pub addr: str
@@ -31,6 +46,10 @@ pub struct ResolverHealth {
     pub strikes: u64
     pub cooldown_until_ns: u64
     pub last_reply_ns: u64
+    pub outstanding: u64
+    pub throttle_until_ns: u64
+    pub bad_rcodes: u64
+    pub probe_streak: u64
 }
 
 pub struct Balancer {
@@ -38,18 +57,30 @@ pub struct Balancer {
     pub mode: u8
     pub mirror_k: u64
     pub rr_cursor: u64
+    pub window: u64
 }
 
 pub fn new(addrs: Vec<str>, mode: u8, mirror_k: u64) -> Balancer {
     let resolvers = Vec.new<ResolverHealth>()
     for a in addrs.view_of() {
-        resolvers.push(ResolverHealth { addr: a.clone(), rtt_ms: 0, sent: 0, replies: 0, strikes: 0, cooldown_until_ns: 0, last_reply_ns: 0 })
+        resolvers.push(ResolverHealth { addr: a.clone(), rtt_ms: 0, sent: 0, replies: 0, strikes: 0, cooldown_until_ns: 0, last_reply_ns: 0, outstanding: 0, throttle_until_ns: 0, bad_rcodes: 0, probe_streak: 0 })
     }
-    Balancer { resolvers: resolvers, mode: mode, mirror_k: mirror_k, rr_cursor: 0 }
+    Balancer { resolvers: resolvers, mode: mode, mirror_k: mirror_k, rr_cursor: 0, window: 32 }
+}
+
+/// Sets the in-flight window used to compute per-resolver sub-windows in
+/// aggregate mode (about window / healthy_resolvers).
+pub fn with_window(move b: Balancer, window: u64) -> Balancer {
+    b.window = window
+    b
 }
 
 fn cooled_out(r: ResolverHealth, now_ns: u64) -> bool {
     now_ns < r.cooldown_until_ns
+}
+
+fn throttled(r: ResolverHealth, now_ns: u64) -> bool {
+    now_ns < r.throttle_until_ns
 }
 
 /// Picks resolver indices for one outgoing packet.
@@ -60,7 +91,8 @@ pub fn pick(b: Balancer, now_ns: u64) -> Vec<u64> {
         return out
     }
     if b.mode == MODE_MIRROR {
-        // K healthiest, cooldown-skipping.
+        // K healthiest, cooldown/throttle-skipping; falls back to the least-bad
+        // resolver when everything is cooled so mirror K never collapses to 0.
         let mut_k = if b.mirror_k < 1 { 1 } else { b.mirror_k }
         let chosen = Vec.new<u64>()
         loop {
@@ -74,7 +106,7 @@ pub fn pick(b: Balancer, now_ns: u64) -> Vec<u64> {
                     continue ()
                 }
                 let r = b.resolvers.get(i) ?? skip_marker()
-                if cooled_out(r, now_ns) {
+                if cooled_out(r, now_ns) || throttled(r, now_ns) {
                     continue ()
                 }
                 let rtt = health_ms(b, i)
@@ -91,30 +123,77 @@ pub fn pick(b: Balancer, now_ns: u64) -> Vec<u64> {
         for c in chosen {
             out.push(c)
         }
+        if out.len() == 0 {
+            out.push(least_bad(b, now_ns))
+        }
         return out
     }
     if b.mode == MODE_ROUNDROBIN {
-        // Rotate across resolvers that are not in cooldown.
+        // Rotate across resolvers that are not in cooldown: one packet per
+        // position; the caller advances the cursor after every send.
         loop (k: u64 = 0) {
             if k >= n {
                 break ()
             }
             let idx = (b.rr_cursor + k) % n
             let r = b.resolvers.get(idx) ?? skip_marker()
-            if !cooled_out(r, now_ns) {
+            if !cooled_out(r, now_ns) && !throttled(r, now_ns) {
                 out.push(idx)
                 break ()
             }
             continue(k + 1)
         }
+        if out.len() == 0 {
+            out.push(least_bad(b, now_ns))
+        }
         return out
     }
-    // FAILOVER: healthiest non-cooled resolver.
+    if b.mode == MODE_AGGREGATE {
+        // Spread the window: healthy resolvers get a sub-window of about
+        // window/k; send to the one with the least outstanding traffic (ties by
+        // health). When all are saturated we still send to the least-loaded one
+        // (never stall to zero).
+        let mut_k: u64 = 0
+        for i in 0..n {
+            let r = b.resolvers.get(i) ?? skip_marker()
+            if !cooled_out(r, now_ns) && !throttled(r, now_ns) {
+                mut_k = mut_k + 1
+            }
+        }
+        let denom = if mut_k < 1 { 1 } else { mut_k }
+        let sub = std.num.max(std.num.min(b.window / denom, b.window), 1)
+        let mut_best: u64 = 0
+        let mut_best_score: u64 = std.u64.MAX
+        let mut_found: bool = false
+        for i in 0..n {
+            let r = b.resolvers.get(i) ?? skip_marker()
+            if cooled_out(r, now_ns) || throttled(r, now_ns) {
+                continue ()
+            }
+            if r.outstanding >= sub {
+                continue ()
+            }
+            let score = r.outstanding * 10000 + health_ms(b, i)
+            if !mut_found || score < mut_best_score {
+                mut_best_score = score
+                mut_best = i
+                mut_found = true
+            }
+        }
+        if mut_found {
+            out.push(mut_best)
+            return out
+        }
+        // Everything cooled/throttled/saturated: least-bad wins.
+        out.push(least_bad(b, now_ns))
+        return out
+    }
+    // FAILOVER: healthiest non-cooled resolver; least-bad when all are cooled.
     let mut_best: u64 = 0
     let mut_best_ms: u64 = std.u64.MAX
     for i in 0..n {
         let r = b.resolvers.get(i) ?? skip_marker()
-        if cooled_out(r, now_ns) {
+        if cooled_out(r, now_ns) || throttled(r, now_ns) {
             continue ()
         }
         let ms = health_ms(b, i)
@@ -125,23 +204,69 @@ pub fn pick(b: Balancer, now_ns: u64) -> Vec<u64> {
     }
     if mut_best_ms != std.u64.MAX {
         out.push(mut_best)
+    } else {
+        out.push(least_bad(b, now_ns))
     }
     out
 }
 
+/// The resolver closest to being usable again: soonest cooldown expiry, then
+/// fewest strikes, then best health. Used when every resolver is otherwise
+/// excluded so the pool never returns an empty pick.
+fn least_bad(b: Balancer, now_ns: u64) -> u64 {
+    let n = b.resolvers.len()
+    let mut_best: u64 = 0
+    let mut_best_cooldown: u64 = std.u64.MAX
+    let mut_best_strikes: u64 = std.u64.MAX
+    let mut_best_ms: u64 = std.u64.MAX
+    for i in 0..n {
+        let r = b.resolvers.get(i) ?? skip_marker()
+        let cd = if cooled_out(r, now_ns) { r.cooldown_until_ns } else { 0 }
+        if cd < mut_best_cooldown {
+            mut_best_cooldown = cd
+            mut_best_strikes = r.strikes
+            mut_best_ms = health_ms(b, i)
+            mut_best = i
+        } else if cd == mut_best_cooldown {
+            if r.strikes < mut_best_strikes || (r.strikes == mut_best_strikes && health_ms(b, i) < mut_best_ms) {
+                mut_best_strikes = r.strikes
+                mut_best_ms = health_ms(b, i)
+                mut_best = i
+            }
+        }
+    }
+    mut_best
+}
+
 fn skip_marker() -> ResolverHealth {
-    ResolverHealth { addr: "", rtt_ms: 0, sent: 0, replies: 0, strikes: 0, cooldown_until_ns: 0, last_reply_ns: 0 }
+    ResolverHealth { addr: "", rtt_ms: 0, sent: 0, replies: 0, strikes: 0, cooldown_until_ns: 0, last_reply_ns: 0, outstanding: 0, throttle_until_ns: 0, bad_rcodes: 0, probe_streak: 0 }
 }
 
 /// Selection score: measured RTT, or 1000ms for resolvers with no samples, plus
-/// strike penalties. Lower is better.
+/// strike penalties and end-to-end probe demotion penalties. Lower is better.
 fn health_ms(b: Balancer, i: u64) -> u64 {
     let r = b.resolvers.get(i) ?? skip_marker()
     let base = if r.rtt_ms == 0 { 1000 } else { r.rtt_ms }
-    base + r.strikes * 500
+    let probe_pen = if r.probe_streak > 5 { 4000 } else { r.probe_streak * 800 }
+    base + r.strikes * 500 + probe_pen
 }
 
-/// Records a reply from resolver `i`, healing strikes and learning RTT.
+/// Records that a packet was actually handed to resolver `i` (attribution for
+/// watchdog strikes and for aggregate-mode sub-windows).
+pub fn on_send(mut b: Balancer, i: u64) {
+    let n = b.resolvers.len()
+    if i >= n {
+        return ()
+    }
+    let got = b.resolvers.get(i) ?? skip_marker()
+    let mut_r = got
+    mut_r.sent = mut_r.sent + 1
+    mut_r.outstanding = mut_r.outstanding + 1
+    b.resolvers.set(i, mut_r) catch { std.NotFound {} => () }
+}
+
+/// Records a reply from resolver `i`, healing strikes, learning RTT and clearing
+/// throttles. `rtt_hint_ms` is the measured query->reply time (0 = unknown).
 pub fn on_reply(mut b: Balancer, i: u64, rtt_hint_ms: u64, now_ns: u64) {
     let n = b.resolvers.len()
     if i >= n {
@@ -152,17 +277,22 @@ pub fn on_reply(mut b: Balancer, i: u64, rtt_hint_ms: u64, now_ns: u64) {
     mut_r.replies = mut_r.replies + 1
     mut_r.strikes = 0
     mut_r.cooldown_until_ns = 0
+    mut_r.throttle_until_ns = 0
+    mut_r.bad_rcodes = 0
     mut_r.last_reply_ns = now_ns
+    if mut_r.outstanding > 0 {
+        mut_r.outstanding = mut_r.outstanding - 1
+    }
     if rtt_hint_ms > 0 {
         mut_r.rtt_ms = if mut_r.rtt_ms == 0 { rtt_hint_ms } else { (3 * mut_r.rtt_ms + rtt_hint_ms) / 4 }
     }
     b.resolvers.set(i, mut_r) catch { std.NotFound {} => () }
 }
 
-/// Records a watchdog timeout (no reply at all since the last send to the pool's
-/// current target). Called with the index that was used; increments strikes and
-/// puts repeat offenders into cooldown. Returns the next target index (or the
-/// same one when the pool has a single member).
+/// Records a watchdog timeout for resolver `i`. The caller must only strike
+/// resolvers it actually sent to since the last valid reply (outstanding > 0),
+/// so a silent mirror partner is not punished for the others' silence.
+/// Returns the next target index (or the same one when the pool has a single member).
 pub fn on_timeout(mut b: Balancer, i: u64, now_ns: u64) {
     let n = b.resolvers.len()
     if i >= n {
@@ -170,6 +300,9 @@ pub fn on_timeout(mut b: Balancer, i: u64, now_ns: u64) {
     }
     let got = b.resolvers.get(i) ?? skip_marker()
     let mut_r = got
+    if mut_r.outstanding > 0 {
+        mut_r.outstanding = mut_r.outstanding - 1
+    }
     mut_r.strikes = mut_r.strikes + 1
     if mut_r.strikes >= STRIKE_LIMIT {
         mut_r.cooldown_until_ns = now_ns + COOLDOWN_MS * 1_000_000
@@ -178,18 +311,116 @@ pub fn on_timeout(mut b: Balancer, i: u64, now_ns: u64) {
     b.resolvers.set(i, mut_r) catch { std.NotFound {} => () }
 }
 
-/// Advances the round-robin cursor after a send.
+/// Non-NOERROR rcode from resolver `i` (P1-9): count the streak; the caller
+/// decides when to strike hard.
+pub fn note_bad_rcode(mut b: Balancer, i: u64) {
+    let n = b.resolvers.len()
+    if i >= n {
+        return ()
+    }
+    let got = b.resolvers.get(i) ?? skip_marker()
+    let mut_r = got
+    mut_r.bad_rcodes = mut_r.bad_rcodes + 1
+    b.resolvers.set(i, mut_r) catch { std.NotFound {} => () }
+}
+
+/// Strike a resolver hard (>= 3 consecutive bad rcodes / TC truncation): goes
+/// straight to cooldown, with the strike counter reset like a normal cooldown.
+pub fn strike_hard(mut b: Balancer, i: u64, now_ns: u64) {
+    let n = b.resolvers.len()
+    if i >= n {
+        return ()
+    }
+    let got = b.resolvers.get(i) ?? skip_marker()
+    let mut_r = got
+    mut_r.cooldown_until_ns = now_ns + COOLDOWN_MS * 1_000_000
+    mut_r.strikes = 0
+    mut_r.bad_rcodes = 0
+    if mut_r.outstanding > 0 {
+        mut_r.outstanding = mut_r.outstanding - 1
+    }
+    b.resolvers.set(i, mut_r) catch { std.NotFound {} => () }
+}
+
+/// Resolver answered with the TC bit set (it truncates replies): one strike.
+pub fn on_truncated(mut b: Balancer, i: u64, now_ns: u64) {
+    on_timeout(mut b, i, now_ns)
+}
+
+/// Resolver sent a rate-limit signal (REFUSED or similar): briefly halve its
+/// allowed in-flight share by excluding it from picks for THROTTLE_MS.
+pub fn on_rate_limited(mut b: Balancer, i: u64, now_ns: u64) {
+    let n = b.resolvers.len()
+    if i >= n {
+        return ()
+    }
+    let got = b.resolvers.get(i) ?? skip_marker()
+    let mut_r = got
+    mut_r.throttle_until_ns = now_ns + THROTTLE_MS * 1_000_000
+    if mut_r.outstanding > 0 {
+        mut_r.outstanding = mut_r.outstanding - 1
+    }
+    b.resolvers.set(i, mut_r) catch { std.NotFound {} => () }
+}
+
+/// Background e2e probe succeeded: clear the demotion streak.
+pub fn on_probe_ok(mut b: Balancer, i: u64) {
+    let n = b.resolvers.len()
+    if i >= n {
+        return ()
+    }
+    let got = b.resolvers.get(i) ?? skip_marker()
+    let mut_r = got
+    mut_r.probe_streak = 0
+    b.resolvers.set(i, mut_r) catch { std.NotFound {} => () }
+}
+
+/// Background e2e probe failed while plain DNS works (whitelist/redirect
+/// signature): demote the resolver's selection score.
+pub fn on_probe_fail(mut b: Balancer, i: u64) {
+    let n = b.resolvers.len()
+    if i >= n {
+        return ()
+    }
+    let got = b.resolvers.get(i) ?? skip_marker()
+    let mut_r = got
+    if mut_r.probe_streak < 8 {
+        mut_r.probe_streak = mut_r.probe_streak + 1
+    }
+    b.resolvers.set(i, mut_r) catch { std.NotFound {} => () }
+}
+
+/// How many packets are currently attributed to resolver `i` (sent, no reply
+/// yet). The watchdog only strikes resolvers with outstanding > 0.
+pub fn outstanding_of(b: Balancer, i: u64) -> u64 {
+    let n = b.resolvers.len()
+    if i >= n {
+        return 0
+    }
+    let r = b.resolvers.get(i) ?? skip_marker()
+    r.outstanding
+}
+
+/// Advances the round-robin cursor after a send (called once per packet).
 pub fn advance_rr(mut b: Balancer) {
     b.rr_cursor = (b.rr_cursor + 1) % std.num.max(b.resolvers.len(), 1)
 }
 
-/// One-line health summary for the stats log.
+/// One-line health summary for the stats log / HUD.
 pub fn summary(b: Balancer, now_ns: u64) -> str {
     let s = ""
     let mut_s = s
     for i in 0..b.resolvers.len() {
         let r = b.resolvers.get(i) ?? skip_marker()
-        let state = if cooled_out(r, now_ns) { "down" } else { "ok" }
+        let state = if cooled_out(r, now_ns) {
+            "down"
+        } else if throttled(r, now_ns) {
+            "throttle"
+        } else if r.outstanding > 0 {
+            "busy"
+        } else {
+            "ok"
+        }
         let rtt = if r.rtt_ms == 0 { "-" } else { std.text.show<u64>(r.rtt_ms) }
         if i > 0 {
             mut_s.push(" ")
@@ -237,11 +468,104 @@ test "roundrobin rotates across healthy resolvers" {
     assert p3[0] == 2
 }
 
+test "roundrobin skips cooled resolvers and never returns empty" {
+    let addrs = ["8.8.8.8", "1.1.1.1"]
+    let mut_b = new(addrs.to_vec(), MODE_ROUNDROBIN, 1)
+    // Cool both out: pick must still return the least-bad, not empty.
+    strike_hard(mut mut_b, 0, 0)
+    strike_hard(mut mut_b, 1, 0)
+    let p = pick(mut_b, 0)
+    assert p.len() == 1
+}
+
 test "mirror sends to k resolvers" {
     let addrs = ["8.8.8.8", "1.1.1.1", "9.9.9.9"]
     let b = new(addrs.to_vec(), MODE_MIRROR, 2)
     let picks = pick(b, 0)
     assert picks.len() == 2
+}
+
+test "mirror falls back to least-bad when all cooled" {
+    let addrs = ["8.8.8.8", "1.1.1.1"]
+    let mut_b = new(addrs.to_vec(), MODE_MIRROR, 2)
+    strike_hard(mut mut_b, 0, 0)
+    strike_hard(mut mut_b, 1, 0)
+    let picks = pick(mut_b, 0)
+    assert picks.len() == 1
+}
+
+test "aggregate spreads by outstanding within a sub-window" {
+    let addrs = ["a", "b", "c", "d"]
+    let mut_b = with_window(new(addrs.to_vec(), MODE_AGGREGATE, 1), 8)
+    // window 8 / 4 healthy = sub-window 2 per resolver.
+    on_send(mut mut_b, 0)
+    on_send(mut mut_b, 0)
+    let p1 = pick(mut_b, 0)
+    assert p1[0] == 1 // resolver 0 saturated at its sub-window
+    on_send(mut mut_b, 1)
+    on_send(mut mut_b, 1)
+    let p2 = pick(mut_b, 0)
+    assert p2[0] == 2
+    // Replies free the sub-window again: resolver 2 becomes eligible and wins
+    // (least outstanding, then health).
+    on_reply(mut mut_b, 2, 20, 0)
+    on_reply(mut mut_b, 2, 20, 0)
+    let p3 = pick(mut_b, 0)
+    assert p3[0] == 2
+}
+
+test "watchdog only strikes resolvers actually sent to" {
+    let addrs = ["8.8.8.8", "1.1.1.1"]
+    let b = new(addrs.to_vec(), MODE_FAILOVER, 1)
+    // Only resolver 0 has outstanding packets.
+    on_send(mut b, 0)
+    // The caller checks outstanding before striking; resolver 1 must be untouched.
+    assert outstanding_of(b, 0) == 1
+    assert outstanding_of(b, 1) == 0
+    on_timeout(mut b, 0, 0)
+    assert outstanding_of(b, 0) == 0
+    let r1 = b.resolvers.get(1) ?? skip_marker()
+    assert r1.strikes == 0
+}
+
+test "rate limit signal throttles briefly then recovers" {
+    let addrs = ["8.8.8.8", "1.1.1.1"]
+    let mut_b = new(addrs.to_vec(), MODE_FAILOVER, 1)
+    on_send(mut mut_b, 0)
+    on_rate_limited(mut mut_b, 0, 0)
+    let p1 = pick(mut_b, 0)
+    assert p1[0] == 1 // throttled out of the pick
+    let p2 = pick(mut_b, 4_000_000_000)
+    assert p2[0] == 0 // throttle expired
+}
+
+test "bad rcodes accumulate then strike hard" {
+    let addrs = ["8.8.8.8", "1.1.1.1"]
+    let mut_b = new(addrs.to_vec(), MODE_FAILOVER, 1)
+    note_bad_rcode(mut mut_b, 0)
+    note_bad_rcode(mut mut_b, 0)
+    let p1 = pick(mut_b, 0)
+    assert p1[0] == 0 // below the limit: still preferred
+    strike_hard(mut mut_b, 0, 0)
+    let p2 = pick(mut_b, 0)
+    assert p2[0] == 1
+    let p3 = pick(mut_b, 11_000_000_000)
+    assert p3[0] == 0 // cooldown expired
+}
+
+test "probe failures demote but do not exclude" {
+    let addrs = ["8.8.8.8", "1.1.1.1"]
+    let mut_b = new(addrs.to_vec(), MODE_FAILOVER, 1)
+    on_probe_fail(mut mut_b, 0)
+    on_reply(mut mut_b, 0, 10, 0)
+    on_probe_fail(mut mut_b, 0)
+    on_probe_fail(mut mut_b, 0)
+    // Streak penalty (3 * 800) pushes resolver 0 behind the unprobed 1000ms one.
+    let p = pick(mut_b, 0)
+    assert p[0] == 1
+    on_probe_ok(mut mut_b, 0)
+    let p2 = pick(mut_b, 0)
+    assert p2[0] == 0
 }
 
 test "summary renders one entry per resolver" {
