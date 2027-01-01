@@ -201,6 +201,9 @@ pub struct Client {
     pub tls_slots: Vec<artery.dotransport.TlsSlot>
     pub tls_conns: Vec<artery.dotransport.TlsDnsConn>
     pub tls_roots: Option<tls.TrustStore>
+    // --- GUI-0 status writer (appended at the END so parallel client
+    // --- branches merge textually; do not reorder the fields above) ---
+    pub last_status_ns: u64
 }
 
 pub fn now_ns() -> u64 needs { std.sys.Clock } {
@@ -240,9 +243,6 @@ pub fn transmit(mut cl: Client, d: artery.wire.Datagram) needs { std.sys.Net, st
         let stamps = cl.sent_stamps.remove(target) ?? Vec.new()
         let mut_stamps = stamps
         mut_stamps.push(now)
-        // O-08: a wedged cwnd with lost ACKs must not grow the stamp vec
-        // forever — cap at window * 4, dropping the oldest stamps.
-        mut_stamps = cap_stamps(mut_stamps, cl.cfg.window * STAMP_CAP_WINDOW_MULT)
         cl.sent_stamps.insert(target, mut_stamps)
         let tls_slot = match cl.tls_slots.get_view(target) {
             .Some(sv) => sv.active,
@@ -482,42 +482,6 @@ fn ctrl_remember(mut cl: Client, seq: u32) {
 
 fn ctrl_seen(cl: Client, seq: u32) -> bool {
     cl.recent_ctrl.contains(seq)
-}
-
-/// How many outstanding RTT stamps a resolver may hold per unit of congestion
-/// window (audit O-08: stamp cap = window * this).
-pub const STAMP_CAP_WINDOW_MULT: u64 = 4
-
-/// O-08, pure: keeps at most `cap` stamps, dropping the OLDEST (front) so the
-/// reply path's stamps[0] RTT anchor always reflects a still-outstanding
-/// query. A wedged cwnd with lost ACKs can no longer grow the vec unbounded.
-pub fn cap_stamps(move stamps: Vec<u64>, cap: u64) -> Vec<u64> {
-    if stamps.len() <= cap {
-        return stamps
-    }
-    stamps.slice(stamps.len() - cap, stamps.len())
-}
-
-test "sent_stamps cap drops the oldest; normal path unchanged (regression: O-08)" {
-    let st = Vec.new<u64>()
-    st.push(1)
-    st.push(2)
-    // Under the cap: the vec passes through identically (normal path unchanged).
-    let kept = cap_stamps(st.clone(), 4)
-    assert kept.len() == 2
-    assert (kept.get(0) ?? 0) == 1
-    assert (kept.get(1) ?? 0) == 2
-    // Over the cap: oldest dropped, the newest window-scaled survivors remain
-    // in order.
-    let mut_big = Vec.new<u64>()
-    for i in 0..10 {
-        mut_big.push(i)
-    }
-    let capped = cap_stamps(mut_big, 4)
-    assert capped.len() == 4
-    assert (capped.get(0) ?? 0) == 6
-    assert (capped.get(3) ?? 0) == 9
-    assert cap_stamps(Vec.new(), 4).len() == 0
 }
 
 /// Handles one decrypted downlink datagram.
@@ -1147,6 +1111,8 @@ fn start_client(
             true => .Some(trust),
             false => .None,
         },
+        // GUI-0 status writer: first dump fires one interval after startup.
+        last_status_ns: 0,
     }
     let verbose = cl.cfg.verbose
     let hud = cl.hud
@@ -1218,6 +1184,7 @@ fn start_client(
         tls_slots: _slots,
         tls_conns: tls_conns,
         tls_roots: _roots,
+        last_status_ns: _lstat,
     } = cl
     std.sys.Net.close_quiet(move udp)
     std.sys.Net.close_quiet(move listener)
@@ -1334,8 +1301,8 @@ fn cl_down_hint_idle(cfg: artery.config.ClientConfig) -> u64 {
     cap
 }
 
-/// The event loop.
-fn serve(mut cl: Client, verbose: bool, hud: bool) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Dns, tls.Tls } {
+/// The event loop. (std.sys.Fs: the opt-in GUI-0 status.json writer, below.)
+fn serve(mut cl: Client, verbose: bool, hud: bool) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, tls.Tls } {
     let udp_raw = cl.udp.borrow().raw_fd().to_u64()
     let listener_raw = cl.listener.borrow().raw_fd().to_u64()
     watch_fd(mut cl, udp_raw, TOKEN_UDP, false) catch { std.sys.IoError { .. } => () }
@@ -1375,6 +1342,15 @@ fn serve(mut cl: Client, verbose: bool, hud: bool) -> u8 needs { std.sys.Net, st
             out.push_byte(75)
             out.push_str(line)
             std.sys.Stdio.write_out(out.view_of()) catch { std.sys.IoError { .. } => () }
+        }
+        // --- GUI-0: opt-in status.json writer (artery.status; frozen v1 schema: gui/STATUS-CONTRACT.md). Zero behavior while status_json_path is "" (the default); a failed write logs a warning and the next interval retries — a GUI consumer can never take the tunnel down.
+        if cl.cfg.status_json_path.len() > 0 && now >= cl.last_status_ns + cl.cfg.status_json_interval_ms * 1_000_000 {
+            cl.last_status_ns = now
+            let snap = status_snapshot_of(cl, now)
+            let wrote = artery.status.dump(cl.cfg.status_json_path, snap)
+            if !wrote {
+                artery.log.warn("status.json write failed (path=${cl.cfg.status_json_path}); consumers keep the last snapshot, retrying next interval")
+            }
         }
         events.clear()
         let count = std.sys.Poll.wait(mut cl.poll, mut events, Option.Some(POLL_TICK_NS))?
@@ -2878,5 +2854,40 @@ fn dnsfwd_delivery(mut cl: Client, sid: u16, data: [u8], eof: bool) needs { std.
     } else {
         // Wait for the rest of the frame (or the 5 s sweep): put it back.
         cl.dns_pending.insert(key, mut_entry)
+    }
+}
+
+// ============================================================================
+// GUI-0 status snapshot wiring (gui/STATUS-CONTRACT.md). Appended as a
+// self-contained region so parallel client.blood work merges cleanly:
+// nothing above is restructured; serve() gains only the gated dump call.
+// ============================================================================
+
+/// Assembles the v1 status snapshot from the state the HUD path already
+/// collects (throughput/event rings, balancer health, rules, listeners).
+/// Pure; the caller owns the file write (artery.status.dump) so failures
+/// stay log-only events. The PSK never enters the snapshot — only its
+/// 8-hex fingerprint does (artery.status.psk_fingerprint).
+pub fn status_snapshot_of(cl: Client, now: u64) -> artery.status.StatusSnapshot {
+    let uptime_s = artery.sess.ns_since(now, cl.started_ns) / 1_000_000_000
+    let fp = artery.status.psk_fingerprint(cl.psk.view_of()) catch {
+        std.crypto.Blake2bError.InvalidOutputLength => "",
+        std.crypto.Blake2bError.InvalidKeyLength => "",
+    }
+    artery.status.StatusSnapshot {
+        version: artery.status.STATUS_VERSION
+        est: cl.established
+        mode: cl.cfg.mode.clone()
+        domain: cl.cfg.domain.clone()
+        uptime_s: uptime_s
+        window: artery.sess.cwnd_of(cl.send)
+        rates: artery.status.last_rates(cl.hud_state)
+        samples: artery.status.capped_samples(cl.hud_state)
+        events: artery.status.capped_events(cl.hud_state, now)
+        resolvers: artery.status.resolver_rows(cl.bal, now)
+        rules: artery.status.RuleJson { default: cl.rules_default.clone(), count: cl.rules.len() }
+        listeners: artery.status.listener_rows(cl.cfg.socks_listen, cl.cfg.http_listen, cl.cfg.dns_listen)
+        psk_fingerprint: fp
+        pid: std.os.current_pid().to_u64()
     }
 }

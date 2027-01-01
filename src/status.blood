@@ -1,0 +1,511 @@
+/// artery.status — the GUI-0 status contract (v1).
+///
+/// The one big GUI rule (gui/ROADMAP-GUI.md): every GUI is a *client* of the
+/// engine through a small, versioned status contract. This module owns that
+/// contract's engine side:
+///
+///   - `StatusSnapshot` — the frozen v1 schema (see gui/STATUS-CONTRACT.md
+///     for every field, type, unit, and the additive-only policy),
+///   - pure builders that map the data the HUD path already collects
+///     (throughput/event rings, balancer health, rules, listeners) onto it,
+///   - `psk_fingerprint` — 8 hex chars derived from the PSK; NEVER the PSK,
+///   - `dump` — the opt-in writer: one `std.sys.Fs.write_atomic` call per
+///     interval, so a reader sees either the old or the new complete file.
+///
+/// Opt-in by config: `status_json_path` empty (the default) means the engine
+/// performs zero status writes — no behavior change unless enabled. A failed
+/// write is a logged warning, never a loop crash (the GUI must never be able
+/// to take the tunnel down through its consumer path).
+///
+/// Everything except `dump` is pure so the schema and derivations are tested
+/// without any host; `dump` follows the repo's filesystem-test idiom (see the
+/// scan.blood save/load test) and executes natively in CI.
+namespace artery.status
+
+/// Contract version written into every snapshot ("version"). v1 is frozen at
+/// GUI-0 acceptance; later changes are additive fields only (new optional
+/// members), never renames or removals of existing ones.
+pub const STATUS_VERSION: u64 = 1
+
+/// Sample ring cap in the snapshot (seconds of throughput history).
+pub const SAMPLES_CAP: u64 = 120
+
+/// Event ring cap in the snapshot.
+pub const EVENTS_CAP: u64 = 8
+
+/// Length of the PSK fingerprint (hex chars).
+pub const FINGERPRINT_HEX: u64 = 8
+
+// ---------------------------------------------------------------------------
+// Schema structs (frozen v1 — @derive(std.Json) both ways: the writer encodes
+// the snapshot, consumers decode the same structs, the roundtrip is tested).
+// ---------------------------------------------------------------------------
+
+/// Instantaneous throughput (bytes per second).
+@derive(std.Json, Copy)
+pub struct RateJson {
+    pub up_bps: u64 = 0
+    pub down_bps: u64 = 0
+}
+
+/// One per-second throughput delta (same shape as `rates`).
+@derive(std.Json, Copy)
+pub struct SampleJson {
+    pub up_bps: u64 = 0
+    pub down_bps: u64 = 0
+}
+
+/// One notable tunnel event ("est", "failover", "rehello", "stream-open",
+/// "stream-close", "split-direct", "dnsfwd").
+@derive(std.Json)
+pub struct EventJson {
+    pub kind: str = ""
+    pub at_ns: u64 = 0
+    pub age_s: u64 = 0
+}
+
+/// One resolver-health row. `rcode`/`max_query` are part of the frozen v1
+/// schema but the runtime writer reports them as 0 (= unknown; the engine
+/// tracks bad-rcode streaks, not raw rcodes, and only `artery scan` measures
+/// max_query) — consumers must treat 0 as "not measured" (see the contract).
+@derive(std.Json)
+pub struct ResolverJson {
+    pub addr: str = ""
+    pub rtt_ms: u64 = 0
+    pub rcode: u64 = 0
+    pub tunnel_ok: bool = false
+    pub max_query: u64 = 0
+    pub alive: bool = false
+}
+
+/// Split-tunnel summary: default action + rule count (the ordered rule list
+/// itself lives in `rules_file` — read it locally, keep the file small).
+@derive(std.Json)
+pub struct RuleJson {
+    pub default: str = "tunnel"
+    pub count: u64 = 0
+}
+
+/// One local listener the client engine serves.
+@derive(std.Json)
+pub struct ListenerJson {
+    pub kind: str = ""   // "socks5" | "http" | "dns"
+    pub addr: str = ""
+}
+
+/// The whole status.json document (frozen v1).
+@derive(std.Json)
+pub struct StatusSnapshot {
+    pub version: u64 = STATUS_VERSION
+    pub est: bool = false
+    pub mode: str = ""
+    pub domain: str = ""
+    pub uptime_s: u64 = 0
+    pub window: u64 = 0
+    pub rates: RateJson = RateJson {}
+    pub samples: Vec<SampleJson> = Vec.new()
+    pub events: Vec<EventJson> = Vec.new()
+    pub resolvers: Vec<ResolverJson> = Vec.new()
+    pub rules: RuleJson = RuleJson {}
+    pub listeners: Vec<ListenerJson> = Vec.new()
+    pub psk_fingerprint: str = ""
+    pub pid: u64 = 0
+}
+
+// ---------------------------------------------------------------------------
+// Pure builders — fed from the data the HUD path already collects.
+// ---------------------------------------------------------------------------
+
+fn dead_sample() -> artery.hud.Sample {
+    artery.hud.Sample { up_delta: 0, down_delta: 0, at_ns: 0 }
+}
+
+fn dead_event() -> artery.hud.Event {
+    artery.hud.Event { kind: "", at_ns: 0 }
+}
+
+fn dead_row() -> ResolverJson {
+    ResolverJson {}
+}
+
+fn dead_health() -> artery.balancer.ResolverHealth {
+    artery.balancer.ResolverHealth { addr: "", rtt_ms: 0, sent: 0, replies: 0, strikes: 0, cooldown_until_ns: 0, last_reply_ns: 0, outstanding: 0, throttle_until_ns: 0, bad_rcodes: 0, probe_streak: 0, bytes_reply: 0 }
+}
+
+/// Most recent per-second deltas as the live rates (0/0 before the first
+/// full second of the session).
+pub fn last_rates(hud: artery.hud.HudState) -> RateJson {
+    let n = hud.samples.len()
+    if n == 0 {
+        return RateJson {}
+    }
+    let s = hud.samples.get(n - 1) catch { std.NotFound {} => dead_sample() }
+    RateJson { up_bps: s.up_delta, down_bps: s.down_delta }
+}
+
+/// Maps the HUD throughput ring onto snapshot samples, newest last, capped at
+/// SAMPLES_CAP (the HUD ring already caps; this is the defensive second gate
+/// so a future HUD change cannot break the frozen schema).
+pub fn capped_samples(hud: artery.hud.HudState) -> Vec<SampleJson> {
+    let out = Vec.new<SampleJson>()
+    let n = hud.samples.len()
+    let start = if n > SAMPLES_CAP { n - SAMPLES_CAP } else { 0 }
+    for i in start..n {
+        let s = hud.samples.get(i) catch { std.NotFound {} => dead_sample() }
+        out.push(SampleJson { up_bps: s.up_delta, down_bps: s.down_delta })
+    }
+    out
+}
+
+/// Maps the HUD event ring onto snapshot events (newest last, capped at
+/// EVENTS_CAP) with a saturating wall-age in seconds per event.
+pub fn capped_events(hud: artery.hud.HudState, now_ns: u64) -> Vec<EventJson> {
+    let out = Vec.new<EventJson>()
+    let n = hud.events.len()
+    let start = if n > EVENTS_CAP { n - EVENTS_CAP } else { 0 }
+    for i in start..n {
+        let e = hud.events.get(i) catch { std.NotFound {} => dead_event() }
+        let age_s = artery.sess.ns_since(now_ns, e.at_ns) / 1_000_000_000
+        out.push(EventJson { kind: e.kind.clone(), at_ns: e.at_ns, age_s: age_s })
+    }
+    out
+}
+
+/// A row is alive when the pool would still pick it right now: neither in
+/// cooldown nor throttled (the same two gates `balancer.pick` applies; a
+/// resolver that has not been tried yet is alive — it is pickable).
+fn resolver_alive(r: artery.balancer.ResolverHealth, now_ns: u64) -> bool {
+    if now_ns < r.cooldown_until_ns {
+        return false
+    }
+    if now_ns < r.throttle_until_ns {
+        return false
+    }
+    true
+}
+
+/// A row's tunnel probe is OK when its e2e-probe failure streak is below the
+/// strike limit (a >= 3 streak means the timestamp-echo probe keeps failing —
+/// whitelist/redirect interference — and the balancer demoted the row).
+fn tunnel_ok_of(r: artery.balancer.ResolverHealth) -> bool {
+    r.probe_streak < artery.balancer.STRIKE_LIMIT
+}
+
+/// Maps balancer health onto snapshot resolver rows (pool order preserved).
+pub fn resolver_rows(bal: artery.balancer.Balancer, now_ns: u64) -> Vec<ResolverJson> {
+    let out = Vec.new<ResolverJson>()
+    let n = bal.resolvers.len()
+    for i in 0..n {
+        let r = bal.resolvers.get(i) catch { std.NotFound {} => dead_health() }
+        out.push(ResolverJson {
+            addr: r.addr.clone()
+            rtt_ms: r.rtt_ms
+            rcode: 0
+            tunnel_ok: tunnel_ok_of(r)
+            max_query: 0
+            alive: resolver_alive(r, now_ns)
+        })
+    }
+    out
+}
+
+/// The local listeners the engine serves, in fixed order (socks5 always;
+/// http/dns only when configured). Empty http/dns strings mean "off".
+pub fn listener_rows(socks: str, http: str, dns: str) -> Vec<ListenerJson> {
+    let out = Vec.new<ListenerJson>()
+    out.push(ListenerJson { kind: "socks5", addr: socks.clone() })
+    if http.len() > 0 {
+        out.push(ListenerJson { kind: "http", addr: http.clone() })
+    }
+    if dns.len() > 0 {
+        out.push(ListenerJson { kind: "dns", addr: dns.clone() })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// PSK fingerprint — the identity string GUIs may show.
+// ---------------------------------------------------------------------------
+
+/// First 8 hex chars of unkeyed BLAKE2b(64-byte digest) over the raw PSK
+/// bytes (NOT the base64 text). Documented derivation (gui/STATUS-CONTRACT.md):
+/// `fingerprint = hex(blake2b(psk)[0..4])` — the first 4 digest bytes
+/// lowercase-hex-encoded, i.e. exactly 8 hex chars. It is stable per PSK,
+/// never reversible to the PSK, and deliberately too short to be a credential.
+/// Empty output means "unavailable" (callers catch Blake2bError, which cannot
+/// occur for this fixed digest length — the arm exists for type honesty).
+pub fn psk_fingerprint(psk: [u8]) -> str fails { std.crypto.Blake2bError } {
+    let h = std.crypto.Blake2b.new_with_len(64)?
+    std.crypto.Blake2b.update(mut h, psk)
+    let full = std.crypto.Blake2b.finish(mut h)
+    let head = Vec.new<u8>()
+    for i in 0..4 {
+        head.push(full[i])
+    }
+    std.enc.hex_str(head.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// The writer — one atomic write per interval, failure is log-only.
+// ---------------------------------------------------------------------------
+
+/// Encodes the snapshot and writes it to `path` via `std.sys.Fs.write_atomic`
+/// (temp file + rename: readers see either the previous or the new complete
+/// document, never a torn one). Returns false on IO failure; the CALLER logs
+/// that (the loop must never crash because a GUI consumer path failed).
+pub fn dump(path: str, snap: StatusSnapshot) -> bool needs { std.sys.Fs } {
+    let json = std.json.encode<StatusSnapshot>(snap)
+    let ok = try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(json))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Tests (pure — run in the VM gate; the dump write itself is covered by the
+// filesystem-layer test below, native-only per repo idiom).
+// ---------------------------------------------------------------------------
+
+test "status snapshot JSON roundtrips every field" {
+    let snap = StatusSnapshot {
+        version: STATUS_VERSION
+        est: true
+        mode: "failover"
+        domain: "t.example.com"
+        uptime_s: 4360
+        window: 17
+        rates: RateJson { up_bps: 214, down_bps: 1867 }
+        samples: Vec.new()
+        events: Vec.new()
+        resolvers: Vec.new()
+        rules: RuleJson { default: "direct", count: 5 }
+        listeners: Vec.new()
+        psk_fingerprint: "1a2b3c4d"
+        pid: 4242
+    }
+    snap.samples.push(SampleJson { up_bps: 10, down_bps: 900 })
+    snap.samples.push(SampleJson { up_bps: 11, down_bps: 950 })
+    snap.events.push(EventJson { kind: "failover", at_ns: 42, age_s: 3 })
+    snap.resolvers.push(ResolverJson { addr: "8.8.8.8:53", rtt_ms: 38, rcode: 0, tunnel_ok: true, max_query: 0, alive: true })
+    snap.resolvers.push(ResolverJson { addr: "9.9.9.9:53", rtt_ms: 0, rcode: 0, tunnel_ok: false, max_query: 0, alive: false })
+    snap.listeners.push(ListenerJson { kind: "socks5", addr: "127.0.0.1:1080" })
+    snap.listeners.push(ListenerJson { kind: "dns", addr: "127.0.0.1:5353" })
+    let json = std.json.encode<StatusSnapshot>(snap)
+    let got_got: Option<StatusSnapshot> = try {
+        Option.Some(std.json.decode<StatusSnapshot>(json)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    assert got_got is .Some
+    let back = got_got ?? StatusSnapshot {}
+    assert back.version == 1
+    assert back.est
+    assert back.mode == "failover"
+    assert back.domain == "t.example.com"
+    assert back.uptime_s == 4360
+    assert back.window == 17
+    assert back.rates.up_bps == 214
+    assert back.rates.down_bps == 1867
+    assert back.samples.len() == 2
+    let s0 = back.samples.get(0) ?? SampleJson {}
+    assert s0.up_bps == 10
+    assert s0.down_bps == 900
+    let s1 = back.samples.get(1) ?? SampleJson {}
+    assert s1.down_bps == 950
+    assert back.events.len() == 1
+    let e0 = back.events.get(0) ?? EventJson {}
+    assert e0.kind == "failover"
+    assert e0.at_ns == 42
+    assert e0.age_s == 3
+    assert back.resolvers.len() == 2
+    let r0 = back.resolvers.get(0) ?? ResolverJson {}
+    assert r0.addr == "8.8.8.8:53"
+    assert r0.rtt_ms == 38
+    assert r0.tunnel_ok
+    assert r0.alive
+    let r1 = back.resolvers.get(1) ?? ResolverJson {}
+    assert !r1.tunnel_ok
+    assert !r1.alive
+    assert back.rules.default == "direct"
+    assert back.rules.count == 5
+    assert back.listeners.len() == 2
+    let l1 = back.listeners.get(1) ?? ListenerJson {}
+    assert l1.kind == "dns"
+    assert l1.addr == "127.0.0.1:5353"
+    assert back.psk_fingerprint == "1a2b3c4d"
+    assert back.pid == 4242
+}
+
+test "psk fingerprint is 8 lowercase hex, stable, and never leaks the psk" {
+    let mut_psk = Vec.new<u8>()
+    for i in 0..32 {
+        mut_psk.push(((i * 37 + 11) % 256).to_u8())
+    }
+    let fp = psk_fingerprint(mut_psk.view_of()) catch {
+        std.crypto.Blake2bError.InvalidOutputLength => "",
+        std.crypto.Blake2bError.InvalidKeyLength => "",
+    }
+    assert fp.len() == 8
+    // Every char is a lowercase hex digit (inline: test-only helper would be
+    // flagged unwired).
+    let mut_hex_ok = true
+    for i in 0..fp.len() {
+        let c = fp.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+            mut_hex_ok = false
+        }
+    }
+    assert mut_hex_ok
+    let again = psk_fingerprint(mut_psk.view_of()) catch {
+        std.crypto.Blake2bError.InvalidOutputLength => "",
+        std.crypto.Blake2bError.InvalidKeyLength => "",
+    }
+    assert again == fp
+    // Different PSK -> different fingerprint.
+    let mut_psk2 = Vec.new<u8>()
+    for i in 0..32 {
+        mut_psk2.push(((i * 53 + 5) % 256).to_u8())
+    }
+    let fp2 = psk_fingerprint(mut_psk2.view_of()) catch {
+        std.crypto.Blake2bError.InvalidOutputLength => "",
+        std.crypto.Blake2bError.InvalidKeyLength => "",
+    }
+    assert fp2 != fp
+    // The fingerprint NEVER appears inside the base64 PSK text (leak check).
+    let b64 = artery.config.b64_encode(mut_psk.view_of())
+    assert !b64.contains(fp)
+    // And a base64-text PSK (the config string form) never contains it either.
+    assert !artery.config.b64_encode(mut_psk2.view_of()).contains(fp)
+}
+
+test "rings are capped at 120 samples and 8 events, newest last" {
+    let mut_h = artery.hud.new_state()
+    artery.hud.sample(mut mut_h, 0, 0, 0)
+    for i in 1..140 {
+        artery.hud.sample(mut mut_h, i * 100, i * 200, i)
+    }
+    for i in 0..12 {
+        artery.hud.event(mut mut_h, "failover", i)
+    }
+    let snaps = capped_samples(mut_h)
+    assert snaps.len() == 120
+    // The HUD ring stores per-second deltas: consecutive counters 13900/139100
+    // and 13800/138000 give a newest delta of 100 up / 200 down.
+    let last_s = snaps.get(119) ?? SampleJson {}
+    assert last_s.up_bps == 100
+    assert last_s.down_bps == 200
+    let evs = capped_events(mut_h, 200_000_000_000)
+    assert evs.len() == 8
+    let last_e = evs.get(7) ?? EventJson {}
+    assert last_e.kind == "failover"
+    assert last_e.at_ns == 11
+    // Empty HUD -> empty rings and zero rates (never traps).
+    let fresh = artery.hud.new_state()
+    assert capped_samples(fresh).len() == 0
+    assert capped_events(fresh, 0).len() == 0
+    let zero = last_rates(fresh)
+    assert zero.up_bps == 0
+    assert zero.down_bps == 0
+}
+
+test "rates mirror the newest throughput delta" {
+    let mut_h = artery.hud.new_state()
+    artery.hud.sample(mut mut_h, 0, 0, 0)
+    artery.hud.sample(mut mut_h, 500, 4000, 1_000_000_000)
+    let r = last_rates(mut_h)
+    assert r.up_bps == 500
+    assert r.down_bps == 4000
+}
+
+test "resolver rows report pool health honestly" {
+    let bal = artery.balancer.new(["8.8.8.8:53", "9.9.9.9:53"].to_vec(), artery.balancer.MODE_FAILOVER, 1)
+    let now: u64 = 1_000_000_000_000
+    let rows = resolver_rows(bal, now)
+    assert rows.len() == 2
+    let r0 = rows.get(0) ?? ResolverJson {}
+    assert r0.addr == "8.8.8.8:53"
+    assert r0.alive
+    assert r0.tunnel_ok
+    assert r0.rcode == 0
+    assert r0.max_query == 0
+    // Three timeouts -> cooldown -> not alive; the untouched peer stays alive.
+    let mut_bal = bal
+    artery.balancer.on_timeout(mut mut_bal, 0, now)
+    artery.balancer.on_timeout(mut mut_bal, 0, now)
+    artery.balancer.on_timeout(mut mut_bal, 0, now)
+    let cooled = resolver_rows(mut_bal, now)
+    let c0 = cooled.get(0) ?? ResolverJson {}
+    assert !c0.alive
+    let c1 = cooled.get(1) ?? ResolverJson {}
+    assert c1.alive
+    // Three failed e2e probes -> demoted -> tunnel_ok false.
+    artery.balancer.on_probe_fail(mut mut_bal, 1)
+    artery.balancer.on_probe_fail(mut mut_bal, 1)
+    artery.balancer.on_probe_fail(mut mut_bal, 1)
+    let demoted = resolver_rows(mut_bal, now)
+    let d1 = demoted.get(1) ?? ResolverJson {}
+    assert d1.alive
+    assert !d1.tunnel_ok
+}
+
+test "listener rows follow the configured listeners" {
+    let only_socks = listener_rows("127.0.0.1:1080", "", "")
+    assert only_socks.len() == 1
+    let l0 = only_socks.get(0) ?? ListenerJson {}
+    assert l0.kind == "socks5"
+    let all = listener_rows("127.0.0.1:1080", "127.0.0.1:8080", "127.0.0.1:5353")
+    assert all.len() == 3
+    let l1 = all.get(1) ?? ListenerJson {}
+    assert l1.kind == "http"
+    let l2 = all.get(2) ?? ListenerJson {}
+    assert l2.kind == "dns"
+}
+
+test "status writer validation: opt-in bounds fail loudly at startup" {
+    let mut_cfg = artery.config.default_client_cfg()
+    mut_cfg.domain = "t.example.com"
+    mut_cfg.psk = artery.config.b64_encode(Vec.filled<u8>(32, 9u8))
+    mut_cfg.resolvers = ["1.1.1.1"].to_vec()
+    // Default (off) plus default interval: no problems.
+    assert artery.config.validate_client(mut_cfg).len() == 0
+    mut_cfg.status_json_path = "/tmp/artery-status.json"
+    assert artery.config.validate_client(mut_cfg).len() == 0
+    // Opted in with a too-hot interval: exactly one startup error.
+    mut_cfg.status_json_interval_ms = 50
+    let hot = artery.config.validate_client(mut_cfg)
+    assert hot.len() == 1
+    // Absurdly slow: also rejected (typo guard).
+    mut_cfg.status_json_interval_ms = 700_000
+    let slow = artery.config.validate_client(mut_cfg)
+    assert slow.len() == 1
+}
+
+test "status writer roundtrips through the filesystem layer" {
+    provide { std.sys.MemFs } {
+        let snap = StatusSnapshot {
+            version: STATUS_VERSION
+            est: true
+            mode: "failover"
+            domain: "t.example.com"
+            uptime_s: 12
+            window: 32
+            rates: RateJson { up_bps: 1, down_bps: 2 }
+            samples: Vec.new()
+            events: Vec.new()
+            resolvers: Vec.new()
+            rules: RuleJson {}
+            listeners: Vec.new()
+            psk_fingerprint: "deadbeef"
+            pid: 7
+        }
+        assert dump("/status.json", snap)
+        let text = std.sys.Fs.read_text("/status.json") catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        assert text.contains("\"psk_fingerprint\":\"deadbeef\"")
+        assert !text.contains("psk\":")
+        // A broken parent directory fails the write (false), never traps.
+        assert !dump("/no-such-dir/status.json", StatusSnapshot {})
+    }
+}

@@ -238,6 +238,42 @@ WantedBy=default.target
 On Windows/macOS: `--socks` + system proxy settings, or `http_listen` + PAC.
 Persian step-by-step for non-technical users: [GUIDE-FA.md](GUIDE-FA.md).
 
+#### Windows in full (client + the `artery hud` TUI dashboard)
+
+The dashboard ships inside the same binary (`artery hud`) — no second
+download. `scripts/install-hud.ps1` (per-user, **no admin**) wires it up:
+
+1. Download the release zip **and its `SHA256SUMS.txt`** from the same
+   GitHub Release. Verify before running anything (PLAN-WINDOWS W7):
+   `Get-FileHash .\artery.exe -Algorithm SHA256` vs the manifest line.
+   SmartScreen may warn on unsigned builds — Properties → Unblock only
+   after the hash matches.
+2. Install + integrate (verify hashes, copy binaries + `client.json`,
+   add a Windows Terminal "Artery HUD" profile, Start-Menu shortcut):
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts/install-hud.ps1 `
+     -Zip artery-windows-x86_64.zip -ClientConfig client.json
+   ```
+
+   Headless box / servers: add `-NoTerminalProfile -NoAutostart`.
+3. Make the HUD live: `client.json` needs the GUI-0 contract enabled —
+   `"status_json_path": "C:\\Users\\<you>\\AppData\\Local\\Programs\\artery\\status.json"`
+   (or any path), `"status_json_interval_ms": 1000`. The HUD reads
+   `./status.json` in its working directory when no `--status-json` is
+   given, and the script warns when the two do not line up.
+4. Autostart (unless `-NoAutostart`): `shell:startup` shortcuts relaunch
+   the headless client (`artery-client.cmd`) and the HUD window on login —
+   the W3 per-user pattern; closing the HUD never stops the tunnel (it is a
+   read-only client of `status.json`, see
+   [gui/STATUS-CONTRACT.md](../gui/STATUS-CONTRACT.md)).
+
+Honest status (2027-01-02): the script is written against the
+PLAN-WINDOWS W3/W6 patterns but has **not been executed on a real Windows
+11 VM** yet (no Windows runner in this sandbox) — treat step outputs as
+the acceptance checklist from ROADMAP-GUI GUI-2 and report failures as
+issues. A Windows service mode (`sc.exe`/WinSW) stays W3 future work.
+
 ## 6. Tuning for hostile networks
 
 - **Silence on UDP 53 to public resolvers?** Keep one `tcp://` resolver in the
@@ -266,84 +302,3 @@ Persian step-by-step for non-technical users: [GUIDE-FA.md](GUIDE-FA.md).
   is silently dropped (indistinguishable from packet loss).
 - `artery update` checks GitHub Releases (never downloads or executes by
   itself); verify SHA256SUMS before replacing a binary.
-
-## 8. CDN-fronted authoritative endpoint (L3, opt-in — roadmap C3)
-
-When plain UDP/53 (L0) and even direct DoT/DoH to your VPS IP (L2) are
-blocked, fronting the authoritative hop through a CDN on **your own domain**
-forces the censor to block the whole CDN edge to kill the tunnel — collateral
-damage they usually avoid. The design contract lives in
-[docs/HYBRID-TRANSPORTS.md §3](HYBRID-TRANSPORTS.md): this is server-side
-infrastructure; the client only ever sees one ordinary `https://` resolver
-entry, and L0 stays untouched.
-
-### 8.1 How it works
-
-```
-artery client ──► https://dns.yourdomain.com/dns-query   (CDN edge, TLS)
-                       │ Worker (RFC 8484) — examples/cdn/worker.js
-                       ▼
-                  artery server, tcp://VPS_IP:5353        (RFC 7766 framed DNS,
-                                                           `listen_tcp` — already
-                                                           speaks this)
-```
-
-The Worker relays each `/dns-query` exchange to your VPS as one framed
-TCP-DNS query and returns the sealed TXT reply with
-`content-type: application/dns-message` and `cache-control: no-store`
-(a CDN-cached GET would replay stale replies into the ARQ and corrupt the
-tunnel — never remove it).
-
-### 8.2 Setup (Cloudflare Workers; any Workers-like runtime works)
-
-1. **VPS side** — run the server with the TCP transport enabled:
-
-   ```sh
-   sudo ./artery server --config server.json      # server.json sets:
-   #   "listen": "0.0.0.0:53",
-   #   "listen_tcp": "0.0.0.0:5353"
-   ```
-
-   L0 (UDP/53) stays live exactly as before — this recipe only ADDS a path.
-
-2. **CDN side** — put `dns.yourdomain.com` on the CDN (proxied/orange-cloud),
-   create a Worker from [`examples/cdn/worker.js`](../examples/cdn/worker.js)
-   and bind:
-
-   - `VPS_HOST` = your VPS IP or hostname, `VPS_PORT` = `5353`
-   - optional `SHARED_SECRET` (then publish the entry as
-     `https://dns.yourdomain.com/dns-query?k=<secret>` — or wire the secret
-     check differently): bounds open-relay abuse of your Worker quota. The
-     tunnel itself is PSK-authenticated, so foreign queries are answered
-     NXDOMAIN like any resolver traffic either way.
-
-   ```sh
-   npm install -g wrangler && wrangler init artery-cdn && wrangler deploy
-   ```
-
-3. **Client side** — ONE extra resolver entry (this is the whole opt-in):
-
-   ```json
-   "resolvers": [
-     "1.1.1.1",                                     // L0 stays first
-     "https://dns.yourdomain.com/dns-query"          // L3 (this recipe)
-   ]
-   ```
-
-   The pool treats it like any other entry: dead Worker → one struck
-   resolver → the plain entries keep working (additive, never destructive).
-
-### 8.3 Honest costs and risks
-
-- **CDN ToS:** proxying non-HTTP-origin traffic may violate some plans —
-  read them before you depend on this path.
-- **Latency:** +1 hop (client → CDN edge → Worker → VPS); expect the tunnel
-  throughput of L2 minus a little.
-- **Fronting ≠ fronting:** this fronts *your own* domain through the CDN —
-  the supported pattern. Classic domain fronting (SNI=a.com, Host=b.com) is
-  dead at the major CDNs; do not chase it (HYBRID-TRANSPORTS §5).
-- **The Worker is visible:** the hostname is on YOUR domain; if that domain
-  is burned (targeted SNI blocking), rotate domains per §7 runbook — the
-  client config change is one resolver entry.
-- **SNI is still plaintext** at the CDN edge; ECH is not available yet
-  (HYBRID-TRANSPORTS §2.4 — when Blood's TLS grows it, prefer it).

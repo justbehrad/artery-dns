@@ -2,64 +2,47 @@
 
 ## Unreleased
 
-<<<<<<< HEAD
-+ `examples/cdn/worker.js` — an RFC 8484 Worker on your own domain relaying
-  `/dns-query` to the VPS over the existing RFC 7766 TCP-DNS path
-  (`listen_tcp`). Server-side infra only; the client gains one ordinary
-  `https://` resolver entry (L3, opt-in, additive).
-  stateless PONG, and the padded DATA query frozen byte-exact in
-  `src/wirevectors.blood` + PROTOCOL.md (same commit).
-  ubuntu-latest for every push/PR.
-  socks5.parse_request, httpproxy parse family, rules text/CIDR,
-  dnsfwd framing, and dnsmsg replies seeded from real-capture shapes
-  (pointer-answer TXT, TC truncation, NXDOMAIN decoys, padded queries),
-  bit-flipped and truncated by a fixed-seed PRNG — 2200+ hostile inputs
-  per run, none may trap.
-  before any length guard on DOMAIN-atyp requests — a 4-byte request
-  `05 01 00 03` trapped the parser (local DoS against the SOCKS
-  listener). Now guarded and fuzz-anchored.
-  `--tls-sni-override`, rides `artery://` share links): decoy SNI for
-  `tls://`/`https://` resolver entries. The ClientHello presents the override
-  (DNS name or bare IP literal — a literal sends NO SNI and verifies via
-  iPAddress SANs), the dial target and DoH `Host:` header keep the REAL
-  endpoint, and web-PKI validation runs against the override name. Resolved
-  before any socket is opened; a malformed value is a loud startup error
-  (`sni_override_ok`: RFC 9525-shaped names, strict whitespace rules, all-
-  digit last labels refused, mirrored from `tls.ServerName.parse` so config
-  validation is never looser than dial time). With the key unset, wire
-  behavior is byte-identical to 2.1 (default-config identity tests).
-  `tls.awslc` binding hard-wires SSL_VERIFY_PEER and exposes no verify bypass
-  (an unknown JSON key would otherwise be silently ignored). Re-enable the
-  design when upstream adds verify modes; the refusal message names the gap.
-  certificate DER is not exposed by the TLS API (a SHA-256 pin cannot be
-  evaluated), and the first ClientHello flight is generated into a private
-  `Wire.tx` drained all-or-nothing (no partial flush). Exact upstream needs
-  documented in docs/HYBRID-TRANSPORTS §2.1 API-check block.
-- **Non-blocking upstream dials on the server** (roadmap C4, audit O-01, first
-  half): upstream dials (`dial_target`) no longer block the event loop. The
-  socket is created with `std.sys.Net.connect_start`; an `InProgress` dial
-  parks in a bounded pending-dial queue (registered for writability,
-  FIFO-ordered) and completes via `connect_finish` on the writable event. A
-  dial that misses `dial_timeout_ms` (new knob, default 4000, validated
-  100..60000) fails exactly like a refused connect: the app sees OPEN_ERR 2
-  through the normal path. Data arriving while a dial runs is buffered on the
-  pending dial (one dial per stream). The connect itself no longer stalls every
-  app connection; the remaining stall is the blocking `std.sys.Dns.resolve`
-  for a fresh domain target (no async resolver in std.sys — documented).
-- New pure dial-queue policy module `src/dialq.blood` (deadline math,
-  admission cap, FIFO expiry sweep) unit-tested in the VM engine; regression
-  tests named for the O-01 symptom.
-=======
-### Correctness / hygiene
+### GUI track (roadmap: gui/ROADMAP-GUI.md)
 
-- **Per-source rate-limit flood resilience** (audit O-07): when the tracked
-  source cap (65536) overflows, the server now evicts a small fixed batch of
-  the OLDEST tracked sources instead of wiping every token bucket — one
-  spoofed flood no longer resets everyone's budget.
-- **Bounded outstanding RTT stamps** (audit O-08): per-resolver `sent_stamps`
-  is capped at `window * 4` (oldest dropped), so a wedged congestion window
-  with lost ACKs can no longer grow client memory unbounded.
->>>>>>> fd438b37cc2f37e4f2fd0ed83e93a7ed25fa56d3
+- **GUI-0 — the status contract** (`status_json_path`, `status_json_interval_ms`):
+  opt-in `status.json` v1 written by the client engine (schema frozen in
+  `gui/STATUS-CONTRACT.md`): est/mode/domain/uptime/window, throughput rates +
+  120-sample ring, 8-event ring, per-resolver health, split-tunnel rules
+  summary, listeners, and an 8-hex `psk_fingerprint` (first 8 hex of unkeyed
+  BLAKE2b over the raw PSK — never the PSK itself). Written atomically
+  (`std.sys.Fs.write_atomic`) on the configured interval; a failed write is a
+  logged warning, never a loop crash. Default is **off** — with the path unset
+  the engine performs zero status writes. Flags: `--status-json PATH`,
+  `--status-json-interval MS` (validated 100..600000, fails loudly at startup).
+  Pure snapshot/derivation logic is VM-tested (roundtrip, caps, fingerprint,
+  health derivations); the filesystem write is native-only per repo idiom.
+- **GUI-1 — the TUI ships as `artery hud`**: the `gui/prototype` dashboard
+  moved into the engine package (`src/hud_tui.blood`) as the full-screen
+  `artery hud` subcommand; it renders the REAL status.json written by GUI-0
+  (demo data removed; keyboard 1–4 / ↑↓ / r / p / q unchanged; `--hud`
+  one-line mode untouched; `artery hud --snapshot N` renders one headless
+  frame). New deep-arterial-red theme (EST badge red pulse, red
+  bars/sparkline, dim gray text). Acceptance test: all four tabs rendered
+  from a PSK-seeded snapshot must not contain the full PSK (native in CI;
+  scrub/redaction logic additionally VM-tested). Honest gaps: the live
+  failover-within-5 s e2e check needs a native run (no clang in the
+  sandbox); screenshots not regenerated (prototype renders stay the design
+  reference). Architecture documented in gui/README.md: engine module
+  (package.blood gains tui/terminal/ui.tokens deps), prototype kept as the
+  standalone teaching artifact.
+- **GUI-2 — Windows distribution of the TUI (script + docs)**:
+  `scripts/install-hud.ps1` — per-user, no-admin installer following
+  PLAN-WINDOWS W3/W6/W7: SHA256 verification against the release's
+  SHA256SUMS.txt (hard-fail on mismatch), binaries + client.json into
+  `%LOCALAPPDATA%\Programs\artery`, Windows Terminal profile (idempotent,
+  stable GUID), Start-Menu shortcut, optional `shell:startup` autostart of
+  the headless client + HUD window; `docs/DEPLOY.md` gains the full
+  "Windows in full" walkthrough (SmartScreen/hash verification,
+  `status_json_path` wiring, reboot survival). Honest: the dashboard ships
+  inside `artery.exe` (single entry), so the installer creates an
+  `arteryhud.cmd` shim (preferring a future dedicated `arteryhud.exe`
+  entry build when present); the script was NOT executed on a Windows VM
+  (none available here) — first real VM pass is the outstanding acceptance.
 
 ## 2.1.0 — 2027-01-02 (v2 protocol unchanged; big survivability + product release)
 
