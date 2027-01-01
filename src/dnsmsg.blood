@@ -476,6 +476,7 @@ test "fuzz: bit-flipped queries never trap parse_response" {
     let q = build_query(0x1234, name.view_of(), 1232)
     let full = q.view_of()
     let r = std.rand.seeded(99)
+    let masks = [1u8, 2, 4, 8, 16, 32, 64, 128]
     // Every byte position (bounded query size), one random bit per position,
     // plus ~40 fully random (position, bit) samples — all deterministic.
     for pos in 0..q.len() {
@@ -484,7 +485,7 @@ test "fuzz: bit-flipped queries never trap parse_response" {
         for b in full {
             copy.push(b)
         }
-        copy.set(pos, copy[pos] ^ (1u8 << bit.to_u32()).to_u8()) catch { std.NotFound {} => () }
+        copy.set(pos, copy[pos] ^ masks[bit]) catch { std.NotFound {} => () }
         let ok = try {
             let _ = parse_response(copy.view_of())?
             true
@@ -500,7 +501,7 @@ test "fuzz: bit-flipped queries never trap parse_response" {
         for b in full {
             copy.push(b)
         }
-        copy.set(pos, copy[pos] ^ (1u8 << bit.to_u32()).to_u8()) catch { std.NotFound {} => () }
+        copy.set(pos, copy[pos] ^ masks[bit]) catch { std.NotFound {} => () }
         let ok = try {
             let _ = parse_response(copy.view_of())?
             true
