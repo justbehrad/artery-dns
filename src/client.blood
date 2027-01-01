@@ -1148,7 +1148,7 @@ fn handle_dns_reply(mut cl: Client, buf: [u8], from_idx: Option<u64>) needs { st
 }
 
 fn bal_dead_row() -> artery.balancer.ResolverHealth {
-    artery.balancer.ResolverHealth { addr: "", rtt_ms: 0, sent: 0, replies: 0, strikes: 0, cooldown_until_ns: 0, last_reply_ns: 0, outstanding: 0, throttle_until_ns: 0, bad_rcodes: 0, probe_streak: 0 }
+    artery.balancer.ResolverHealth { addr: "", rtt_ms: 0, sent: 0, replies: 0, strikes: 0, cooldown_until_ns: 0, last_reply_ns: 0, outstanding: 0, throttle_until_ns: 0, bad_rcodes: 0, probe_streak: 0, bytes_reply: 0 }
 }
 
 fn resolver_index(cl: Client, addr: std.sys.SocketAddr) -> Option<u64> {

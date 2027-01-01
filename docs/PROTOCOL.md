@@ -195,3 +195,46 @@ tunnel domains and two PSKs can share a cid without colliding.
 3. **mtu** — stateless PINGs with binary-searched payloads (24 → budget); the
    largest echoed size is the per-query budget (`max_ping` / `max_query` in
    the scan output — `query_payload` must stay at or below it).
+
+## Interop test vectors
+
+These byte-exact vectors freeze protocol v2 so an independent implementation
+can verify its framing and crypto offline — no server, no network. They are
+asserted in `src/wirevectors.blood` ("v2 interop vectors" tests).
+
+Fixed inputs:
+
+- **psk** = 32 bytes of `0xAB`
+  (`abababababababababababababababababababababababababababababababab`)
+- **cid** = `0102030405`
+- HELLO **ts_ms** = `1700000000000` (probe flag, `down_hint` = 1232)
+
+| # | Value | Hex / text |
+|---|-------|------------|
+| 1 | `key_id(psk)` | `13` |
+| 2 | `nonce(DIR_UP, cid, seq = 1)` | `010102030405000000010000` |
+| 3 | `seal_up` of `encode(make_hello(seq = 1, ts_ms, HELLO_FLAG_PROBE, 1232))` at seq 1 | `c05645ffdb943ba3a7518c57f31b0afef13e7b6d9cba6c1664ef684d54f94ed41f` |
+| 4 | `seal_up` of `encode(make_ack(seq = 0x80000001, base = 5, mask = 0x0F))` at seq `0x80000001` | `b04878dac91ba4fa24b052f416067d8e54ff106ef3c8cea05543ef7eaff3e04254` |
+| 5 | base32 (lowercase RFC 4648) of the framed uplink `key_id ‖ seq(4 BE) ‖ blob` carrying vector 3 | `cmaaaaabyblel763sq52hj2rrrl7ggyk73yt463nts5gyfte55ue2vhzj3kb6` |
+
+Checklist for a new implementation:
+
+1. `key_id` = BLAKE2b-256(key = psk, data = `"artery/v2/keyid"`)[0] → `0x13`.
+2. Uplink nonce = `01 ‖ 0102030405 ‖ 00000001 ‖ 0000` (vector 2); seal the
+   17-byte hello plaintext (vector 3) with AES-256-GCM under
+   `k_up = BLAKE2b-512(key = psk, data = "artery/v2/up" ‖ 02 ‖ cid)[..32]`,
+   AAD = `010203040500000001`. You must produce exactly vector 3's
+   ciphertext+tag, and opening it must return the plaintext
+   `02 ‖ 000001a4d5bf0700 ‖ 01 ‖ 04d0` (version, ts, flags, down_hint).
+3. Sealing/opening vector 4 exercises the control band: nonce
+   `01 ‖ cid ‖ 80000001 ‖ 0000`, plaintext
+   `02 ‖ 80000001 ‖ 00000005 ‖ 000000000000000f` (kind, seq, base, mask).
+   Opening under a different seq must fail the tag (AAD binding).
+4. Vector 5 is `base32(13 ‖ 00000001 ‖ <vector-3 bytes>)`.
+
+How to regenerate: delete the expected-value asserts (or point them at a
+sentinel) in `src/wirevectors.blood`, then run
+`blood test --engine vm -k "v2 interop" -k GENERATOR` — the crypto runs in the
+VM, so the vectors can be recomputed without a native toolchain. The vectors
+were generated from this implementation on Blood 0.0.30 (std.crypto) and are
+part of the v2 contract: any change here is a protocol change.

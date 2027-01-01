@@ -50,6 +50,7 @@ pub struct ResolverHealth {
     pub throttle_until_ns: u64
     pub bad_rcodes: u64
     pub probe_streak: u64
+    pub bytes_reply: u64
 }
 
 pub struct Balancer {
@@ -63,7 +64,7 @@ pub struct Balancer {
 pub fn new(addrs: Vec<str>, mode: u8, mirror_k: u64) -> Balancer {
     let resolvers = Vec.new<ResolverHealth>()
     for a in addrs.view_of() {
-        resolvers.push(ResolverHealth { addr: a.clone(), rtt_ms: 0, sent: 0, replies: 0, strikes: 0, cooldown_until_ns: 0, last_reply_ns: 0, outstanding: 0, throttle_until_ns: 0, bad_rcodes: 0, probe_streak: 0 })
+        resolvers.push(ResolverHealth { addr: a.clone(), rtt_ms: 0, sent: 0, replies: 0, strikes: 0, cooldown_until_ns: 0, last_reply_ns: 0, outstanding: 0, throttle_until_ns: 0, bad_rcodes: 0, probe_streak: 0, bytes_reply: 0 })
     }
     Balancer { resolvers: resolvers, mode: mode, mirror_k: mirror_k, rr_cursor: 0, window: 32 }
 }
@@ -239,16 +240,47 @@ fn least_bad(b: Balancer, now_ns: u64) -> u64 {
 }
 
 fn skip_marker() -> ResolverHealth {
-    ResolverHealth { addr: "", rtt_ms: 0, sent: 0, replies: 0, strikes: 0, cooldown_until_ns: 0, last_reply_ns: 0, outstanding: 0, throttle_until_ns: 0, bad_rcodes: 0, probe_streak: 0 }
+    ResolverHealth { addr: "", rtt_ms: 0, sent: 0, replies: 0, strikes: 0, cooldown_until_ns: 0, last_reply_ns: 0, outstanding: 0, throttle_until_ns: 0, bad_rcodes: 0, probe_streak: 0, bytes_reply: 0 }
+}
+
+/// Throughput bonus (A2) in score-milliseconds for a resolver that has moved
+/// `bytes` of reply payload: bucket = floor(log2(bytes + 1)), 10 ms off the
+/// score per bucket, capped at 300 ms. The cap keeps the bonus a TIE-BREAKER:
+/// a byte leader only wins when RTTs are close (within the bonus), never ahead
+/// of a genuinely faster resolver. Deterministic and integer-only.
+fn bytes_bonus_ms(bytes: u64) -> u64 {
+    let mut_bucket: u64 = 0
+    let mut_v = bytes
+    loop {
+        if mut_v < 2 {
+            break ()
+        }
+        mut_v = mut_v / 2
+        mut_bucket = mut_bucket + 1
+    }
+    let bonus = mut_bucket * 10
+    if bonus > 300 {
+        300
+    } else {
+        bonus
+    }
 }
 
 /// Selection score: measured RTT, or 1000ms for resolvers with no samples, plus
-/// strike penalties and end-to-end probe demotion penalties. Lower is better.
+/// strike penalties and end-to-end probe demotion penalties, minus the small
+/// throughput bonus for reply bytes actually moved (see `bytes_bonus_ms` — at
+/// most 300 ms, so it only breaks near-ties). Lower is better.
 fn health_ms(b: Balancer, i: u64) -> u64 {
     let r = b.resolvers.get(i) ?? skip_marker()
     let base = if r.rtt_ms == 0 { 1000 } else { r.rtt_ms }
     let probe_pen = if r.probe_streak > 5 { 4000 } else { r.probe_streak * 800 }
-    base + r.strikes * 500 + probe_pen
+    let score = base + r.strikes * 500 + probe_pen
+    let bonus = bytes_bonus_ms(r.bytes_reply)
+    if score > bonus {
+        score - bonus
+    } else {
+        0
+    }
 }
 
 /// Records that a packet was actually handed to resolver `i` (attribution for
@@ -287,6 +319,51 @@ pub fn on_reply(mut b: Balancer, i: u64, rtt_hint_ms: u64, now_ns: u64) {
         mut_r.rtt_ms = if mut_r.rtt_ms == 0 { rtt_hint_ms } else { (3 * mut_r.rtt_ms + rtt_hint_ms) / 4 }
     }
     b.resolvers.set(i, mut_r) catch { std.NotFound {} => () }
+}
+
+/// Records `bytes` of reply payload received from resolver `i` (A2 throughput
+/// accounting). Purely cumulative: the health score reads it through
+/// `bytes_bonus_ms`, so resolvers that demonstrably move more data rank better
+/// when RTTs are close.
+pub fn on_reply_bytes(mut b: Balancer, i: u64, bytes: u64) {
+    let n = b.resolvers.len()
+    if i >= n {
+        return ()
+    }
+    let got = b.resolvers.get(i) ?? skip_marker()
+    let mut_r = got
+    mut_r.bytes_reply = mut_r.bytes_reply + bytes
+    b.resolvers.set(i, mut_r) catch { std.NotFound {} => () }
+}
+
+/// Best healthy resolver by selection score (RTT-led) for routing
+/// retransmissions (A6): skips cooldown/throttle exactly like `pick`, and falls
+/// back to the least-bad resolver so a non-empty pool always yields a valid
+/// index. Mode-independent — retransmits go to the fastest path regardless of
+/// the spread strategy used for first tries. Empty pool returns 0.
+pub fn pick_fastest(b: Balancer, now_ns: u64) -> u64 {
+    let n = b.resolvers.len()
+    if n == 0 {
+        return 0
+    }
+    let mut_best: u64 = 0
+    let mut_best_ms: u64 = std.u64.MAX
+    for i in 0..n {
+        let r = b.resolvers.get(i) ?? skip_marker()
+        if cooled_out(r, now_ns) || throttled(r, now_ns) {
+            continue ()
+        }
+        let ms = health_ms(b, i)
+        if ms < mut_best_ms {
+            mut_best_ms = ms
+            mut_best = i
+        }
+    }
+    if mut_best_ms != std.u64.MAX {
+        mut_best
+    } else {
+        least_bad(b, now_ns)
+    }
 }
 
 /// Records a watchdog timeout for resolver `i`. The caller must only strike
@@ -573,4 +650,78 @@ test "summary renders one entry per resolver" {
     let b = new(addrs.to_vec(), MODE_FAILOVER, 1)
     let s = summary(b, 0)
     assert s.contains("8.8.8.8")
+}
+
+test "byte leader wins an rtt tie" {
+    let addrs = ["8.8.8.8", "1.1.1.1"]
+    let mut_b = new(addrs.to_vec(), MODE_FAILOVER, 1)
+    // No RTT samples: both score 1000. Resolver 0 has actually moved bytes,
+    // resolver 1 has not — the throughput bonus breaks the tie.
+    on_reply_bytes(mut mut_b, 0, 1024)
+    let p = pick(mut_b, 0)
+    assert p[0] == 0
+    assert pick_fastest(mut_b, 0) == 0
+    // Bonus is capped at 300 ms: it can never beat a genuinely faster resolver.
+    let mut_b2 = new(addrs.to_vec(), MODE_FAILOVER, 1)
+    on_reply_bytes(mut mut_b2, 0, 4_000_000_000) // bucket 31 -> capped 300 ms
+    on_reply(mut mut_b2, 1, 100, 0) // rtt 100 beats 1000 - 300
+    let p2 = pick(mut_b2, 0)
+    assert p2[0] == 1
+    // A near-tie flips: 1000-300=700 < 990 (rtt 990, no bytes).
+    let mut_b3 = new(addrs.to_vec(), MODE_FAILOVER, 1)
+    on_reply_bytes(mut mut_b3, 0, 4_000_000_000)
+    on_reply(mut mut_b3, 1, 990, 0)
+    let p3 = pick(mut_b3, 0)
+    assert p3[0] == 0
+}
+
+test "fresh pool keeps pre-bytes ordering" {
+    let addrs = ["8.8.8.8", "1.1.1.1", "9.9.9.9"]
+    let mut_b = new(addrs.to_vec(), MODE_FAILOVER, 1)
+    // Zero bytes everywhere: score is exactly the pre-A2 formula.
+    let p1 = pick(mut_b, 0)
+    assert p1[0] == 0
+    on_reply(mut mut_b, 1, 40, 0)
+    let p2 = pick(mut_b, 0)
+    assert p2[0] == 1
+    // Three timeouts cool resolver 1 out; with rtt on 2 the pick moves there
+    // (same behavior as before the bytes bonus existed).
+    on_timeout(mut mut_b, 1, 0)
+    on_timeout(mut mut_b, 1, 0)
+    on_timeout(mut mut_b, 1, 0)
+    on_reply(mut mut_b, 2, 60, 0)
+    let p3 = pick(mut_b, 0)
+    assert p3[0] == 2
+}
+
+test "pick_fastest routes by rtt and skips cooldown" {
+    let addrs = ["8.8.8.8", "1.1.1.1", "9.9.9.9"]
+    let mut_b = new(addrs.to_vec(), MODE_FAILOVER, 1)
+    on_reply(mut mut_b, 2, 20, 0)
+    on_reply(mut mut_b, 1, 80, 0)
+    // Fastest measured resolver wins.
+    assert pick_fastest(mut_b, 0) == 2
+    // Cooldown on the fastest: the next best takes over.
+    strike_hard(mut mut_b, 2, 0)
+    assert pick_fastest(mut_b, 0) == 1
+    // Everything cooled: least-bad fallback, still a valid index.
+    strike_hard(mut mut_b, 1, 0)
+    strike_hard(mut mut_b, 0, 0)
+    let fb = pick_fastest(mut_b, 0)
+    assert fb == 0 || fb == 1 || fb == 2
+    // Throttle also excludes.
+    let mut_b4 = new(addrs.to_vec(), MODE_FAILOVER, 1)
+    on_reply(mut mut_b4, 0, 10, 0)
+    on_rate_limited(mut mut_b4, 0, 0)
+    assert pick_fastest(mut_b4, 0) != 0
+}
+
+test "bytes bonus is deterministic and saturating" {
+    assert bytes_bonus_ms(0) == 0
+    assert bytes_bonus_ms(1) == 0
+    assert bytes_bonus_ms(3) == 10
+    assert bytes_bonus_ms(1023) == 90
+    assert bytes_bonus_ms(1024) == 100
+    assert bytes_bonus_ms(4_000_000_000) == 300
+    assert bytes_bonus_ms(std.u64.MAX) == 300
 }

@@ -166,3 +166,62 @@ test "wire labels split at 63 and roundtrip" {
     let text = joined.to_str() catch { std.Malformed { .. } => "" }
     assert decode(text)? == data
 }
+
+test "fuzz: encode/decode roundtrip on deterministic random bytes" {
+    // std.rand.seeded is a pure splitmix stream, so this holds under any engine
+    // and every run (A3 robustness fuzzing).
+    let r = std.rand.seeded(42)
+    for round in 0..60 {
+        let n = r.below(200)
+        let data = Vec.new<u8>()
+        for _i in 0..n {
+            data.push(r.next().to_u8())
+        }
+        let text = encode(data)
+        assert decode(text)? == data
+    }
+}
+
+test "fuzz: mutated base32 text never traps" {
+    let r = std.rand.seeded(7)
+    let junk = "!0189."
+    for round in 0..80 {
+        let n = 1 + r.below(60)
+        let data = Vec.new<u8>()
+        for _i in 0..n {
+            data.push(r.next().to_u8())
+        }
+        let orig = encode(data)
+        // One deterministic mutation per round: replace a character, truncate,
+        // or append a junk character (QNAME case-rewriters and injectors do all
+        // three). decode must either fail std.Malformed or return some bytes —
+        // never trap, never panic.
+        let kind = r.below(3)
+        let mutated = if kind == 0 {
+            let pos = r.below(orig.len())
+            let ji = r.below(junk.len())
+            let s = orig[..pos].clone()
+            s.push(junk[ji..ji + 1].clone())
+            s.push(orig[pos + 1..orig.len()].clone())
+            s
+        } else {
+            if kind == 1 {
+                let keep = r.below(orig.len() + 1)
+                orig[..keep].clone()
+            } else {
+                let ji = r.below(junk.len())
+                let s = orig.clone()
+                s.push(junk[ji..ji + 1].clone())
+                s
+            }
+        }
+        let out: Option<Vec<u8>> = try {
+            Option.Some(decode(mutated)?)
+        } catch {
+            std.Malformed { .. } => Option.None
+        }
+        // Reaching this line is the assertion: no trap. The value itself is
+        // attacker-controlled by construction and asserted nowhere.
+        assert out is .Some || out is .None
+    }
+}
