@@ -324,6 +324,17 @@ test "psk.add policy: decode, key_id, duplicate names rejected" {
     assert dir.contains("alice")
 }
 
+test "psk.add rejects a same-key alias under a new name (H-7)" {
+    let dir = Map.new()
+    let b5 = artery.config.b64_encode(Vec.filled<u8>(32, 5u8))
+    assert psk_add(mut dir, "bob", b5) is .Ok
+    // Same 32 raw bytes under a different name: rejected, so a later
+    // psk.remove("bob") can never silently disable auth for the alias.
+    assert psk_add(mut dir, "alice", b5) is .Reject
+    // A different key under a new name is still fine.
+    assert psk_add(mut dir, "alice", artery.config.b64_encode(Vec.filled<u8>(32, 6u8))) is .Ok
+}
+
 test "psk.list carries names only, never secrets" {
     let psks = [
         PskInfo { key_id: 7, name: "alice" },
