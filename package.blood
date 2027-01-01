@@ -1,0 +1,6 @@
+Package {
+    name: "artery",
+    version: "0.1.0",
+    entry: "artery.main",
+    ffi: Ffi {},
+}

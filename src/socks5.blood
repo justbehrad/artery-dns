@@ -1,0 +1,241 @@
+/// SOCKS5 message parsing/building.
+///
+/// Client side: artery listens as a SOCKS5 server (no-auth) so browsers and
+/// tools connect to it like any proxy. Server side: the SOCKS5 target the
+/// client asked for is re-encoded into a compact header and sent as the first
+/// bytes of the tunnel stream, so `direct` upstream mode knows where to dial.
+namespace artery.socks5
+
+pub const VER: u8 = 5
+pub const CMD_CONNECT: u8 = 1
+pub const ATYP_V4: u8 = 1
+pub const ATYP_DOMAIN: u8 = 3
+pub const ATYP_V6: u8 = 4
+
+/// Where a CONNECT wants to go.
+pub struct Target {
+    pub atyp: u8
+    pub host: str        // dotted quad, domain name, or ""
+    pub v6: [u8; 16]
+    pub port: u16
+}
+
+/// Parses the client greeting: `05 NMETHODS METHODS..`. Returns the number of
+/// bytes consumed, or .None when more bytes are needed / it is not SOCKS5.
+pub fn parse_greeting(buf: [u8]) -> Option<u64> {
+    if buf.len() < 2 {
+        return .None
+    }
+    if buf[0] != VER {
+        return .None
+    }
+    let n = buf[1].to_u64()
+    if buf.len() < 2 + n {
+        return .None
+    }
+    .Some(2 + n)
+}
+
+/// No-auth method selection reply.
+pub fn build_method_reply() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(2)
+    b.push_byte(VER)
+    b.push_byte(0)
+    b
+}
+
+/// Parses a CONNECT request: `05 01 00 ATYP ADDR.. PORT`. Returns consumed bytes
+/// and the target, or .None when incomplete.
+pub fn parse_request(buf: [u8]) -> Option<(u64, Target)> {
+    if buf.len() < 4 {
+        return .None
+    }
+    if buf[0] != VER || buf[1] != CMD_CONNECT {
+        return .None
+    }
+    let atyp = buf[3]
+    if atyp == ATYP_V4 {
+        if buf.len() < 4 + 4 + 2 {
+            return .None
+        }
+        let host = dotted_quad(buf, 4)
+        let port = ((buf[8].to_u64() << 8) | buf[9].to_u64()).to_u16()
+        .Some((10, Target { atyp: atyp, host: host, v6: zero_v6(), port: port }))
+    } else if atyp == ATYP_DOMAIN {
+        let n = buf[4].to_u64()
+        if buf.len() < 5 + n + 2 {
+            return .None
+        }
+        let host = std.bytes.to_str(buf[5..5 + n]) catch { std.Malformed { .. } => "" }
+        let port = ((buf[5 + n].to_u64() << 8) | buf[5 + n + 1].to_u64()).to_u16()
+        .Some((5 + n + 2, Target { atyp: atyp, host: host, v6: zero_v6(), port: port }))
+    } else if atyp == ATYP_V6 {
+        if buf.len() < 4 + 16 + 2 {
+            return .None
+        }
+        let v6 = [0u8; 16]
+        for i in 0..16 {
+            v6[i] = buf[4 + i]
+        }
+        let port = ((buf[20].to_u64() << 8) | buf[21].to_u64()).to_u16()
+        .Some((22, Target { atyp: atyp, host: "", v6: v6, port: port }))
+    } else {
+        .None
+    }
+}
+
+fn zero_v6() -> [u8; 16] {
+    [0u8; 16]
+}
+
+fn dotted_quad(buf: [u8], at: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_str(std.text.show<u64>(buf[at].to_u64()))
+    b.push_byte('.')
+    b.push_str(std.text.show<u64>(buf[at + 1].to_u64()))
+    b.push_byte('.')
+    b.push_str(std.text.show<u64>(buf[at + 2].to_u64()))
+    b.push_byte('.')
+    b.push_str(std.text.show<u64>(buf[at + 3].to_u64()))
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// SOCKS5 reply: success or general failure (BND addr/port zero).
+pub fn build_reply(ok: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(10)
+    b.push_byte(VER)
+    b.push_byte(if ok { 0 } else { 5 })
+    b.push_byte(0)
+    b.push_byte(ATYP_V4)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_byte(0)
+    b
+}
+
+/// Compact target header sent as the first bytes of a tunnel stream (client side).
+pub fn encode_target(t: Target) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(20)
+    b.push_byte(t.atyp)
+    if t.atyp == ATYP_V4 {
+        for part in t.host.split(".") {
+            let v = try {
+                std.num.parse_u64(part)?
+            } catch {
+                std.Malformed { .. } => 0,
+                std.Overflow {} => 0,
+            }
+            b.push_byte(v.to_u8())
+        }
+    } else if t.atyp == ATYP_DOMAIN {
+        b.push_byte(t.host.len().to_u8())
+        b.push_str(t.host)
+    } else {
+        for i in 0..16 {
+            b.push_byte(t.v6[i])
+        }
+    }
+    b.push_u16_be(t.port)
+    b
+}
+
+/// Parses the compact target header (server side, `direct` upstream mode).
+pub fn decode_target(buf: [u8]) -> Option<Target> {
+    if buf.len() < 2 {
+        return .None
+    }
+    let atyp = buf[0]
+    if atyp == ATYP_V4 {
+        if buf.len() < 7 {
+            return .None
+        }
+        let host = dotted_quad(buf, 1)
+        let port = ((buf[5].to_u64() << 8) | buf[6].to_u64()).to_u16()
+        .Some(Target { atyp: atyp, host: host, v6: zero_v6(), port: port })
+    } else if atyp == ATYP_DOMAIN {
+        let n = buf[1].to_u64()
+        if buf.len() < 2 + n + 2 {
+            return .None
+        }
+        let host = std.bytes.to_str(buf[2..2 + n]) catch { std.Malformed { .. } => "" }
+        let port = ((buf[2 + n].to_u64() << 8) | buf[2 + n + 1].to_u64()).to_u16()
+        .Some(Target { atyp: atyp, host: host, v6: zero_v6(), port: port })
+    } else if atyp == ATYP_V6 {
+        if buf.len() < 19 {
+            return .None
+        }
+        let v6 = [0u8; 16]
+        for i in 0..16 {
+            v6[i] = buf[1 + i]
+        }
+        let port = ((buf[17].to_u64() << 8) | buf[18].to_u64()).to_u16()
+        .Some(Target { atyp: atyp, host: "", v6: v6, port: port })
+    } else {
+        .None
+    }
+}
+
+test "greeting parse" {
+    let bytes = [5u8, 1, 0]
+    assert parse_greeting(bytes) == Option.Some(3)
+    assert parse_greeting([5u8]) is .None
+    assert parse_greeting([4u8, 1, 0]) is .None
+}
+
+test "connect request with domain" {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(5)
+    b.push_byte(1)
+    b.push_byte(0)
+    b.push_byte(3)
+    b.push_byte(11)
+    b.push_str("example.com")
+    b.push_u16_be(443)
+    let parsed = parse_request(b.view_of())
+    assert parsed is .Some
+    if parsed is .Some(pair) {
+        assert pair.0 == 18
+        assert pair.1.host == "example.com"
+        assert pair.1.port == 443
+    }
+}
+
+test "connect request with ipv4" {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(5)
+    b.push_byte(1)
+    b.push_byte(0)
+    b.push_byte(1)
+    b.push_byte(1)
+    b.push_byte(2)
+    b.push_byte(3)
+    b.push_byte(4)
+    b.push_u16_be(80)
+    if parse_request(b.view_of()) is .Some(pair) {
+        assert pair.1.host == "1.2.3.4"
+        assert pair.1.port == 80
+    }
+}
+
+test "target header roundtrip" {
+    let t = Target { atyp: ATYP_DOMAIN, host: "example.com", v6: zero_v6(), port: 8080 }
+    let enc = encode_target(t)
+    if decode_target(enc.view_of()) is .Some(t2) {
+        assert t2.host == "example.com"
+        assert t2.port == 8080
+    }
+    let t4 = Target { atyp: ATYP_V4, host: "10.0.0.1", v6: zero_v6(), port: 22 }
+    let enc4 = encode_target(t4)
+    if decode_target(enc4.view_of()) is .Some(t5) {
+        assert t5.host == "10.0.0.1"
+        assert t5.port == 22
+    }
+}
+
+test "reply shapes" {
+    assert build_reply(true).len() == 10
+    assert build_reply(false).len() == 10
+}

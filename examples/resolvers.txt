@@ -1,0 +1,5 @@
+# One resolver per line (IP or host:port). Fill this from `artery scan`:
+# keep the ones with tunnel_ok=true, ordered by rtt_ms.
+1.1.1.1
+8.8.8.8
+9.9.9.9

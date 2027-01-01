@@ -1,0 +1,305 @@
+/// Tunnel packet formats.
+///
+/// Every datagram is one AES-256-GCM blob. Uplink blobs ride inside the QNAME as
+/// base32 (client -> server); downlink blobs ride inside TXT rdata as raw bytes
+/// (server -> client), avoiding base32 overhead on the reply path.
+///
+/// Plaintext datagram layout (what the AEAD protects):
+///
+///   u8   kind            DATA=1 ACK=2 HELLO=3 HELLO_ACK=4 PING=5 PONG=6 OPEN_OK=7 OPEN_ERR=8 BYE=9
+///   u32  seq             send counter, also the AEAD nonce input
+///   DATA      u16 stream, u32 offset, payload..
+///   ACK       u32 base (seq < base received), u64 mask (received at base+1..base+64)
+///   HELLO     u8 version, u64 ts_ms, u8 flags (bit0 = probe only), u16 down_hint
+///   HELLO_ACK u64 ts_ms (server clock, ms), u8 flags
+///   PING/PONG echo payload
+///   OPEN_OK/OPEN_ERR u16 stream, u8 reason
+///
+/// Nonce (12B) = dir(1) || cid(5) || seq(4, BE) || zeros(2); keys are derived per
+/// direction from the PSK and the session cid, so (key, nonce) never repeats within
+/// a session and cid rotation gives every session fresh keys.
+namespace artery.wire
+
+pub const KIND_DATA: u8 = 1
+pub const KIND_ACK: u8 = 2
+pub const KIND_HELLO: u8 = 3
+pub const KIND_HELLO_ACK: u8 = 4
+pub const KIND_PING: u8 = 5
+pub const KIND_PONG: u8 = 6
+pub const KIND_OPEN_OK: u8 = 7
+pub const KIND_OPEN_ERR: u8 = 8
+pub const KIND_BYE: u8 = 9
+
+pub const DIR_UP: u8 = 1
+pub const DIR_DOWN: u8 = 2
+
+pub const PROTOCOL_VERSION: u8 = 1
+pub const HELLO_FLAG_PROBE: u8 = 1
+pub const DATA_FLAG_EOF: u8 = 1
+
+/// How fresh a HELLO ts must be against the server clock (milliseconds).
+pub const HELLO_FRESHNESS_MS: u64 = 120_000
+
+/// A parsed plaintext datagram.
+pub struct Datagram {
+    pub kind: u8
+    pub seq: u32
+    pub stream: u16
+    pub offset: u32
+    pub flags: u8
+    pub payload: Vec<u8>
+}
+
+fn bytes_to_vec(move b: std.bytes.Bytes) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Serializes a datagram.
+pub fn encode(d: Datagram) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(12 + d.payload.len())
+    b.push_byte(d.kind)
+    b.push_u32_be(d.seq)
+    if d.kind == KIND_DATA {
+        b.push_u16_be(d.stream)
+        b.push_u32_be(d.offset)
+        b.push_byte(d.flags)
+    }
+    for p in d.payload {
+        b.push_byte(p)
+    }
+    b
+}
+
+fn read_u32(buf: [u8], at: u64) -> u64 fails { std.Malformed } {
+    if at + 4 > buf.len() {
+        fail std.Malformed { at: at }
+    }
+    (buf[at].to_u64() << 24) | (buf[at + 1].to_u64() << 16) | (buf[at + 2].to_u64() << 8) | buf[at + 3].to_u64()
+}
+
+fn read_u16(buf: [u8], at: u64) -> u64 fails { std.Malformed } {
+    if at + 2 > buf.len() {
+        fail std.Malformed { at: at }
+    }
+    (buf[at].to_u64() << 8) | buf[at + 1].to_u64()
+}
+
+fn read_u64(buf: [u8], at: u64) -> u64 fails { std.Malformed } {
+    if at + 8 > buf.len() {
+        fail std.Malformed { at: at }
+    }
+    let acc: u64 = 0
+    for i in 0..8 {
+        acc = (acc << 8) | buf[at + i].to_u64()
+    }
+    acc
+}
+
+fn read_payload(buf: [u8], from: u64) -> Vec<u8> {
+    let payload = Vec.new<u8>()
+    for i in from..buf.len() {
+        payload.push(buf[i])
+    }
+    payload
+}
+
+/// Parses a plaintext datagram. Fails on truncated input.
+pub fn decode(buf: [u8]) -> Datagram fails { std.Malformed } {
+    if buf.len() < 5 {
+        fail std.Malformed { at: 0 }
+    }
+    let kind = buf[0]
+    let seq = read_u32(buf, 1)?.to_u32()
+    if kind == KIND_DATA {
+        if buf.len() < 12 {
+            fail std.Malformed { at: 0 }
+        }
+        let stream = read_u16(buf, 5)?.to_u16()
+        let offset = read_u32(buf, 7)?.to_u32()
+        let flags = buf[11]
+        Datagram { kind: kind, seq: seq, stream: stream, offset: offset, flags: flags, payload: read_payload(buf, 12) }
+    } else {
+        Datagram { kind: kind, seq: seq, stream: 0, offset: 0, flags: 0, payload: read_payload(buf, 5) }
+    }
+}
+
+/// ACK datagram: payload = base(4 BE) || mask(8 BE).
+pub fn make_ack(seq: u32, base: u32, mask: u64) -> Datagram {
+    let b = std.bytes.Bytes.with_capacity(12)
+    b.push_u32_be(base)
+    b.push_u64_be(mask)
+    Datagram { kind: KIND_ACK, seq: seq, stream: 0, offset: 0, flags: 0, payload: bytes_to_vec(b) }
+}
+
+pub fn ack_base(d: Datagram) -> u32 {
+    let acc: u64 = 0
+    if d.payload.len() >= 4 {
+        for i in 0..4 {
+            acc = (acc << 8) | d.payload[i].to_u64()
+        }
+    }
+    acc.to_u32()
+}
+
+pub fn ack_mask(d: Datagram) -> u64 {
+    if d.payload.len() >= 12 {
+        read_u64(d.payload.view_of(), 4) catch { std.Malformed { .. } => 0 }
+    } else {
+        0
+    }
+}
+
+/// HELLO body: version(1) || ts_ms(8 BE) || flags(1) || down_hint(2 BE).
+pub fn make_hello(seq: u32, ts_ms: u64, flags: u8, down_hint: u16) -> Datagram {
+    let b = std.bytes.Bytes.with_capacity(12)
+    b.push_byte(PROTOCOL_VERSION)
+    b.push_u64_be(ts_ms)
+    b.push_byte(flags)
+    b.push_u16_be(down_hint)
+    Datagram { kind: KIND_HELLO, seq: seq, stream: 0, offset: 0, flags: 0, payload: bytes_to_vec(b) }
+}
+
+/// HELLO_ACK body: ts_ms(8 BE) || flags(1).
+pub fn make_hello_ack(ts_ms: u64) -> Datagram {
+    let b = std.bytes.Bytes.with_capacity(9)
+    b.push_u64_be(ts_ms)
+    b.push_byte(0)
+    Datagram { kind: KIND_HELLO_ACK, seq: 0, stream: 0, offset: 0, flags: 0, payload: bytes_to_vec(b) }
+}
+
+/// HELLO_ACK carries ts at payload[0..8] (no version byte).
+pub fn hello_ack_ts_ms(d: Datagram) -> u64 {
+    if d.payload.len() >= 8 {
+        let acc: u64 = 0
+        for i in 0..8 {
+            acc = (acc << 8) | d.payload[i].to_u64()
+        }
+        acc
+    } else {
+        0
+    }
+}
+
+pub fn hello_version(d: Datagram) -> u8 {
+    if d.payload.len() >= 1 {
+        d.payload[0]
+    } else {
+        0
+    }
+}
+
+pub fn hello_ts_ms(d: Datagram) -> u64 {
+    if d.payload.len() >= 9 {
+        let acc: u64 = 0
+        for i in 1..9 {
+            acc = (acc << 8) | d.payload[i].to_u64()
+        }
+        acc
+    } else {
+        0
+    }
+}
+
+pub fn hello_flags(d: Datagram) -> u8 {
+    if d.payload.len() >= 10 {
+        d.payload[9]
+    } else {
+        0
+    }
+}
+
+pub fn hello_down_hint(d: Datagram) -> u16 {
+    if d.payload.len() >= 12 {
+        (read_u16(d.payload.view_of(), 10) catch { std.Malformed { .. } => 0 }).to_u16()
+    } else {
+        0
+    }
+}
+
+/// OPEN_OK / OPEN_ERR body: stream(2 BE) || reason(1). Also kept in the
+/// stream/offset fields for convenience.
+pub fn make_open_result(kind: u8, stream: u16, reason: u8) -> Datagram {
+    let b = std.bytes.Bytes.with_capacity(3)
+    b.push_u16_be(stream)
+    b.push_byte(reason)
+    let payload = bytes_to_vec(b)
+    Datagram { kind: kind, seq: 0, stream: stream, offset: 0, flags: 0, payload: payload }
+}
+
+pub fn open_result_stream(d: Datagram) -> u16 {
+    if d.payload.len() >= 2 {
+        (read_u16(d.payload.view_of(), 0) catch { _ => 0 }).to_u16()
+    } else {
+        0
+    }
+}
+
+pub fn open_result_reason(d: Datagram) -> u8 {
+    if d.payload.len() >= 3 {
+        d.payload[2]
+    } else {
+        0
+    }
+}
+
+test "datagram roundtrip data" {
+    let payload = [10u8, 20u8, 30u8]
+    let d = Datagram { kind: KIND_DATA, seq: 77u32, stream: 3u16, offset: 900u32, flags: 0, payload: payload.to_vec() }
+    let enc = encode(d)
+    assert enc.len() == 12 + 3
+    let back = decode(enc.view_of())?
+    assert back.kind == KIND_DATA
+    assert back.seq == 77u32
+    assert back.stream == 3u16
+    assert back.offset == 900u32
+    assert back.payload.len() == 3
+    assert back.payload[2] == 30u8
+}
+
+test "ack roundtrip" {
+    let d = make_ack(5, 40, 0b1011)
+    let enc = encode(d)
+    assert enc.len() == 17
+    let back = decode(enc.view_of())?
+    assert back.kind == KIND_ACK
+    assert ack_base(back) == 40u32
+    assert ack_mask(back) == 0b1011
+}
+
+test "hello roundtrip" {
+    let d = make_hello(1, 1700000000000, HELLO_FLAG_PROBE, 1232)
+    let enc = encode(d)
+    assert enc.len() == 5 + 12
+    let back = decode(enc.view_of())?
+    assert back.kind == KIND_HELLO
+    assert hello_version(back) == PROTOCOL_VERSION
+    assert hello_ts_ms(back) == 1700000000000
+    assert hello_flags(back) == HELLO_FLAG_PROBE
+    assert hello_down_hint(back) == 1232
+}
+
+test "hello ack roundtrip" {
+    let d = make_hello_ack(1699999999999)
+    let back = decode(encode(d).view_of())?
+    assert back.kind == KIND_HELLO_ACK
+    assert hello_ack_ts_ms(back) == 1699999999999
+}
+
+test "open result roundtrip" {
+    let d = make_open_result(KIND_OPEN_OK, 9, 0)
+    let back = decode(encode(d).view_of())?
+    assert back.kind == KIND_OPEN_OK
+    assert open_result_stream(back) == 9u16
+    assert open_result_reason(back) == 0
+}
+
+test "truncated datagrams fail cleanly" {
+    let b = [1u8, 0, 0]
+    let r = try {
+        let _ = decode(b)?
+        false
+    } catch {
+        std.Malformed { .. } => true
+    }
+    assert r
+}

@@ -1,0 +1,252 @@
+/// Resolver pool: health tracking and packet-to-resolver selection strategies.
+///
+/// The whole point of Artery is that one dead resolver must not take the tunnel
+/// down. Three strategies cover the failure modes seen during blackouts:
+///
+///   failover   send everything to the best resolver; when the watchdog sees no
+///              reply for a while, rotate to the next one (default)
+///   roundrobin spread packets across all healthy resolvers (dodges per-resolver
+///              rate limits)
+///   mirror     send every packet to the top K resolvers at once; first reply
+///              wins server-side (duplicates are dropped by the session layer)
+///
+/// Pure logic: the layer feeds replies/timeouts in and asks for targets.
+namespace artery.balancer
+
+pub const MODE_FAILOVER: u8 = 0
+pub const MODE_ROUNDROBIN: u8 = 1
+pub const MODE_MIRROR: u8 = 2
+
+/// Consecutive watchdog timeouts before a resolver is skipped.
+pub const STRIKE_LIMIT: u64 = 3
+
+/// Cooldown for a struck-out resolver, milliseconds.
+pub const COOLDOWN_MS: u64 = 10_000
+
+pub struct ResolverHealth {
+    pub addr: str
+    pub rtt_ms: u64
+    pub sent: u64
+    pub replies: u64
+    pub strikes: u64
+    pub cooldown_until_ns: u64
+    pub last_reply_ns: u64
+}
+
+pub struct Balancer {
+    pub resolvers: Vec<ResolverHealth>
+    pub mode: u8
+    pub mirror_k: u64
+    pub rr_cursor: u64
+}
+
+pub fn new(addrs: Vec<str>, mode: u8, mirror_k: u64) -> Balancer {
+    let resolvers = Vec.new<ResolverHealth>()
+    for a in addrs.view_of() {
+        resolvers.push(ResolverHealth { addr: a.clone(), rtt_ms: 0, sent: 0, replies: 0, strikes: 0, cooldown_until_ns: 0, last_reply_ns: 0 })
+    }
+    Balancer { resolvers: resolvers, mode: mode, mirror_k: mirror_k, rr_cursor: 0 }
+}
+
+fn cooled_out(r: ResolverHealth, now_ns: u64) -> bool {
+    now_ns < r.cooldown_until_ns
+}
+
+/// Picks resolver indices for one outgoing packet.
+pub fn pick(b: Balancer, now_ns: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let n = b.resolvers.len()
+    if n == 0 {
+        return out
+    }
+    if b.mode == MODE_MIRROR {
+        // K healthiest, cooldown-skipping.
+        let mut_k = if b.mirror_k < 1 { 1 } else { b.mirror_k }
+        let chosen = Vec.new<u64>()
+        loop {
+            if chosen.len() >= mut_k || chosen.len() >= n {
+                break ()
+            }
+            let mut_best: u64 = 0
+            let mut_best_ms: u64 = std.u64.MAX
+            for i in 0..n {
+                if chosen.contains(i) {
+                    continue ()
+                }
+                let r = b.resolvers.get(i) ?? skip_marker()
+                if cooled_out(r, now_ns) {
+                    continue ()
+                }
+                let rtt = health_ms(b, i)
+                if rtt < mut_best_ms {
+                    mut_best_ms = rtt
+                    mut_best = i
+                }
+            }
+            if mut_best_ms == std.u64.MAX {
+                break ()
+            }
+            chosen.push(mut_best)
+        }
+        for c in chosen {
+            out.push(c)
+        }
+        return out
+    }
+    if b.mode == MODE_ROUNDROBIN {
+        // Rotate across resolvers that are not in cooldown.
+        loop (k: u64 = 0) {
+            if k >= n {
+                break ()
+            }
+            let idx = (b.rr_cursor + k) % n
+            let r = b.resolvers.get(idx) ?? skip_marker()
+            if !cooled_out(r, now_ns) {
+                out.push(idx)
+                break ()
+            }
+            continue(k + 1)
+        }
+        return out
+    }
+    // FAILOVER: healthiest non-cooled resolver.
+    let mut_best: u64 = 0
+    let mut_best_ms: u64 = std.u64.MAX
+    for i in 0..n {
+        let r = b.resolvers.get(i) ?? skip_marker()
+        if cooled_out(r, now_ns) {
+            continue ()
+        }
+        let ms = health_ms(b, i)
+        if ms < mut_best_ms {
+            mut_best_ms = ms
+            mut_best = i
+        }
+    }
+    if mut_best_ms != std.u64.MAX {
+        out.push(mut_best)
+    }
+    out
+}
+
+fn skip_marker() -> ResolverHealth {
+    ResolverHealth { addr: "", rtt_ms: 0, sent: 0, replies: 0, strikes: 0, cooldown_until_ns: 0, last_reply_ns: 0 }
+}
+
+/// Selection score: measured RTT, or 1000ms for resolvers with no samples, plus
+/// strike penalties. Lower is better.
+fn health_ms(b: Balancer, i: u64) -> u64 {
+    let r = b.resolvers.get(i) ?? skip_marker()
+    let base = if r.rtt_ms == 0 { 1000 } else { r.rtt_ms }
+    base + r.strikes * 500
+}
+
+/// Records a reply from resolver `i`, healing strikes and learning RTT.
+pub fn on_reply(mut b: Balancer, i: u64, rtt_hint_ms: u64, now_ns: u64) {
+    let n = b.resolvers.len()
+    if i >= n {
+        return ()
+    }
+    let got = b.resolvers.get(i) ?? skip_marker()
+    let mut_r = got
+    mut_r.replies = mut_r.replies + 1
+    mut_r.strikes = 0
+    mut_r.cooldown_until_ns = 0
+    mut_r.last_reply_ns = now_ns
+    if rtt_hint_ms > 0 {
+        mut_r.rtt_ms = if mut_r.rtt_ms == 0 { rtt_hint_ms } else { (3 * mut_r.rtt_ms + rtt_hint_ms) / 4 }
+    }
+    b.resolvers.set(i, mut_r) catch { std.NotFound {} => () }
+}
+
+/// Records a watchdog timeout (no reply at all since the last send to the pool's
+/// current target). Called with the index that was used; increments strikes and
+/// puts repeat offenders into cooldown. Returns the next target index (or the
+/// same one when the pool has a single member).
+pub fn on_timeout(mut b: Balancer, i: u64, now_ns: u64) {
+    let n = b.resolvers.len()
+    if i >= n {
+        return ()
+    }
+    let got = b.resolvers.get(i) ?? skip_marker()
+    let mut_r = got
+    mut_r.strikes = mut_r.strikes + 1
+    if mut_r.strikes >= STRIKE_LIMIT {
+        mut_r.cooldown_until_ns = now_ns + COOLDOWN_MS * 1_000_000
+        mut_r.strikes = 0
+    }
+    b.resolvers.set(i, mut_r) catch { std.NotFound {} => () }
+}
+
+/// Advances the round-robin cursor after a send.
+pub fn advance_rr(mut b: Balancer) {
+    b.rr_cursor = (b.rr_cursor + 1) % std.num.max(b.resolvers.len(), 1)
+}
+
+/// One-line health summary for the stats log.
+pub fn summary(b: Balancer, now_ns: u64) -> str {
+    let s = ""
+    let mut_s = s
+    for i in 0..b.resolvers.len() {
+        let r = b.resolvers.get(i) ?? skip_marker()
+        let state = if cooled_out(r, now_ns) { "down" } else { "ok" }
+        let rtt = if r.rtt_ms == 0 { "-" } else { std.text.show<u64>(r.rtt_ms) }
+        if i > 0 {
+            mut_s.push(" ")
+        }
+        mut_s.push("${r.addr}:${state}/${rtt}ms")
+    }
+    mut_s
+}
+
+test "failover picks healthiest and penalizes strikes" {
+    let addrs = ["8.8.8.8", "1.1.1.1"]
+    let b = new(addrs.to_vec(), MODE_FAILOVER, 1)
+    let picks = pick(b, 0)
+    assert picks.len() == 1
+    assert picks[0] == 0
+    // Strikes push the first resolver behind the second.
+    on_timeout(mut b, 0, 0)
+    on_timeout(mut b, 0, 0)
+    on_timeout(mut b, 0, 0)
+    let picks2 = pick(b, 0)
+    assert picks2[0] == 1
+    // Cooldown expires and the first resolver returns.
+    let picks3 = pick(b, 11_000_000_000)
+    assert picks3[0] == 0
+}
+
+test "replies heal and learn rtt" {
+    let addrs = ["8.8.8.8", "1.1.1.1"]
+    let b = new(addrs.to_vec(), MODE_FAILOVER, 1)
+    on_reply(mut b, 1, 40, 0)
+    let picks = pick(b, 0)
+    assert picks[0] == 1
+}
+
+test "roundrobin rotates across healthy resolvers" {
+    let addrs = ["8.8.8.8", "1.1.1.1", "9.9.9.9"]
+    let b = new(addrs.to_vec(), MODE_ROUNDROBIN, 1)
+    let p1 = pick(b, 0)
+    assert p1[0] == 0
+    advance_rr(mut b)
+    let p2 = pick(b, 0)
+    assert p2[0] == 1
+    advance_rr(mut b)
+    let p3 = pick(b, 0)
+    assert p3[0] == 2
+}
+
+test "mirror sends to k resolvers" {
+    let addrs = ["8.8.8.8", "1.1.1.1", "9.9.9.9"]
+    let b = new(addrs.to_vec(), MODE_MIRROR, 2)
+    let picks = pick(b, 0)
+    assert picks.len() == 2
+}
+
+test "summary renders one entry per resolver" {
+    let addrs = ["8.8.8.8"]
+    let b = new(addrs.to_vec(), MODE_FAILOVER, 1)
+    let s = summary(b, 0)
+    assert s.contains("8.8.8.8")
+}

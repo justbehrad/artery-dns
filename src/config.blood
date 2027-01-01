@@ -1,0 +1,147 @@
+/// Configuration structs and small helpers shared by the CLI subcommands.
+namespace artery.config
+
+/// Server configuration (`server.json`).
+@derive(std.Json)
+pub struct ServerConfig {
+    pub listen: str = "0.0.0.0:53"
+    pub domain: str = ""
+    pub psk: str = ""              // base64, 32 raw bytes
+    pub upstream: str = "direct"   // "direct" | "tcp:host:port"
+    pub max_sessions: u64 = 256
+    pub down_payload: u64 = 1100   // max TXT payload bytes per reply
+    pub verbose: bool = false
+}
+
+/// Client configuration (`client.json`).
+@derive(std.Json)
+pub struct ClientConfig {
+    pub socks_listen: str = "127.0.0.1:1080"
+    pub domain: str = ""
+    pub psk: str = ""              // base64, 32 raw bytes — same as the server's
+    pub resolvers: Vec<str> = Vec.new()
+    pub mode: str = "failover"     // failover | roundrobin | mirror
+    pub mirror_k: u64 = 2
+    pub query_payload: u64 = 120   // uplink bytes per DNS query (qname budget)
+    pub down_payload: u64 = 1100   // TXT payload the client can parse per reply
+    pub window: u64 = 32           // in-flight packet cap
+    pub poll_ms: u64 = 100         // poll interval while streams are open
+    pub idle_poll_ms: u64 = 2000   // keepalive poll when idle
+    pub timeout_ms: u64 = 900      // watchdog: no reply for this long -> failover
+    pub verbose: bool = false
+}
+
+/// Scanner options are CLI flags only; the scanner prints findings as JSON.
+/// Base64 (standard alphabet, no padding) helpers used for PSKs and key output.
+pub fn b64_encode(data: [u8]) -> str {
+    let n = std.enc.base64_encoded_len(data.len(), std.enc.Base64.StandardNoPad)
+    let out = Vec.filled<u8>(n, 0u8)
+    let _ = std.enc.base64_encode_into(data, std.enc.Base64.StandardNoPad, mut out)
+    std.bytes.to_str(out.view_of()) catch { std.Malformed { .. } => "" }
+}
+
+pub fn b64_decode(s: str) -> Vec<u8> fails { std.Malformed } {
+    std.enc.base64_decode_vec(s, std.enc.Base64.StandardNoPad)?
+}
+
+pub fn parse_host_port(s: str, default_port: u16) -> Option<(std.sys.IpAddr, u16)> {
+    let parts = s.split(":")
+    if parts.len() == 1 {
+        let ip = std.sys.IpAddr.parse(parts[0]) catch { std.Malformed { .. } => stub_ip() }
+        .Some((ip, default_port))
+    } else if parts.len() == 2 {
+        let ip = std.sys.IpAddr.parse(parts[0]) catch { std.Malformed { .. } => stub_ip() }
+        let port = try {
+            std.num.parse_u64(parts[1])?
+        } catch {
+            std.Malformed { .. } => 0,
+            std.Overflow {} => 0,
+        }
+        if port == 0 || port > 65535 {
+            return .None
+        }
+        .Some((ip, port.to_u16()))
+    } else {
+        // Bare IPv6 (no port): contains more than one ':'.
+        let ip = std.sys.IpAddr.parse(s) catch { std.Malformed { .. } => stub_ip() }
+        .Some((ip, default_port))
+    }
+}
+
+pub fn stub_ip() -> std.sys.IpAddr {
+    std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([0u8, 0, 0, 0]))
+}
+
+/// Decodes the base64 PSK; enforces the 32-byte length.
+pub fn psk_bytes(psk_b64: str) -> Vec<u8> fails { std.Malformed } {
+    let raw = b64_decode(psk_b64)?
+    if raw.len() != artery.cryptoutil.PSK_LEN {
+        fail std.Malformed { at: 0 }
+    }
+    raw
+}
+
+/// True for a syntactically plausible tunnel domain ("t.example.com").
+pub fn domain_ok(domain: str) -> bool {
+    if domain.len() < 3 {
+        return false
+    }
+    for label in domain.split(".") {
+        if label.len() == 0 || label.len() > 63 {
+            return false
+        }
+        for i in 0..label.len() {
+            let c = label.byte(i)
+            let ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45
+            if !ok {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Uplink QNAME budget: 252 wire bytes minus the cid label (9) and domain.
+pub fn uplink_budget(domain: str) -> u64 {
+    // Wire: len(1)+cid(8) + payload labels + domain + zero. Start from 252 and
+    // subtract the parts we cannot shrink.
+    let mut_dom: u64 = 1
+    for label in domain.split(".") {
+        if label.len() > 0 {
+            mut_dom = mut_dom + 1 + label.len()
+        }
+    }
+    let fixed = 252 - (1 + 8) - mut_dom
+    // Base32 inflates bytes by 8/5; label framing costs one byte per 63 chars.
+    let b32_chars = fixed - (fixed / 64)
+    artery.b32.decoded_len(b32_chars) - 8
+}
+
+test "psk decoding enforces length" {
+    let good = b64_encode(Vec.filled<u8>(32, 1u8))
+    assert psk_bytes(good)?.len() == 32
+    let short = b64_encode(Vec.filled<u8>(16, 1u8))
+    let bad = try {
+        let _ = psk_bytes(short)?
+        false
+    } catch {
+        std.Malformed { .. } => true
+    }
+    assert bad
+}
+
+test "domain validation" {
+    assert domain_ok("t.example.com")
+    assert domain_ok("a.b")
+    assert !domain_ok("")
+    assert !domain_ok("bad_domain.example.com")
+    assert !domain_ok("space domain.com")
+}
+
+test "uplink budget stays sane" {
+    let b1 = uplink_budget("t.example.com")
+    assert b1 > 60
+    assert b1 < 160
+    let b2 = uplink_budget("x.io")
+    assert b2 > b1
+}

@@ -1,0 +1,154 @@
+/// Lowercase RFC 4648 base32 (alphabet `a-z2-7`, no padding) plus DNS label helpers.
+///
+/// Every tunnel payload that rides inside a QNAME passes through here. Encoding is always
+/// lowercase; decoding accepts either case because middleboxes along some resolver paths
+/// rewrite QNAME case. Trailing bits must be canonical (zero), so tampered names are
+/// rejected instead of silently producing attacker-controlled bytes.
+namespace artery.b32
+
+pub const ALPHABET: str = "abcdefghijklmnopqrstuvwxyz234567"
+
+/// Number of base32 characters `n` bytes encode to, rounded up.
+pub fn encoded_len(n: u64) -> u64 {
+    (n * 8 + 4) / 5
+}
+
+/// Number of bytes `n` base32 characters decode to, rounded down.
+pub fn decoded_len(n: u64) -> u64 {
+    n * 5 / 8
+}
+
+fn char_index(c: u8) -> u64 fails { std.Malformed } {
+    if c >= 97 && c <= 122 {
+        (c - 97u8).to_u64()
+    } else if c >= 65 && c <= 90 {
+        (c - 65u8).to_u64()
+    } else if c >= 50 && c <= 55 {
+        (c - 50u8).to_u64() + 26
+    } else {
+        fail std.Malformed { at: c.to_u64() }
+    }
+}
+
+/// Encodes `data` as lowercase base32, appending to `out`.
+pub fn encode_into(data: [u8], mut out: std.bytes.Bytes) {
+    let acc: u32 = 0
+    let bits: u64 = 0
+    for b in data {
+        acc = (acc << 8) | b.to_u32()
+        bits += 8
+        while bits >= 5 {
+            bits -= 5
+            let idx = (acc >> bits.to_u32()) & 31u32
+            out.push_byte(ALPHABET.byte(idx.to_u64()))
+            acc = acc & ((1u32 << bits.to_u32()) - 1u32)
+        }
+    }
+    if bits > 0 {
+        let idx = (acc << (5 - bits).to_u32()) & 31u32
+        out.push_byte(ALPHABET.byte(idx.to_u64()))
+    }
+}
+
+pub fn encode(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(encoded_len(data.len()) + 1)
+    encode_into(data, mut out)
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Decodes base32 text (either case, `.` separators ignored — a full QNAME decodes in
+/// one call) into bytes. Rejects non-alphabet characters and non-canonical trailing bits.
+pub fn decode(s: str) -> Vec<u8> fails { std.Malformed } {
+    let out = Vec.with_capacity<u8>(decoded_len(s.len()) + 1)
+    let acc: u32 = 0
+    let bits: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c != 46u8 {
+            let idx = char_index(c)?
+            acc = (acc << 5) | idx.to_u32()
+            bits += 5
+            if bits >= 8 {
+                bits -= 8
+                out.push(((acc >> bits.to_u32()) & 255u32).to_u8())
+                acc = acc & ((1u32 << bits.to_u32()) - 1u32)
+            }
+        }
+    }
+    if acc != 0 {
+        fail std.Malformed { at: 0 }
+    }
+    out
+}
+
+/// Appends `data` base32-encoded, split into DNS labels of at most 63 characters,
+/// with `.` separators (and one leading separator when `out` is non-empty).
+pub fn encode_labels(data: [u8], mut out: std.bytes.Bytes) {
+    if out.len() > 0 {
+        out.push_byte('.')
+    }
+    let encoded = encode(data)
+    let n = encoded.len()
+    loop (at: u64 = 0) {
+        let take = if n - at > 63 { 63 } else { n - at }
+        out.push_str(encoded[at..at + take])
+        if at + take == n {
+            break ()
+        }
+        out.push_byte('.')
+        continue(at + take)
+    }
+}
+
+pub fn max_bytes_for(chars: u64) -> u64 {
+    decoded_len(chars)
+}
+
+test "encode known vectors" {
+    assert encode([]) == ""
+    assert encode([102u8]) == "my"
+    assert encode([102u8, 111u8]) == "mzxq"
+    assert encode([102u8, 111u8, 111u8]) == "mzxw6"
+    assert encode([102u8, 111u8, 111u8, 98u8]) == "mzxw6yq"
+    assert encode([102u8, 111u8, 111u8, 98u8, 97u8]) == "mzxw6ytb"
+    assert encode([102u8, 111u8, 111u8, 98u8, 97u8, 114u8]) == "mzxw6ytboi"
+}
+
+test "decode roundtrip" {
+    let data = Vec.with_capacity<u8>(64)
+    for i in 0..64 {
+        data.push((i * 7 + 3).to_u8())
+    }
+    let text = encode(data)
+    assert decode(text)? == data
+}
+
+test "decode accepts upper case but rejects junk and non-canonical" {
+    assert decode("MZXW6")? == [102u8, 111u8, 111u8]
+    let bad = try {
+        let _ = decode("zzzz")?
+        false
+    } catch {
+        std.Malformed { .. } => true
+    }
+    assert bad
+    let non_canonical = try {
+        let _ = decode("mzxw7")?
+        false
+    } catch {
+        std.Malformed { .. } => true
+    }
+    assert non_canonical
+}
+
+test "labels split at 63" {
+    let out = std.bytes.Bytes.new()
+    let data = Vec.filled<u8>(80, 97u8)
+    encode_labels(data, mut out)
+    let text = out.to_str() catch { std.Malformed { .. } => "" }
+    let parts = text.split(".")
+    assert parts.len() == 3
+    assert parts[0].len() == 63
+    assert parts[2].len() == 2
+    assert decode(text)? == data
+}

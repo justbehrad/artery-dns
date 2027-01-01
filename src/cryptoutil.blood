@@ -1,0 +1,196 @@
+/// Session key derivation and the AEAD envelope.
+///
+/// One pre-shared key (32 bytes) plus a per-session random 5-byte cid (session id,
+/// carried in the QNAME) derive two direction keys with keyed BLAKE2b:
+///
+///   k_up   = BLAKE2b(key = psk, "artery/v1/up"   || cid, 32B)
+///   k_down = BLAKE2b(key = psk, "artery/v1/down" || cid, 32B)
+///
+/// Packets are sealed with AES-256-GCM (hardware accelerated in std.crypto). The
+/// 12-byte nonce is dir || cid || seq(BE) || zeros; the cid doubles as AAD, binding
+/// every ciphertext to the QNAME it arrived in. Forging or redirecting a packet
+/// without the PSK fails the GCM tag, which is what makes scanner probes meaningful.
+namespace artery.cryptoutil
+
+pub const PSK_LEN: u64 = 32
+pub const CID_LEN: u64 = 5
+pub const NONCE_LEN: u64 = 12
+pub const TAG_LEN: u64 = 16
+
+/// Direction keys. `up` encrypts client->server traffic, `down` the replies.
+/// The server swaps the roles.
+pub struct SessionKeys {
+    pub up_key: std.crypto.AesGcmKey
+    pub down_key: std.crypto.AesGcmKey
+}
+
+fn vec32(v: Vec<u8>) -> [u8; 32] {
+    let out = [0u8; 32]
+    for i in 0..32 {
+        out[i] = v[i]
+    }
+    out
+}
+
+fn derive_bytes(psk: [u8], tag: str, cid: [u8; 5]) -> Vec<u8> fails { std.crypto.Blake2bError } {
+    let data = std.bytes.Bytes.with_capacity(tag.len() + 5)
+    data.push_str(tag)
+    for i in 0..5 {
+        data.push_byte(cid[i])
+    }
+    std.crypto.blake2b_keyed(psk, data.view_of(), 32)?
+}
+
+/// Derives both direction keys from the PSK and the session cid. Only fails if the
+/// crypto service rejects a valid-length key (never in practice).
+pub fn derive_keys(psk: [u8], cid: [u8; 5]) -> SessionKeys fails { std.crypto.AeadError, std.crypto.Blake2bError } {
+    let up = derive_bytes(psk, "artery/v1/up", cid)?
+    let down = derive_bytes(psk, "artery/v1/down", cid)?
+    SessionKeys {
+        up_key: std.crypto.AesGcmKey.new(vec32(up))?,
+        down_key: std.crypto.AesGcmKey.new(vec32(down))?,
+    }
+}
+
+/// 12-byte AEAD nonce: dir || cid || seq(BE) || zeros.
+pub fn nonce(dir: u8, cid: [u8; 5], seq: u32) -> [u8; 12] {
+    let n = [0u8; 12]
+    n[0] = dir
+    for i in 0..5 {
+        n[1 + i] = cid[i]
+    }
+    let s = seq.to_u64()
+    n[6] = ((s >> 24) & 255).to_u8()
+    n[7] = ((s >> 16) & 255).to_u8()
+    n[8] = ((s >> 8) & 255).to_u8()
+    n[9] = (s & 255).to_u8()
+    n
+}
+
+/// Seals `plain` for the uplink direction; returns ciphertext || 16B tag.
+pub fn seal_up(keys: SessionKeys, cid: [u8; 5], seq: u32, plain: [u8]) -> Vec<u8> {
+    seal_dir(keys.up_key, artery.wire.DIR_UP, cid, seq, plain)
+}
+
+/// Opens an uplink blob; returns None when the tag (or length) is bad.
+pub fn open_up(keys: SessionKeys, cid: [u8; 5], seq: u32, blob: [u8]) -> Option<Vec<u8>> {
+    open_dir(keys.up_key, artery.wire.DIR_UP, cid, seq, blob)
+}
+
+pub fn seal_down(keys: SessionKeys, cid: [u8; 5], seq: u32, plain: [u8]) -> Vec<u8> {
+    seal_dir(keys.down_key, artery.wire.DIR_DOWN, cid, seq, plain)
+}
+
+pub fn open_down(keys: SessionKeys, cid: [u8; 5], seq: u32, blob: [u8]) -> Option<Vec<u8>> {
+    open_dir(keys.down_key, artery.wire.DIR_DOWN, cid, seq, blob)
+}
+
+fn seal_dir(key: std.crypto.AesGcmKey, dir: u8, cid: [u8; 5], seq: u32, plain: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(plain.len() + 16)
+    key.seal(nonce(dir, cid, seq), cid, plain, mut out) catch { _ => () }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn open_dir(key: std.crypto.AesGcmKey, dir: u8, cid: [u8; 5], seq: u32, blob: [u8]) -> Option<Vec<u8>> {
+    if blob.len() < 16 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(blob.len())
+    let opened = try {
+        key.open(nonce(dir, cid, seq), cid, blob, mut out)?
+        true
+    } catch {
+        _ => false
+    }
+    if opened {
+        .Some(std.bytes.Bytes.into_vec(move out))
+    } else {
+        .None
+    }
+}
+
+/// Cryptographically secure random bytes.
+pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno } {
+    std.sys.Random.bytes(n)?
+}
+
+/// Generates a fresh PSK.
+pub fn new_psk() -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno } {
+    random_bytes(PSK_LEN)?
+}
+
+/// Generates a fresh session cid.
+pub fn new_cid() -> [u8; 5] needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = random_bytes(CID_LEN)?
+    let cid = [0u8; 5]
+    for i in 0..5 {
+        cid[i] = bytes[i]
+    }
+    cid
+}
+
+test "keys are deterministic and cid-dependent" {
+    let psk = [7u8; 32]
+    let cid = [1u8, 2, 3, 4, 5]
+    let k1 = derive_keys(psk, cid)?
+    let k2 = derive_keys(psk, cid)?
+    let blob1 = seal_up(k1, cid, 0, [65u8])
+    let blob2 = seal_up(k2, cid, 0, [65u8])
+    assert blob1.len() == 17
+    assert blob1[0] == blob2[0]
+    let cid2 = [9u8, 9, 9, 9, 9]
+    let k3 = derive_keys(psk, cid2)?
+    let blob3 = seal_up(k3, cid2, 0, [65u8])
+    assert blob1[0] != blob3[0]
+}
+
+test "seal and open roundtrip, tamper rejected" {
+    let psk = [3u8; 32]
+    let cid = [1u8, 1, 1, 1, 1]
+    let keys = derive_keys(psk, cid)?
+    let plain = [104u8, 105u8, 33u8]
+    let blob = seal_up(keys, cid, 42, plain)
+    assert blob.len() == 3 + 16
+    let opened = open_up(keys, cid, 42, blob.view_of())
+    assert opened is .Some
+    let wrong_seq = open_up(keys, cid, 43, blob.view_of())
+    assert wrong_seq is .None
+    let wrong_cid = open_up(keys, [2u8, 1, 1, 1, 1], 42, blob.view_of())
+    assert wrong_cid is .None
+    let tampered = Vec.new<u8>()
+    for b in blob {
+        tampered.push(b)
+    }
+    tampered[0] = tampered[0] + 1u8
+    assert open_up(keys, cid, 42, tampered) is .None
+}
+
+test "down direction is independent" {
+    let psk = [5u8; 32]
+    let cid = [7u8, 7, 7, 7, 7]
+    let keys = derive_keys(psk, cid)?
+    let plain = [1u8, 2]
+    let blob = seal_down(keys, cid, 9, plain)
+    let up_open = open_up(keys, cid, 9, blob.view_of())
+    assert up_open is .None
+    let down_open = open_down(keys, cid, 9, blob.view_of())
+    assert down_open is .Some
+}
+
+priv fn arrays12_equal(a: [u8; 12], b: [u8; 12]) -> bool {
+    for i in 0..12 {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "nonce never repeats for distinct seq or dir" {
+    let cid = [4u8, 4, 4, 4, 4]
+    let n1 = nonce(1, cid, 1)
+    let n2 = nonce(1, cid, 2)
+    let n3 = nonce(2, cid, 1)
+    assert !arrays12_equal(n1, n2)
+    assert !arrays12_equal(n1, n3)
+}

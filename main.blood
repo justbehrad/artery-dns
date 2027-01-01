@@ -1,0 +1,274 @@
+/// artery — a resilient multi-resolver DNS tunnel, written in Blood.
+///
+///   artery keygen                        print a fresh PSK (base64)
+///   artery server --config server.json   run the tunnel endpoint on a VPS
+///   artery client --config client.json   run the local SOCKS5 + tunnel pump
+///   artery scan --domain .. --psk ..     find working resolvers end-to-end
+///
+/// See README.md (English) / README.fa.md (Persian) for full setup.
+namespace artery
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        return usage()
+    }
+    let cmd = args.get(0) ?? ""
+    if cmd == "keygen" {
+        return keygen()?
+    }
+    if cmd == "server" {
+        return server_cmd(args.slice(1, args.len()))?
+    }
+    if cmd == "client" {
+        return client_cmd(args.slice(1, args.len()))?
+    }
+    if cmd == "scan" {
+        return scan_cmd(args.slice(1, args.len()))?
+    }
+    usage()
+}
+
+fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("artery v1 — multi-resolver DNS tunnel (Blood)")
+    std.sys.Stdio.eprintln("usage:")
+    std.sys.Stdio.eprintln("  artery keygen                          generate a PSK")
+    std.sys.Stdio.eprintln("  artery server --config server.json     run the endpoint")
+    std.sys.Stdio.eprintln("  artery client --config client.json     run the local proxy")
+    std.sys.Stdio.eprintln("  artery scan --domain D --psk K --resolvers r.txt")
+    std.sys.Stdio.eprintln("config examples ship with the repo; see README.md / README.fa.md")
+    1
+}
+
+/// Prints a fresh 32-byte PSK as base64 (the only shared secret).
+fn keygen() -> u8 needs { std.sys.Random, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
+    let psk = artery.cryptoutil.new_psk()?
+    let b64 = artery.config.b64_encode(psk.view_of())
+    std.sys.Stdio.write_out("psk: $b64\n")?
+    std.sys.Stdio.eprintln("put this same psk into server.json and client.json; keep it secret")
+    0
+}
+
+/// Reads `--config FILE` then applies `--flag value` overrides.
+fn load_server_cfg(args: Vec<str>) -> artery.config.ServerConfig needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let cfg_path = flag_value(args, "--config") ?? ""
+    if cfg_path.len() > 0 {
+        let text = std.sys.Fs.read_text(cfg_path)?
+        let decoded: Option<artery.config.ServerConfig> = try {
+            Option.Some(std.json.decode<artery.config.ServerConfig>(text)?)
+        } catch {
+            std.json.Bad {} => Option.None
+        }
+        let cfg = match decoded {
+            .Some(v) => v,
+            .None => default_server_cfg(),
+        }
+        return apply_server_flags(cfg, args)
+    }
+    apply_server_flags(default_server_cfg(), args)
+}
+
+fn default_server_cfg() -> artery.config.ServerConfig {
+    artery.config.ServerConfig { listen: "0.0.0.0:53", domain: "", psk: "", upstream: "direct", max_sessions: 256, down_payload: 1100, verbose: false }
+}
+
+fn apply_server_flags(move cfg: artery.config.ServerConfig, args: Vec<str>) -> artery.config.ServerConfig {
+    let got_domain = flag_value(args, "--domain")
+    if got_domain is .Some(v) {
+        cfg.domain = v.clone()
+    }
+    let got_psk = flag_value(args, "--psk")
+    if got_psk is .Some(v) {
+        cfg.psk = v.clone()
+    }
+    let got_listen = flag_value(args, "--listen")
+    if got_listen is .Some(v) {
+        cfg.listen = v.clone()
+    }
+    let got_up = flag_value(args, "--upstream")
+    if got_up is .Some(v) {
+        cfg.upstream = v.clone()
+    }
+    if has_flag(args, "--verbose") {
+        cfg.verbose = true
+    }
+    cfg
+}
+
+fn server_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
+    let cfg = load_server_cfg(args)?
+    if cfg.domain.len() == 0 || cfg.psk.len() == 0 {
+        std.sys.Stdio.eprintln("server needs --domain and --psk (or a --config JSON with them)")
+        return 1
+    }
+    let cfg_code = artery.server.run(cfg)?
+    cfg_code
+}
+
+fn load_client_cfg(args: Vec<str>) -> artery.config.ClientConfig needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let cfg_path = flag_value(args, "--config") ?? ""
+    if cfg_path.len() > 0 {
+        let text = std.sys.Fs.read_text(cfg_path)?
+        let decoded: Option<artery.config.ClientConfig> = try {
+            Option.Some(std.json.decode<artery.config.ClientConfig>(text)?)
+        } catch {
+            std.json.Bad {} => Option.None
+        }
+        let cfg = match decoded {
+            .Some(v) => v,
+            .None => default_client_cfg(),
+        }
+        return apply_client_flags(cfg, args)
+    }
+    apply_client_flags(default_client_cfg(), args)
+}
+
+fn default_client_cfg() -> artery.config.ClientConfig {
+    artery.config.ClientConfig {
+        socks_listen: "127.0.0.1:1080",
+        domain: "",
+        psk: "",
+        resolvers: Vec.new(),
+        mode: "failover",
+        mirror_k: 2,
+        query_payload: 120,
+        down_payload: 1100,
+        window: 32,
+        poll_ms: 100,
+        idle_poll_ms: 2000,
+        timeout_ms: 900,
+        verbose: false,
+    }
+}
+
+fn apply_client_flags(move cfg: artery.config.ClientConfig, args: Vec<str>) -> artery.config.ClientConfig needs { std.sys.Fs } {
+    let got_domain = flag_value(args, "--domain")
+    if got_domain is .Some(v) {
+        cfg.domain = v.clone()
+    }
+    let got_psk = flag_value(args, "--psk")
+    if got_psk is .Some(v) {
+        cfg.psk = v.clone()
+    }
+    let got_socks = flag_value(args, "--socks")
+    if got_socks is .Some(v) {
+        cfg.socks_listen = v.clone()
+    }
+    let got_mode = flag_value(args, "--mode")
+    if got_mode is .Some(v) {
+        cfg.mode = v.clone()
+    }
+    let got_res = flag_value(args, "--resolvers")
+    if got_res is .Some(v) {
+        cfg.resolvers = Vec.new()
+        for part in v.split(",") {
+            if part.len() > 0 {
+                cfg.resolvers.push(part.clone())
+            }
+        }
+    }
+    let got_file = flag_value(args, "--resolver-file")
+    if got_file is .Some(v) {
+        let text = std.sys.Fs.read_text(v.clone()) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        for line in text.lines() {
+            let t = line.trim()
+            if t.len() > 0 {
+                cfg.resolvers.push(t.clone())
+            }
+        }
+    }
+    if has_flag(args, "--verbose") {
+        cfg.verbose = true
+    }
+    cfg
+}
+
+fn client_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
+    let cfg = load_client_cfg(args)?
+    if cfg.domain.len() == 0 || cfg.psk.len() == 0 || cfg.resolvers.len() == 0 {
+        std.sys.Stdio.eprintln("client needs --domain, --psk and resolvers (--resolvers 1.1.1.1,9.9.9.9 or --resolver-file)")
+        return 1
+    }
+    artery.client.run(cfg)?
+}
+
+fn scan_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
+    let domain = flag_value(args, "--domain") ?? ""
+    let psk = flag_value(args, "--psk") ?? ""
+    let resolvers = Vec.new<str>()
+    let got_res = flag_value(args, "--resolvers")
+    if got_res is .Some(v) {
+        for part in v.split(",") {
+            if part.len() > 0 {
+                resolvers.push(part.clone())
+            }
+        }
+    }
+    let got_file = flag_value(args, "--resolver-file")
+    if got_file is .Some(v) {
+        let text = std.sys.Fs.read_text(v.clone()) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        for line in text.lines() {
+            let t = line.trim()
+            if t.len() > 0 {
+                resolvers.push(t.clone())
+            }
+        }
+    }
+    let timeout_ms = match flag_value(args, "--timeout") {
+        .Some(v) => {
+            let parsed = try {
+                std.num.parse_u64(v)?
+            } catch {
+                std.Malformed { .. } => 0,
+                std.Overflow {} => 0,
+            }
+            parsed
+        },
+        .None => 2000,
+    }
+    if domain.len() == 0 || psk.len() == 0 || resolvers.len() == 0 {
+        std.sys.Stdio.eprintln("scan needs --domain, --psk and --resolvers/--resolver-file")
+        return 1
+    }
+    artery.scan.run(domain, psk, resolvers, timeout_ms)?
+}
+
+fn has_flag(args: Vec<str>, name: str) -> bool {
+    let found: bool = false
+    for a in args.view_of() {
+        if a == name {
+            return true
+        }
+    }
+    found
+}
+
+fn flag_value(args: Vec<str>, name: str) -> Option<str> {
+    for i in 0..args.len() {
+        let a = args.get(i) ?? ""
+        if a == name {
+            let v = args.get(i + 1) ?? ""
+            if v.len() > 0 {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+test "flag parsing" {
+    let args = ["client", "--domain", "t.example.com", "--psk", "AAA"].to_vec()
+    assert has_flag(args, "--domain")
+    assert flag_value(args, "--domain") == Option.Some("t.example.com")
+    assert flag_value(args, "--missing") is .None
+}
+
+test "client flag overrides" {
+    provide { std.sys.Host } {
+        let args = ["--domain", "x.y", "--psk", "k", "--mode", "mirror", "--resolvers", "1.1.1.1,8.8.8.8"].to_vec()
+        let cfg = apply_client_flags(default_client_cfg(), args)
+        assert cfg.domain == "x.y"
+        assert cfg.mode == "mirror"
+        assert cfg.resolvers.len() == 2
+    }
+}

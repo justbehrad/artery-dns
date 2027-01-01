@@ -1,0 +1,551 @@
+/// Session reliability core: send windows with per-packet retransmission, selective
+/// ACK processing, integer RTT estimation, and per-stream reassembly.
+///
+/// Everything here is pure — the wall clock is a parameter — so tests run
+/// deterministically, and the same code drives both directions of the tunnel
+/// (the client and the server each own one SendState and one RecvState).
+namespace artery.sess
+
+pub const MAX_OOO: u64 = 4096
+
+/// One unacknowledged packet in flight. `data` is the plaintext datagram body
+/// (already encoded); retransmission re-encrypts it with the same seq/nonce.
+pub struct OutPacket {
+    pub seq: u32
+    pub kind: u8
+    pub stream: u16
+    pub offset: u32
+    pub flags: u8
+    pub data: Vec<u8>
+    pub first_ns: u64
+    pub last_ns: u64
+    pub tries: u64
+}
+
+/// Outgoing side of a stream: pending bytes not yet packetized.
+pub struct StreamSend {
+    pub id: u16
+    pub buf: Vec<u8>
+    pub base_off: u32
+    pub acked_to: u32
+    pub eof_pending: bool
+}
+
+/// Incoming side of a stream: out-of-order pieces waiting for their turn.
+pub struct StreamRecv {
+    pub id: u16
+    pub pieces: Map<u32, Vec<u8>>
+    pub contig: u32
+    pub eof_seen: bool
+}
+
+pub struct SendState {
+    pub next_seq: u32
+    pub ctrl_seq: u32
+    pub window: u64
+    pub srtt_ms: u64
+    pub rttvar_ms: u64
+    pub in_flight: Vec<OutPacket>
+    pub dups_dropped: u64
+}
+
+pub struct RecvState {
+    pub next_seq: u32
+    pub ooo: Map<u32, artery.wire.Datagram>
+    pub streams: Map<u16, StreamRecv>
+    pub dups_dropped: u64
+}
+
+/// What `recv_datagram` produced: contiguous DATA payloads ready to deliver
+/// upstream (in order), control events for the layer, and the ACK to answer with.
+pub struct RecvOutcome {
+    pub deliveries: Vec<Delivery>
+    pub events: Vec<artery.wire.Datagram>
+    pub ack_base: u32
+    pub ack_mask: u64
+}
+
+pub struct Delivery {
+    pub stream: u16
+    pub offset: u32
+    pub data: Vec<u8>
+    pub eof: bool
+}
+
+pub fn new_send(window: u64) -> SendState {
+    SendState { next_seq: 1, ctrl_seq: 0, window: window, srtt_ms: 0, rttvar_ms: 0, in_flight: Vec.new(), dups_dropped: 0 }
+}
+
+pub fn new_recv() -> RecvState {
+    RecvState { next_seq: 1, ooo: Map.new(), streams: Map.new(), dups_dropped: 0 }
+}
+
+/// New receive state whose window starts after `seq` — used because HELLO /
+/// HELLO_ACK bypass the sequenced path but still consume a sequence number.
+pub fn new_recv_after(seq: u32) -> RecvState {
+    RecvState { next_seq: seq + 1, ooo: Map.new(), streams: Map.new(), dups_dropped: 0 }
+}
+
+fn clamp_u64(x: u64, lo: u64, hi: u64) -> u64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+/// Adaptive RTO from RTT samples, exponential backoff per retransmission attempt.
+pub fn rto_ms(srtt_ms: u64, rttvar_ms: u64, tries: u64) -> u64 {
+    let base = if srtt_ms == 0 {
+        300
+    } else {
+        clamp_u64(srtt_ms + 4 * rttvar_ms, 100, 3000)
+    }
+    let t = if tries <= 1 { 1 } else { tries }
+    let shift = if t - 1 > 4 { 4 } else { t - 1 }
+    base << shift.to_u32()
+}
+
+pub fn rto_for(s: SendState, p: OutPacket) -> u64 {
+    rto_ms(s.srtt_ms, s.rttvar_ms, p.tries)
+}
+
+fn copy_bytes(data: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(data.len())
+    for b in data {
+        out.push(b)
+    }
+    out
+}
+
+/// Builds the next DATA packet from a stream's pending bytes (respecting the
+/// in-flight window and the MTU) and queues it. Returns the datagram to encrypt
+/// and send, or .None when nothing can go out right now.
+pub fn next_data_packet(mut ss: SendState, mut st: StreamSend, mtu: u64, now_ns: u64) -> Option<artery.wire.Datagram> {
+    if ss.in_flight.len() >= ss.window || st.buf.len() == 0 {
+        return .None
+    }
+    let take = if st.buf.len() > mtu { mtu } else { st.buf.len() }
+    let data = st.buf.slice(0, take)
+    let rest = st.buf.slice(take, st.buf.len())
+    st.buf = rest
+    let eof = st.eof_pending && st.buf.len() == 0
+    if eof {
+        st.eof_pending = false
+    }
+    let flight_data = copy_bytes(data.view_of())
+    let orig_off = st.base_off
+    let this_seq = ss.next_seq
+    let pkt = OutPacket {
+        seq: this_seq,
+        kind: artery.wire.KIND_DATA,
+        stream: st.id,
+        offset: orig_off,
+        flags: if eof { artery.wire.DATA_FLAG_EOF } else { 0 },
+        data: flight_data,
+        first_ns: now_ns,
+        last_ns: now_ns,
+        tries: 1,
+    }
+    st.base_off = st.base_off + take.to_u32()
+    ss.next_seq = ss.next_seq + 1
+    ss.in_flight.push(pkt)
+    .Some(artery.wire.Datagram { kind: artery.wire.KIND_DATA, seq: this_seq, stream: st.id, offset: orig_off, flags: if eof { artery.wire.DATA_FLAG_EOF } else { 0 }, payload: data })
+}
+
+/// Queues a PING (keepalive / MTU probe) with an echo payload.
+pub fn make_ping(mut ss: SendState, move echo: Vec<u8>, now_ns: u64) -> artery.wire.Datagram {
+    let flight_data = Vec.with_capacity<u8>(echo.len())
+    for b in echo.view_of() {
+        flight_data.push(b)
+    }
+    let pkt = OutPacket {
+        seq: ss.next_seq,
+        kind: artery.wire.KIND_PING,
+        stream: 0,
+        offset: echo.len().to_u32(),
+        flags: 0,
+        data: flight_data,
+        first_ns: now_ns,
+        last_ns: now_ns,
+        tries: 1,
+    }
+    let seq = ss.next_seq
+    ss.next_seq = ss.next_seq + 1
+    ss.in_flight.push(pkt)
+    artery.wire.Datagram { kind: artery.wire.KIND_PING, seq: seq, stream: 0, offset: echo.len().to_u32(), flags: 0, payload: echo }
+}
+
+/// Allocates the next DATA sequence number without queueing (HELLO only).
+pub fn alloc_seq(mut ss: SendState) -> u32 {
+    let seq = ss.next_seq
+    ss.next_seq = ss.next_seq + 1
+    seq
+}
+
+/// Allocates a control sequence (ACK, PONG, OPEN results). Control datagrams
+/// live in their own numbering space (high bit set) so they never punch holes
+/// in the receiver's DATA window, and their nonces can never collide with a
+/// DATA packet's nonce.
+pub fn alloc_ctrl_seq(mut ss: SendState) -> u32 {
+    ss.ctrl_seq = ss.ctrl_seq + 1
+    ss.ctrl_seq | 0x80000000
+}
+
+/// The receiver state a pure-ACK datagram should carry.
+pub fn recv_ack_state(rs: RecvState) -> (u32, u64) {
+    (rs.next_seq, mask_for(rs))
+}
+
+/// Whether `seq` is inside the receiver's tracking window (one SACK span).
+pub fn in_recv_window(rs: RecvState, seq: u32) -> bool {
+    seq >= rs.next_seq && seq < rs.next_seq + 64
+}
+
+/// Processes one decrypted datagram: returns contiguous deliveries (in order),
+/// control events, and the ACK (base + mask) the layer must answer with.
+pub fn recv_datagram(mut rs: RecvState, move d: artery.wire.Datagram) -> RecvOutcome {
+    let out = RecvOutcome { deliveries: Vec.new(), events: Vec.new(), ack_base: rs.next_seq, ack_mask: 0 }
+    if d.kind != artery.wire.KIND_DATA {
+        // Control datagrams (HELLO, ACK, PING/PONG, OPEN results, BYE) are not
+        // sequenced: they never stall the window, and dups are harmless.
+        out.events.push(d)
+        return finish_recv(rs, out)
+    }
+    let seq = d.seq
+    if seq < rs.next_seq {
+        rs.dups_dropped = rs.dups_dropped + 1
+        return out
+    }
+    if !in_recv_window(rs, seq) {
+        return out
+    }
+    if seq != rs.next_seq {
+        // Out of order: stash (dedup) and wait for the gap to fill.
+        if rs.ooo.contains(seq) {
+            rs.dups_dropped = rs.dups_dropped + 1
+            return out
+        }
+        if rs.ooo.len() < MAX_OOO {
+            rs.ooo.insert(seq, d)
+        }
+        return finish_recv(rs, out)
+    }
+    apply_datagram(mut rs, d, mut out)
+    loop {
+        if !rs.ooo.contains(rs.next_seq) {
+            break ()
+        }
+        let next = rs.ooo.remove(rs.next_seq) ?? artery.wire.Datagram { kind: 0, seq: 0, stream: 0, offset: 0, flags: 0, payload: Vec.new() }
+        apply_datagram(mut rs, next, mut out)
+    }
+    finish_recv(rs, out)
+}
+
+fn finish_recv(rs: RecvState, move out: RecvOutcome) -> RecvOutcome {
+    RecvOutcome { ack_base: rs.next_seq, ack_mask: mask_for(rs), deliveries: out.deliveries, events: out.events }
+}
+
+fn mask_for(rs: RecvState) -> u64 {
+    let mask: u64 = 0
+    for i in 1..64 {
+        if rs.ooo.contains(rs.next_seq + i.to_u32()) {
+            mask = mask | (1u64 << i)
+        }
+    }
+    mask
+}
+
+/// Applies one in-order datagram: DATA goes into its stream's reassembler and
+/// everything contiguous is delivered; other kinds become layer events.
+fn apply_datagram(mut rs: RecvState, move d: artery.wire.Datagram, mut out: RecvOutcome) {
+    let artery.wire.Datagram { kind: kind, seq: seq, stream: sid, offset: off, flags: fl, payload: pay } = d
+    if kind == artery.wire.KIND_DATA {
+        let got = rs.streams.lookup(sid)
+        let mut_st = match got {
+            .Some(existing) => existing,
+            .None => StreamRecv { id: sid, pieces: Map.new(), contig: 0, eof_seen: false },
+        }
+        mut_st.pieces.insert(off, pay)
+        if fl == artery.wire.DATA_FLAG_EOF {
+            mut_st.eof_seen = true
+        }
+        // Deliver every piece that is now contiguous.
+        loop {
+            if !mut_st.pieces.contains(mut_st.contig) {
+                break ()
+            }
+            let piece = mut_st.pieces.remove(mut_st.contig) ?? Vec.new()
+            let piece_len = piece.len().to_u32()
+            let eof = mut_st.eof_seen && mut_st.pieces.len() == 0
+            out.deliveries.push(Delivery { stream: sid, offset: mut_st.contig, data: piece, eof: eof })
+            mut_st.contig = mut_st.contig + piece_len
+        }
+        rs.streams.insert(sid, mut_st)
+    } else {
+        out.events.push(artery.wire.Datagram { kind: kind, seq: seq, stream: sid, offset: off, flags: fl, payload: pay })
+    }
+    rs.next_seq = rs.next_seq + 1
+}
+
+/// Applies a peer ACK: frees acked packets (base covers everything below it, the
+/// 64-bit mask covers base+1..base+64) and samples RTT from the newest acked
+/// first-try packet. `now_ns` is the local clock in nanoseconds.
+pub fn on_ack(mut ss: SendState, ack_base: u32, mask: u64, now_ns: u64) {
+    if ack_base > 1 {
+        let sample_seq = ack_base - 1
+        let n = ss.in_flight.len()
+        let sample_ms: u64 = 0
+        let have: bool = false
+        for i in 0..n {
+            let v = ss.in_flight.get_view(i)
+            if v is .Some(pv) {
+                let pseq = pv.seq
+                let tries = pv.tries
+                let first = pv.first_ns
+                if pseq == sample_seq && tries == 1 {
+                    sample_ms = (now_ns - first) / 1_000_000
+                    have = true
+                    break ()
+                }
+            }
+        }
+        if have {
+            update_rtt(mut ss, sample_ms)
+        }
+    }
+    // Free acked packets, scanning backwards (swap_remove reorders the tail only).
+    loop (i: u64 = ss.in_flight.len()) {
+        if i == 0 {
+            break ()
+        }
+        let ix = i - 1
+        let acked = match ss.in_flight.get_view(ix) {
+            .Some(v) => {
+                let pseq = v.seq
+                pseq < ack_base || (pseq > ack_base && pseq <= ack_base + 63 && (mask >> (pseq - ack_base).to_u64()) & 1u64 == 1u64)
+            }
+            .None => false,
+        }
+        if acked {
+            let removed: Option<OutPacket> = try {
+                Option.Some(ss.in_flight.swap_remove(ix)?)
+            } catch {
+                std.NotFound {} => Option.None
+            }
+            let _ = removed
+        }
+        continue(ix)
+    }
+}
+
+fn update_rtt(mut ss: SendState, sample_ms: u64) {
+    if ss.srtt_ms == 0 {
+        ss.srtt_ms = sample_ms
+        ss.rttvar_ms = sample_ms / 2
+    } else {
+        let delta = if sample_ms > ss.srtt_ms { sample_ms - ss.srtt_ms } else { ss.srtt_ms - sample_ms }
+        ss.rttvar_ms = (3 * ss.rttvar_ms + delta) / 4
+        ss.srtt_ms = (7 * ss.srtt_ms + sample_ms) / 8
+    }
+}
+
+/// Returns packets whose RTO elapsed, marking them retransmitted (tries++, last_ns
+/// bumped) so the next check uses the backed-off timeout.
+pub fn timed_out(mut ss: SendState, now_ns: u64) -> Vec<OutPacket> {
+    let srtt = ss.srtt_ms
+    let rttvar = ss.rttvar_ms
+    let due_seqs = Vec.new<u32>()
+    let n = ss.in_flight.len()
+    for i in 0..n {
+        let v = ss.in_flight.get_view(i)
+        if v is .Some(pv) {
+            let rto = rto_ms(srtt, rttvar, pv.tries)
+            if now_ns >= pv.last_ns + rto * 1_000_000 {
+                due_seqs.push(pv.seq)
+            }
+        }
+    }
+    let due = Vec.new<OutPacket>()
+    for want in due_seqs {
+        let ix = find_seq_index(ss, want)
+        if ix is .Some(pos) {
+            let removed: Option<OutPacket> = try {
+                Option.Some(ss.in_flight.swap_remove(pos)?)
+            } catch {
+                std.NotFound {} => Option.None
+            }
+            if removed is .Some(p) {
+                let mut_p = p
+                mut_p.tries = mut_p.tries + 1
+                mut_p.last_ns = now_ns
+                let ret = OutPacket {
+                    seq: mut_p.seq,
+                    kind: mut_p.kind,
+                    stream: mut_p.stream,
+                    offset: mut_p.offset,
+                    flags: mut_p.flags,
+                    data: copy_bytes(mut_p.data.view_of()),
+                    first_ns: mut_p.first_ns,
+                    last_ns: mut_p.last_ns,
+                    tries: mut_p.tries,
+                }
+                ss.in_flight.push(mut_p)
+                due.push(ret)
+            }
+        }
+    }
+    due
+}
+
+fn find_seq_index(ss: SendState, want: u32) -> Option<u64> {
+    let n = ss.in_flight.len()
+    for i in 0..n {
+        let v = ss.in_flight.get_view(i)
+        if v is .Some(pv) {
+            if pv.seq == want {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+/// Encodes an in-flight packet for (re)transmission: the datagram body to encrypt.
+pub fn encode_packet(p: OutPacket) -> artery.wire.Datagram {
+    artery.wire.Datagram { kind: p.kind, seq: p.seq, stream: p.stream, offset: p.offset, flags: p.flags, payload: copy_bytes(p.data.view_of()) }
+}
+
+test "packetize respects mtu and window" {
+    let ss = new_send(2)
+    let st = StreamSend { id: 1, buf: Vec.filled<u8>(10, 7u8), base_off: 0, acked_to: 0, eof_pending: false }
+    let p1 = next_data_packet(mut ss, mut st, 4, 1000)
+    assert p1 is .Some
+    let p1v = p1 ?? artery.wire.Datagram { kind: 0, seq: 0, stream: 0, offset: 0, flags: 0, payload: Vec.new() }
+    assert p1v.seq == 1u32
+    assert p1v.offset == 0u32
+    assert p1v.payload.len() == 4
+    let p2 = next_data_packet(mut ss, mut st, 4, 1000)
+    assert p2 is .Some
+    let blocked = next_data_packet(mut ss, mut st, 4, 1000)
+    assert blocked is .None
+    assert ss.in_flight.len() == 2
+    assert st.buf.len() == 2
+}
+
+test "in-order delivery and ack base advance" {
+    let rs = new_recv()
+    let d1 = artery.wire.Datagram { kind: artery.wire.KIND_DATA, seq: 1u32, stream: 1u16, offset: 0u32, flags: 0, payload: [1u8, 2].to_vec() }
+    let out = recv_datagram(mut rs, d1)
+    assert out.deliveries.len() == 1
+    assert out.ack_base == 2u32
+    let d2 = artery.wire.Datagram { kind: artery.wire.KIND_DATA, seq: 2u32, stream: 1u16, offset: 2u32, flags: 0, payload: [3u8].to_vec() }
+    let out2 = recv_datagram(mut rs, d2)
+    assert out2.deliveries.len() == 1
+    assert out2.ack_base == 3u32
+}
+
+test "out-of-order is stashed then drained" {
+    let rs = new_recv()
+    let d2 = artery.wire.Datagram { kind: artery.wire.KIND_DATA, seq: 2u32, stream: 1u16, offset: 2u32, flags: 0, payload: [3u8].to_vec() }
+    let out1 = recv_datagram(mut rs, d2)
+    assert out1.deliveries.len() == 0
+    assert out1.ack_base == 1u32
+    assert (out1.ack_mask >> 1) & 1u64 == 1u64
+    let d1 = artery.wire.Datagram { kind: artery.wire.KIND_DATA, seq: 1u32, stream: 1u16, offset: 0u32, flags: 0, payload: [1u8, 2].to_vec() }
+    let out2 = recv_datagram(mut rs, d1)
+    assert out2.deliveries.len() == 2
+    assert out2.ack_base == 3u32
+    assert out2.deliveries[0].offset == 0u32
+    assert out2.deliveries[1].offset == 2u32
+}
+
+test "duplicates are dropped" {
+    let rs = new_recv()
+    let d1 = artery.wire.Datagram { kind: artery.wire.KIND_DATA, seq: 1u32, stream: 1u16, offset: 0u32, flags: 0, payload: [1u8].to_vec() }
+    let _ = recv_datagram(mut rs, d1)
+    let d1b = artery.wire.Datagram { kind: artery.wire.KIND_DATA, seq: 1u32, stream: 1u16, offset: 0u32, flags: 0, payload: [1u8].to_vec() }
+    let out = recv_datagram(mut rs, d1b)
+    assert out.deliveries.len() == 0
+    assert out.ack_base == 2u32
+}
+
+test "acks free packets and update rtt" {
+    let ss = new_send(8)
+    let st = StreamSend { id: 1, buf: Vec.filled<u8>(20, 1u8), base_off: 0, acked_to: 0, eof_pending: false }
+    let _ = next_data_packet(mut ss, mut st, 10, 1_000_000_000)
+    let _ = next_data_packet(mut ss, mut st, 10, 1_000_000_000)
+    assert ss.in_flight.len() == 2
+    on_ack(mut ss, 2, 0, 1_000_000_000 + 50_000_000)
+    assert ss.in_flight.len() == 1
+    assert ss.srtt_ms == 50
+    on_ack(mut ss, 3, 0, 1_000_000_000 + 120_000_000)
+    assert ss.in_flight.len() == 0
+}
+
+test "sack mask frees individually acked packets" {
+    let ss = new_send(8)
+    let st = StreamSend { id: 1, buf: Vec.filled<u8>(30, 1u8), base_off: 0, acked_to: 0, eof_pending: false }
+    let _ = next_data_packet(mut ss, mut st, 10, 0)
+    let _ = next_data_packet(mut ss, mut st, 10, 0)
+    let _ = next_data_packet(mut ss, mut st, 10, 0)
+    // base=2 (packet 1 freed), mask bit1 -> packet 3 freed, packet 2 stays.
+    on_ack(mut ss, 2, 0b10, 0)
+    assert ss.in_flight.len() == 1
+    let v = ss.in_flight.get_view(0)
+    if v is .Some(pv) {
+        assert pv.seq == 2u32
+    }
+}
+
+test "retransmission after rto with backoff" {
+    let ss = new_send(8)
+    let st = StreamSend { id: 1, buf: Vec.filled<u8>(5, 1u8), base_off: 0, acked_to: 0, eof_pending: false }
+    let _ = next_data_packet(mut ss, mut st, 10, 0)
+    let none = timed_out(mut ss, 200_000_000)
+    assert none.len() == 0
+    let due = timed_out(mut ss, 400_000_000)
+    assert due.len() == 1
+    assert due[0].tries == 2
+    let due2 = timed_out(mut ss, 700_000_000)
+    assert due2.len() == 0
+    let due3 = timed_out(mut ss, 1_100_000_000)
+    assert due3.len() == 1
+    assert due3[0].tries == 3
+}
+
+test "eof flag rides on the last packet only" {
+    let ss = new_send(8)
+    let st = StreamSend { id: 4, buf: Vec.filled<u8>(4, 1u8), base_off: 0, acked_to: 0, eof_pending: true }
+    let p = next_data_packet(mut ss, mut st, 100, 0) ?? artery.wire.Datagram { kind: 0, seq: 0, stream: 0, offset: 0, flags: 0, payload: Vec.new() }
+    assert p.flags == artery.wire.DATA_FLAG_EOF
+    let p2 = next_data_packet(mut ss, mut st, 100, 0)
+    assert p2 is .None
+}
+
+test "ping is tracked like data" {
+    let ss = new_send(8)
+    let echo = Vec.filled<u8>(16, 9u8)
+    let ping = make_ping(mut ss, echo, 0)
+    assert ping.kind == artery.wire.KIND_PING
+    assert ping.payload.len() == 16
+    assert ss.in_flight.len() == 1
+    on_ack(mut ss, 2, 0, 0)
+    assert ss.in_flight.len() == 0
+}
+
+test "contiguous stream assembly across offsets" {
+    let rs = new_recv()
+    let d1 = artery.wire.Datagram { kind: artery.wire.KIND_DATA, seq: 1u32, stream: 2u16, offset: 0u32, flags: 0, payload: [1u8, 2].to_vec() }
+    let o1 = recv_datagram(mut rs, d1)
+    assert o1.deliveries.len() == 1
+    let d3 = artery.wire.Datagram { kind: artery.wire.KIND_DATA, seq: 3u32, stream: 2u16, offset: 4u32, flags: 0, payload: [7u8, 8].to_vec() }
+    let _ = recv_datagram(mut rs, d3)
+    let d2 = artery.wire.Datagram { kind: artery.wire.KIND_DATA, seq: 2u32, stream: 2u16, offset: 2u32, flags: 0, payload: [5u8, 6].to_vec() }
+    let o3 = recv_datagram(mut rs, d2)
+    assert o3.deliveries.len() == 2
+    assert o3.deliveries[0].offset == 2u32
+    assert o3.deliveries[1].offset == 4u32
+}
