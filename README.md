@@ -73,6 +73,8 @@ works". During a blackout that is the difference between *connecting* and
 
 ## Quick start
 
+# Prebuilt binary: `artery-linux-x86_64` in this repo (stripped, x86_64, glibc 2.27+) — no toolchain needed. Build from source for other platforms.
+
 ### 0. Build (or grab a release binary)
 
 ```sh
