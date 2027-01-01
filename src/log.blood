@@ -1,0 +1,68 @@
+/// Logging helpers shared by every subcommand.
+///
+/// Pre-1.0 Blood has no mutable module-level state (verified: `priv mut` at module
+/// scope is rejected), so there is no process-global level switch. The design is:
+///
+///   - `error` / `warn` always print (they signal real failures).
+///   - `info` prints operational one-liners (resolver switches, re-HELLOs, periodic
+///     stats) — callers that have config in scope SHOULD gate them through
+///     `enabled("info", cfg.log_level)` so `quiet` is truly quiet.
+///   - `debug` is compiled out entirely (no-op) until the language gains module
+///     state; `--verbose`-grade detail lives in `info` and the HUD/status output.
+///
+/// `config.log_level` ("quiet" | "error" | "info" | "debug") is the source of truth
+/// for gating decisions; `normalize_level` validates it once at startup.
+namespace artery.log
+
+pub fn normalize_level(level: str) -> str {
+    if level == "quiet" || level == "error" || level == "info" || level == "debug" {
+        level.clone()
+    } else {
+        "info"
+    }
+}
+
+/// True when a message of `msg_level` should be printed under `cfg_level`.
+pub fn enabled(msg_level: str, cfg_level: str) -> bool {
+    // quiet: only errors. error: errors. info: errors + info. debug: same as info.
+    if msg_level == "error" {
+        return cfg_level != "quiet" || true
+    }
+    if cfg_level == "quiet" {
+        return false
+    }
+    if msg_level == "info" {
+        return cfg_level == "info" || cfg_level == "debug"
+    }
+    if msg_level == "warn" {
+        return true
+    }
+    // debug messages are compiled out; keep the ordering sane anyway.
+    false
+}
+
+pub fn error(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("artery: error: $msg")
+}
+
+pub fn warn(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("artery: warn: $msg")
+}
+
+pub fn info(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("artery: $msg")
+}
+
+pub fn debug(_msg: str) {
+    // Compiled out: no mutable module state in pre-1.0 Blood to gate it with.
+    // Runtime detail is served by `info` (gated via `enabled`) and the HUD.
+}
+
+test "level gating" {
+    assert enabled("error", "quiet")
+    assert !enabled("info", "quiet")
+    assert enabled("info", "info")
+    assert enabled("info", "debug")
+    assert normalize_level("nonsense") == "info"
+    assert normalize_level("quiet") == "quiet"
+}

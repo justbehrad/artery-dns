@@ -1,21 +1,31 @@
-/// Session key derivation and the AEAD envelope.
+/// Session key derivation and the AEAD envelope (protocol v2).
 ///
 /// One pre-shared key (32 bytes) plus a per-session random 5-byte cid (session id,
 /// carried in the QNAME) derive two direction keys with keyed BLAKE2b:
 ///
-///   k_up   = BLAKE2b(key = psk, "artery/v1/up"   || cid, 32B)
-///   k_down = BLAKE2b(key = psk, "artery/v1/down" || cid, 32B)
+///   k_up   = BLAKE2b(key = psk, "artery/v2/up"   || 0x02 || cid, 32B)
+///   k_down = BLAKE2b(key = psk, "artery/v2/down" || 0x02 || cid, 32B)
+///
+/// The protocol version byte is bound into the KDF, so v1 and v2 peers can never
+/// interoperate by accident (downgrade protection by construction).
 ///
 /// Packets are sealed with AES-256-GCM (hardware accelerated in std.crypto). The
-/// 12-byte nonce is dir || cid || seq(BE) || zeros; the cid doubles as AAD, binding
-/// every ciphertext to the QNAME it arrived in. Forging or redirecting a packet
-/// without the PSK fails the GCM tag, which is what makes scanner probes meaningful.
+/// 12-byte nonce is dir || cid || seq(BE) || zeros. The AAD is `cid || seq(BE)`:
+/// the ciphertext is bound both to the QNAME it arrived in AND to the sequence
+/// number carried in the framing, so relabeling/reordering a captured packet into
+/// a different slot fails the tag even before replay checks. Forging or
+/// redirecting a packet without the PSK fails the GCM tag, which is what makes
+/// scanner probes meaningful.
+///
+/// `key_id` derives one stable byte from the PSK; v2 framing carries it so a
+/// multi-PSK server can pick the right key before decrypting.
 namespace artery.cryptoutil
 
 pub const PSK_LEN: u64 = 32
 pub const CID_LEN: u64 = 5
 pub const NONCE_LEN: u64 = 12
 pub const TAG_LEN: u64 = 16
+pub const AAD_LEN: u64 = 9
 
 /// Direction keys. `up` encrypts client->server traffic, `down` the replies.
 /// The server swaps the roles.
@@ -33,8 +43,9 @@ fn vec32(v: Vec<u8>) -> [u8; 32] {
 }
 
 fn derive_bytes(psk: [u8], tag: str, cid: [u8; 5]) -> Vec<u8> fails { std.crypto.Blake2bError } {
-    let data = std.bytes.Bytes.with_capacity(tag.len() + 5)
+    let data = std.bytes.Bytes.with_capacity(tag.len() + 6)
     data.push_str(tag)
+    data.push_byte(artery.wire.PROTOCOL_VERSION)
     for i in 0..5 {
         data.push_byte(cid[i])
     }
@@ -44,12 +55,38 @@ fn derive_bytes(psk: [u8], tag: str, cid: [u8; 5]) -> Vec<u8> fails { std.crypto
 /// Derives both direction keys from the PSK and the session cid. Only fails if the
 /// crypto service rejects a valid-length key (never in practice).
 pub fn derive_keys(psk: [u8], cid: [u8; 5]) -> SessionKeys fails { std.crypto.AeadError, std.crypto.Blake2bError } {
-    let up = derive_bytes(psk, "artery/v1/up", cid)?
-    let down = derive_bytes(psk, "artery/v1/down", cid)?
+    let up = derive_bytes(psk, "artery/v2/up", cid)?
+    let down = derive_bytes(psk, "artery/v2/down", cid)?
     SessionKeys {
         up_key: std.crypto.AesGcmKey.new(vec32(up))?,
         down_key: std.crypto.AesGcmKey.new(vec32(down))?,
     }
+}
+
+/// One stable byte identifying a PSK. Both sides derive it independently from the
+/// same secret, so no configuration of ids is needed; the uplink framing carries it
+/// so a multi-PSK server can select the key before decrypting. Collision chance
+/// between two configured PSKs is 1/256 — the server still verifies via the GCM tag
+/// and can fall back to trying every row.
+pub fn key_id(psk: [u8]) -> u8 fails { std.crypto.Blake2bError } {
+    let tag = std.bytes.of_str("artery/v2/keyid")
+    let out = std.crypto.blake2b_keyed(psk, tag.view_of(), 32)?
+    out[0]
+}
+
+/// v2 AAD: cid (5B) || seq (4B BE) — 9 bytes. Binds every ciphertext to its
+/// exact slot.
+fn aad_of(cid: [u8; 5], seq: u32) -> [u8; 9] {
+    let a = [0u8; 9]
+    for i in 0..5 {
+        a[i] = cid[i]
+    }
+    let s = seq.to_u64()
+    a[5] = ((s >> 24) & 255).to_u8()
+    a[6] = ((s >> 16) & 255).to_u8()
+    a[7] = ((s >> 8) & 255).to_u8()
+    a[8] = (s & 255).to_u8()
+    a
 }
 
 /// 12-byte AEAD nonce: dir || cid || seq(BE) || zeros.
@@ -87,7 +124,10 @@ pub fn open_down(keys: SessionKeys, cid: [u8; 5], seq: u32, blob: [u8]) -> Optio
 
 fn seal_dir(key: std.crypto.AesGcmKey, dir: u8, cid: [u8; 5], seq: u32, plain: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(plain.len() + 16)
-    key.seal(nonce(dir, cid, seq), cid, plain, mut out) catch { _ => () }
+    // Seal failure is "never in practice" for a valid key; an empty output is
+    // rejected by every receiver (open requires >= TAG_LEN) so a failed seal can
+    // never be mistaken for a valid empty payload.
+    key.seal(nonce(dir, cid, seq), aad_of(cid, seq), plain, mut out) catch { _ => out.clear() }
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -97,7 +137,7 @@ fn open_dir(key: std.crypto.AesGcmKey, dir: u8, cid: [u8; 5], seq: u32, blob: [u
     }
     let out = std.bytes.Bytes.with_capacity(blob.len())
     let opened = try {
-        key.open(nonce(dir, cid, seq), cid, blob, mut out)?
+        key.open(nonce(dir, cid, seq), aad_of(cid, seq), blob, mut out)?
         true
     } catch {
         _ => false

@@ -1,0 +1,232 @@
+/// DNS transports beyond UDP/53.
+///
+/// Hostile networks increasingly blackhole or throttle plain UDP DNS. This
+/// module adds TCP DNS (RFC 7766 framing: a 2-byte big-endian length prefix
+/// before every DNS message) on both ends of the tunnel:
+///
+///   client  resolver entries may be "tcp://host:port" or "udp://host:port"
+///           (bare = udp). When a UDP resolver times out UDP_FAIL_LIMIT
+///           consecutive watchdog rounds, the client automatically retries the
+///           same resolver over TCP/53 and REMEMBERS the working transport; it
+///           reverts to UDP after TCP_FAIL_LIMIT consecutive TCP failures.
+///   server  when `listen_tcp` is configured, the server accepts TCP on that
+///           address and feeds framed queries through the SAME handle_query
+///           path, framing replies back. One connection may carry several
+///           sequential queries; our client uses one query per connection.
+///
+/// The event loop stays single-threaded and poller-driven: sockets are
+/// non-blocking, reads happen on readable events, writes drain until EAGAIN.
+///
+/// Honest limitation: the stdlib exposes only a blocking `std.sys.Net.connect`,
+/// so opening a TCP connection briefly blocks the loop (typically one RTT to
+/// the resolver). The fallback is opened lazily, only after UDP has failed
+/// four watchdog rounds, so this cost is paid rarely; everything after the
+/// connect is non-blocking.
+namespace artery.dnstransport
+
+/// Consecutive UDP watchdog rounds before a resolver is retried over TCP.
+pub const UDP_FAIL_LIMIT: u64 = 4
+
+/// Consecutive TCP failures before a resolver reverts to UDP.
+pub const TCP_FAIL_LIMIT: u64 = 4
+
+/// Per-resolver transport memory: which protocol to use and the failure streaks
+/// that drive the automatic fallback in both directions.
+pub struct TransportState {
+    pub prefer_tcp: bool
+    pub udp_fails: u64
+    pub tcp_fails: u64
+}
+
+pub fn new_transport(prefer_tcp: bool) -> TransportState {
+    TransportState { prefer_tcp: prefer_tcp, udp_fails: 0, tcp_fails: 0 }
+}
+
+/// Watchdog round elapsed with no reply while a UDP query was outstanding.
+/// Returns true when this crossing the threshold activates the TCP fallback
+/// (the caller should log it).
+pub fn note_udp_timeout(mut st: TransportState) -> bool {
+    if st.prefer_tcp {
+        return false
+    }
+    st.udp_fails = st.udp_fails + 1
+    if st.udp_fails >= UDP_FAIL_LIMIT {
+        st.udp_fails = 0
+        st.prefer_tcp = true
+        return true
+    }
+    false
+}
+
+pub fn note_udp_ok(mut st: TransportState) {
+    st.udp_fails = 0
+}
+
+pub fn note_tcp_ok(mut st: TransportState) {
+    st.tcp_fails = 0
+}
+
+/// A TCP exchange failed (connect refused/timeout, write error, EOF without a
+/// reply). Returns true when this deactivates the TCP preference (revert to UDP).
+pub fn note_tcp_fail(mut st: TransportState) -> bool {
+    st.tcp_fails = st.tcp_fails + 1
+    if st.tcp_fails >= TCP_FAIL_LIMIT {
+        st.tcp_fails = 0
+        st.prefer_tcp = false
+        return true
+    }
+    false
+}
+
+/// One live TCP connection to a recursive resolver (client side). One in-flight
+/// query per connection: the connection is closed as soon as a reply arrives.
+pub struct ResolverTcp {
+    pub idx: u64
+    pub raw: u64
+    pub fd: std.os.Fd
+    pub outbox: std.bytes.Bytes
+    pub inbox: std.bytes.Bytes
+    pub awaiting: bool
+}
+
+/// Parses a resolver entry: "udp://ip:port", "tcp://host:port" or bare
+/// "host[:port]" (bare = udp). Returns (ip, port, prefer_tcp). Bare hostnames
+/// are resolved once at startup via the system resolver (blocking — startup
+/// only); unresolvable entries return .None.
+pub fn parse_resolver(entry: str, default_port: u16) -> Option<(std.sys.IpAddr, u16, bool)> needs { std.sys.Dns } {
+    let mut_rest = entry.clone()
+    let mut_tcp: bool = false
+    if mut_rest.starts_with("udp://") {
+        mut_rest = mut_rest[6..mut_rest.len()].clone()
+    } else if mut_rest.starts_with("tcp://") {
+        mut_rest = mut_rest[6..mut_rest.len()].clone()
+        mut_tcp = true
+    }
+    // Split host[:port], honoring bare IPv6 (more than one ':', no brackets in
+    // our configs — handled by falling back to the default port).
+    let mut_host = mut_rest.clone()
+    let mut_port = default_port
+    let parts = mut_rest.split(":")
+    if parts.len() == 2 {
+        mut_host = parts[0].clone()
+        let p = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } => 0, std.Overflow {} => 0 }
+        if p > 0 && p <= 65535 {
+            mut_port = p.to_u16()
+        }
+    }
+    if mut_host.len() == 0 {
+        return .None
+    }
+    let parsed: Option<std.sys.IpAddr> = try {
+        Option.Some(std.sys.IpAddr.parse(mut_host)?)
+    } catch {
+        std.Malformed { .. } => resolve_host(mut_host)
+    }
+    let got = match parsed {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some((got, mut_port, mut_tcp))
+}
+
+/// Resolves a hostname to its first A/AAAA record via the system resolver.
+/// Startup-only (blocking); runtime code must never call this.
+fn resolve_host(host: str) -> Option<std.sys.IpAddr> needs { std.sys.Dns } {
+    let addrs = std.sys.Dns.resolve(host) catch { _ => Vec.new() }
+    if addrs.len() == 0 {
+        return .None
+    }
+    let first = addrs.get(0) ?? ""
+    let parsed: Option<std.sys.IpAddr> = try {
+        Option.Some(std.sys.IpAddr.parse(first)?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    parsed
+}
+
+/// Frames one DNS message for TCP: 2-byte big-endian length prefix.
+pub fn frame_query(q: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(2 + q.len())
+    out.push_u16_be(q.len().to_u16())
+    out.push_bytes(q)
+    out
+}
+
+/// Inspects a TCP inbox for one complete framed DNS message. Returns the total
+/// framed length (prefix + payload) when a full message is buffered, .None when
+/// more bytes are needed. A zero-length prefix is corruption: the caller gets
+/// .Some(0) and should drop the connection.
+pub fn complete_frame(inbox: [u8]) -> Option<u64> {
+    if inbox.len() < 2 {
+        return .None
+    }
+    let len = (inbox[0].to_u64() << 8) | inbox[1].to_u64()
+    if len == 0 {
+        return .Some(0)
+    }
+    if inbox.len() < 2 + len {
+        return .None
+    }
+    .Some(2 + len)
+}
+
+/// Extracts one framed DNS message (without the prefix) from an inbox that
+/// `complete_frame` already validated. Consumed bytes are the caller's job.
+pub fn frame_payload(inbox: [u8], framed_len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(framed_len - 2)
+    for i in 2..framed_len {
+        out.push_byte(inbox[i])
+    }
+    out
+}
+
+test "transport fallback flips both ways" {
+    let mut_st = new_transport(false)
+    note_udp_ok(mut mut_st)
+    let mut_flipped: bool = false
+    for _i in 0..UDP_FAIL_LIMIT {
+        mut_flipped = note_udp_timeout(mut mut_st)
+    }
+    assert mut_flipped
+    assert mut_st.prefer_tcp
+    // TCP starts failing -> revert to UDP after TCP_FAIL_LIMIT.
+    let mut_reverted: bool = false
+    for _i in 0..TCP_FAIL_LIMIT {
+        mut_reverted = note_tcp_fail(mut mut_st)
+    }
+    assert mut_reverted
+    assert !mut_st.prefer_tcp
+}
+
+test "udp timeout below the limit does not flip" {
+    let mut_st = new_transport(false)
+    assert !note_udp_timeout(mut mut_st)
+    assert !note_udp_timeout(mut mut_st)
+    assert !mut_st.prefer_tcp
+}
+
+test "tcp framing roundtrip" {
+    let msg = [1u8, 2, 3, 4, 5]
+    let framed = frame_query(msg)
+    assert framed.len() == 7
+    let total = complete_frame(framed.view_of()) ?? 0
+    assert total == 7
+    let payload = frame_payload(framed.view_of(), total)
+    assert payload.len() == 5
+    assert payload.byte(4) == 5u8
+    // Incomplete frame needs more bytes.
+    let short = std.bytes.Bytes.new()
+    short.push_byte(0)
+    assert complete_frame(short.view_of()) is .None
+    let half = std.bytes.Bytes.new()
+    half.push_byte(0)
+    half.push_byte(5)
+    half.push_byte(1)
+    assert complete_frame(half.view_of()) is .None
+    // Zero-length prefix is corruption.
+    let zero = std.bytes.Bytes.new()
+    zero.push_byte(0)
+    zero.push_byte(0)
+    assert (complete_frame(zero.view_of()) ?? 0) == 0
+}
