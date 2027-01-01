@@ -104,6 +104,30 @@ lives in [docs/PROTOCOL.md](docs/PROTOCOL.md) and [CHANGELOG.md](CHANGELOG.md):
 > limits. Artery is for messaging, DNS, and light browsing when everything
 > else is dead — not for video.
 
+## GUI for Windows & Android
+
+Artery ships a real, runnable dashboard built with Blood's own terminal UI
+toolkit (`pkg/tui`) — the same language as the engine, zero GPU/C
+dependencies, runs in Windows Terminal, tmux, and Termux on Android:
+
+![HUD prototype — dashboard tab](gui/screenshots/tab0.png)
+
+```sh
+cd gui/prototype && blood check && blood test && blood run   # interactive dashboard
+blood run -- --snapshot 0        # headless render (this is how the screenshots are made)
+```
+
+Four keyboard-driven tabs — dashboard (tunnel + 120 s throughput ring +
+events), resolver health (the `scan --save` shape), split-tunnel rules, and a
+log tail — currently on demo data shaped exactly like the engine's HUD path,
+until the status contract lands. The full platform plan (status contract →
+`artery hud` subcommand → Windows tray via Tauri → Android APK via
+VPNService + tun2socks, plus the Blood `pkg/ui` native pilot) lives in
+**[gui/ROADMAP-GUI.md](gui/ROADMAP-GUI.md)** (فارسی:
+[gui/ROADMAP-GUI.fa.md](gui/ROADMAP-GUI.fa.md)); the Persian step-by-step
+tutorial with all screenshots is
+**[gui/TUTORIAL-GUI.fa.md](gui/TUTORIAL-GUI.fa.md)**.
+
 ## Quick start
 
 ### 0. Build (or grab a release binary)
@@ -297,7 +321,22 @@ src/config.blood      config structs, exact budget math, validation, share links
 src/setup.blood       `artery setup` wizard (pure plan builder + thin shell)
 src/i18n.blood        en/fa CLI string table (`--lang`)
 src/log.blood         leveled logging helpers
+gui/                  GUI track: roadmap (en+fa), pkg/tui dashboard prototype, screenshots, tutorial
+audit/                independent audit passes (second-pass N-findings)
 ```
+
+## Audits & review passes
+
+- [`docs/AUDIT.md`](docs/AUDIT.md) — the v2.1.0 first-pass audit: fixed
+  findings A-01…A-13 and open work items O-01…O-13 with exact pointers.
+- [`audit/AUDIT-SECOND-PASS-2027-01-02.md`](audit/AUDIT-SECOND-PASS-2027-01-02.md)
+  — an independent second pass at `27672d8`: re-verifies four open findings
+  (O-01, O-02, O-07, O-08) with line evidence and adds 25 new findings
+  (N-01…N-25 — rate-limit keying, session-cap gating, IPv6 localhost SSRF,
+  SOCKS5 auth dead code, utf8_boundary crash families, DoH edge cases, …)
+  with severities, suggested fixes, a recommended fix order, and a
+  "what is solid" section. Persian TL;DR at the top. Review-only — no code
+  touched.
 
 ## Threat model & limits
 
