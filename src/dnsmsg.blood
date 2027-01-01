@@ -435,3 +435,78 @@ test "isolate parse_response" {
     let ans = parse_response(resp.view_of())?
     assert ans.txt.len() == 2
 }
+
+test "fuzz: every truncation of a query parses or fails cleanly" {
+    let name = std.bytes.Bytes.new()
+    push_qname(mut name, "abcdefgh", "mzxw6ytboi", "t.example.com", 252)
+    let q = build_query(0x1234, name.view_of(), 1232)
+    let full = q.view_of()
+    // A query cut off mid-flight (UDP truncation is a real network event) must
+    // produce a clean std.Malformed or a struct — never a trap.
+    for k in 0..q.len() {
+        let piece = Vec.new<u8>()
+        for i in 0..k {
+            piece.push(full[i])
+        }
+        let ok = try {
+            let _ = parse_response(piece.view_of())?
+            true
+        } catch {
+            std.Malformed { .. } => false
+        }
+        // Either verdict is fine (a cut exactly on a section boundary parses);
+        // the contract under test is "no trap".
+        let _ = ok
+    }
+    // Cuts below the 12-byte header can never parse.
+    let tiny = Vec.new<u8>()
+    tiny.push(1u8)
+    let bad = try {
+        let _ = parse_response(tiny.view_of())?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    assert !bad
+}
+
+test "fuzz: bit-flipped queries never trap parse_response" {
+    let name = std.bytes.Bytes.new()
+    push_qname(mut name, "abcdefgh", "mzxw6ytboi", "t.example.com", 252)
+    let q = build_query(0x1234, name.view_of(), 1232)
+    let full = q.view_of()
+    let r = std.rand.seeded(99)
+    // Every byte position (bounded query size), one random bit per position,
+    // plus ~40 fully random (position, bit) samples — all deterministic.
+    for pos in 0..q.len() {
+        let bit = r.below(8)
+        let copy = Vec.new<u8>()
+        for b in full {
+            copy.push(b)
+        }
+        copy.set(pos, copy[pos] ^ (1u8 << bit.to_u32()).to_u8()) catch { std.NotFound {} => () }
+        let ok = try {
+            let _ = parse_response(copy.view_of())?
+            true
+        } catch {
+            std.Malformed { .. } => false
+        }
+        let _ = ok
+    }
+    for round in 0..40 {
+        let pos = r.below(q.len())
+        let bit = r.below(8)
+        let copy = Vec.new<u8>()
+        for b in full {
+            copy.push(b)
+        }
+        copy.set(pos, copy[pos] ^ (1u8 << bit.to_u32()).to_u8()) catch { std.NotFound {} => () }
+        let ok = try {
+            let _ = parse_response(copy.view_of())?
+            true
+        } catch {
+            std.Malformed { .. } => false
+        }
+        let _ = ok
+    }
+}

@@ -1512,3 +1512,37 @@ test "pacing gap: window spread, default, and clamps" {
     // Degenerate cwnd behaves like 1.
     assert pacing_gap_ns(320, 0) == pacing_gap_ns(320, 1)
 }
+
+test "fuzz: random datagram streams never trap and ack stays monotonic" {
+    // Mirror-mode duplicates, reorderings, gaps and control traffic shuffled by
+    // a seeded PRNG: recv_datagram must never trap, and the reported ack base
+    // must never move backwards in the RFC 1982 serial-number space.
+    let r = std.rand.seeded(2024)
+    let rs = new_recv()
+    let mut_last: u32 = 0
+    for round in 0..300 {
+        let is_data = r.below(4) != 0 // ~75% DATA, 25% control (PING)
+        let seq = (1 + r.below(300)).to_u32() // duplicates and gaps by design
+        let payload = Vec.new<u8>()
+        let plen = r.below(9)
+        for _i in 0..plen {
+            payload.push(r.next().to_u8())
+        }
+        let flags = if r.below(6) == 0 { artery.wire.DATA_FLAG_EOF } else { 0 }
+        let d = artery.wire.Datagram {
+            kind: if is_data {
+                artery.wire.KIND_DATA
+            } else {
+                artery.wire.KIND_PING
+            },
+            seq: seq,
+            stream: (1 + r.below(3)).to_u16(),
+            offset: r.below(64).to_u32(),
+            flags: flags,
+            payload: payload,
+        }
+        let out = recv_datagram(mut rs, d)
+        assert !seq_lt(out.ack_base, mut_last)
+        mut_last = out.ack_base
+    }
+}
