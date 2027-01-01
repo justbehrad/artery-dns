@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **Seeded-corpus fuzz for every pure parser** (roadmap E2, audit §5):
+  socks5.parse_request, httpproxy parse family, rules text/CIDR,
+  dnsfwd framing, and dnsmsg replies seeded from real-capture shapes
+  (pointer-answer TXT, TC truncation, NXDOMAIN decoys, padded queries),
+  bit-flipped and truncated by a fixed-seed PRNG — 2200+ hostile inputs
+  per run, none may trap.
+- **Fix (found by that fuzz):** `socks5.parse_request` read `buf[4]`
+  before any length guard on DOMAIN-atyp requests — a 4-byte request
+  `05 01 00 03` trapped the parser (local DoS against the SOCKS
+  listener). Now guarded and fuzz-anchored.
+
 ## 2.1.0 — 2027-01-02 (v2 protocol unchanged; big survivability + product release)
 
 No wire-format change: 2.0 clients and 2.1 servers interoperate (byte-exact
