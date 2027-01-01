@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### Track C2 — SNI family (docs/HYBRID-TRANSPORTS §2), all opt-in, default-off
+
+- **`tls_sni_override`** (config `tls_sni_override`, flag
+  `--tls-sni-override`, rides `artery://` share links): decoy SNI for
+  `tls://`/`https://` resolver entries. The ClientHello presents the override
+  (DNS name or bare IP literal — a literal sends NO SNI and verifies via
+  iPAddress SANs), the dial target and DoH `Host:` header keep the REAL
+  endpoint, and web-PKI validation runs against the override name. Resolved
+  before any socket is opened; a malformed value is a loud startup error
+  (`sni_override_ok`: RFC 9525-shaped names, strict whitespace rules, all-
+  digit last labels refused, mirrored from `tls.ServerName.parse` so config
+  validation is never looser than dial time). With the key unset, wire
+  behavior is byte-identical to 2.1 (default-config identity tests).
+- **`tls_insecure`** ships as a key that is loudly refused at startup: the
+  `tls.awslc` binding hard-wires SSL_VERIFY_PEER and exposes no verify bypass
+  (an unknown JSON key would otherwise be silently ignored). Re-enable the
+  design when upstream adds verify modes; the refusal message names the gap.
+- **`tls_pin` / `tls_frag`: NOT shipped** — API check 2027-01-02: the peer
+  certificate DER is not exposed by the TLS API (a SHA-256 pin cannot be
+  evaluated), and the first ClientHello flight is generated into a private
+  `Wire.tx` drained all-or-nothing (no partial flush). Exact upstream needs
+  documented in docs/HYBRID-TRANSPORTS §2.1 API-check block.
+
 ## 2.1.0 — 2027-01-02 (v2 protocol unchanged; big survivability + product release)
 
 No wire-format change: 2.0 clients and 2.1 servers interoperate (byte-exact

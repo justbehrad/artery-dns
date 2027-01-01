@@ -246,6 +246,8 @@ files. Key v2 knobs:
 | `scan_interval_ms` | `0` | background e2e re-scan of the resolver pool |
 | `history_file` | empty | `resolvers.json` from `scan --save`; seeds pool health |
 | `rules_file` | empty | split-tunnel rules (DOMAIN-SUFFIX / IP-CIDR → direct\|tunnel) |
+| `tls_sni_override` | empty | decoy SNI for `tls://`/`https://` resolvers (opt-in; Host header keeps the real name; cert must cover the override — docs/HYBRID-TRANSPORTS §2) |
+| `tls_insecure` | `false` | reserved: refused at startup — the TLS binding exposes no verify bypass yet (docs/HYBRID-TRANSPORTS §2 API check) |
 | `dns_listen` / `dns_forward` | off / `1.1.1.1:53` | local DNS answered through the tunnel |
 | `edns_pad` / `pacing` | off / on | EDNS0 query padding / RTT-spread sending |
 | `lang` | `en` | CLI strings language (`en` \| `fa`) |
