@@ -266,13 +266,26 @@ fn hex2(b: u8) -> str {
 
 /// FNV-1a one-byte tag of the tunnel domain: two domains on one server get
 /// independent cid namespaces even when key_id and cid collide (M16).
+/// Wrapping arithmetic is REQUIRED here: FNV-1a overflows u64 on its second
+/// input byte by design, and the default trap killed the server at startup for
+/// any domain longer than ~2 chars (found by the local e2e harness).
+@overflow(wrap)
 fn domain_hash_byte(domain: str) -> u8 {
     let mut_h: u64 = 2166136261
     for i in 0..domain.len() {
         mut_h = (mut_h ^ domain.byte(i).to_u64()) * 16777619
-        mut_h = mut_h & 18446744073709551615
     }
     (mut_h & 255).to_u8()
+}
+
+test "domain hash never traps and separates domains" {
+    assert domain_hash_byte("t.example.test") != domain_hash_byte("t.other.example")
+    assert domain_hash_byte("t.example.test") == domain_hash_byte("t.example.test")
+    // 253-char worst-case QNAME: 250 a-label plus separators must not trap.
+    let long = Vec.filled<u8>(250, 97u8)
+    let long_domain = std.text.from_utf8_lossy(long.view_of())
+    let _ = domain_hash_byte(long_domain)
+    let _ = domain_hash_byte("t")
 }
 
 /// Internal session label: hex(key_id) + hex(domain byte) + cid label. Unique
