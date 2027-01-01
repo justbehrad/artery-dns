@@ -281,7 +281,7 @@ pub fn apply_preset(move cfg: ClientConfig, name: str) -> ClientConfig {
 pub fn validate_client(cfg: ClientConfig) -> Vec<str> {
     let problems = Vec.new<str>()
     if !domain_ok(cfg.domain) {
-        problems.push("invalid tunnel domain: ${cfg.domain} (use lowercase labels like t.yourdomain.com)".clone())
+        problems.push("invalid tunnel domain: ${cfg.domain} (use lowercase labels like t.yourdomain.com)")
     }
     let psk_ok = try {
         let _ = psk_bytes(cfg.psk.clone())?
@@ -290,40 +290,40 @@ pub fn validate_client(cfg: ClientConfig) -> Vec<str> {
         std.Malformed { .. } => false
     }
     if !psk_ok {
-        problems.push("psk must be the base64 output of `artery keygen` (32 raw bytes)".clone())
+        problems.push("psk must be the base64 output of `artery keygen` (32 raw bytes)")
     }
     if cfg.resolvers.len() == 0 {
-        problems.push("no resolvers configured (--resolvers or --resolver-file)".clone())
+        problems.push("no resolvers configured (--resolvers or --resolver-file)")
     }
     for r in cfg.resolvers.view_of() {
         if !resolver_entry_ok(r.clone()) {
-            problems.push("bad resolver entry: ${r} (use ip, ip:port, udp://, tcp://, tls:// (DoT) or https:// (DoH))".clone())
+            problems.push("bad resolver entry: ${r} (use ip, ip:port, udp://, tcp://, tls:// (DoT) or https:// (DoH))")
         }
     }
     let budget = uplink_budget(cfg.domain)
     if cfg.query_payload > budget {
-        problems.push("query_payload ${cfg.query_payload} exceeds the ${budget}-byte budget for domain ${cfg.domain}; lower query_payload (scan's max_ping reports this) or use a shorter domain".clone())
+        problems.push("query_payload ${cfg.query_payload} exceeds the ${budget}-byte budget for domain ${cfg.domain}; lower query_payload (scan's max_ping reports this) or use a shorter domain")
     }
     if cfg.query_payload < 8 {
-        problems.push("query_payload below 8 bytes cannot carry any datagram".clone())
+        problems.push("query_payload below 8 bytes cannot carry any datagram")
     }
     if cfg.down_payload > 65000 {
-        problems.push("down_payload above 65000 overflows the DNS TXT length field".clone())
+        problems.push("down_payload above 65000 overflows the DNS TXT length field")
     }
     if cfg.window < cfg.initial_window {
-        problems.push("window must be >= initial_window".clone())
+        problems.push("window must be >= initial_window")
     }
     if cfg.http_listen.len() > 0 {
         if parse_host_port(cfg.http_listen.clone(), 8080) is .None {
-            problems.push("bad http_listen address: ${cfg.http_listen}".clone())
+            problems.push("bad http_listen address: ${cfg.http_listen}")
         }
     }
     if parse_host_port(cfg.socks_listen.clone(), 1080) is .None {
-        problems.push("bad socks_listen address: ${cfg.socks_listen}".clone())
+        problems.push("bad socks_listen address: ${cfg.socks_listen}")
     }
     if cfg.dns_listen.len() > 0 {
         if parse_host_port(cfg.dns_listen.clone(), 5353) is .None {
-            problems.push("bad dns_listen address: ${cfg.dns_listen}".clone())
+            problems.push("bad dns_listen address: ${cfg.dns_listen}")
         }
     }
     if cfg.lang != "en" && cfg.lang != "fa" {
@@ -336,7 +336,7 @@ pub fn validate_client(cfg: ClientConfig) -> Vec<str> {
 pub fn validate_server(cfg: ServerConfig) -> Vec<str> {
     let problems = Vec.new<str>()
     if !domain_ok(cfg.domain) {
-        problems.push("invalid tunnel domain: ${cfg.domain}".clone())
+        problems.push("invalid tunnel domain: ${cfg.domain}")
     }
     let mut_have_psk: bool = false
     if cfg.psk.len() > 0 {
@@ -347,7 +347,7 @@ pub fn validate_server(cfg: ServerConfig) -> Vec<str> {
             std.Malformed { .. } => false
         }
         if !ok {
-            problems.push("bad psk (must be base64 of 32 bytes)".clone())
+            problems.push("bad psk (must be base64 of 32 bytes)")
         }
         mut_have_psk = true
     }
@@ -364,23 +364,23 @@ pub fn validate_server(cfg: ServerConfig) -> Vec<str> {
         mut_have_psk = true
     }
     if !mut_have_psk {
-        problems.push("server needs --psk or psks entries".clone())
+        problems.push("server needs --psk or psks entries")
     }
     if cfg.down_payload > 65000 {
-        problems.push("down_payload above 65000 overflows the DNS TXT length field".clone())
+        problems.push("down_payload above 65000 overflows the DNS TXT length field")
     }
     if cfg.edns_size < 512 {
-        problems.push("edns_size below 512 is not a legal DNS payload size".clone())
+        problems.push("edns_size below 512 is not a legal DNS payload size")
     }
     if cfg.window < cfg.initial_window {
-        problems.push("window must be >= initial_window".clone())
+        problems.push("window must be >= initial_window")
     }
     if parse_host_port(cfg.listen.clone(), 53) is .None {
-        problems.push("bad listen address: ${cfg.listen}".clone())
+        problems.push("bad listen address: ${cfg.listen}")
     }
     if cfg.listen_tcp.len() > 0 {
         if parse_host_port(cfg.listen_tcp.clone(), 5353) is .None {
-            problems.push("bad listen_tcp address: ${cfg.listen_tcp}".clone())
+            problems.push("bad listen_tcp address: ${cfg.listen_tcp}")
         }
     }
     if cfg.admin_listen.len() > 0 {
@@ -405,10 +405,10 @@ pub fn validate_server(cfg: ServerConfig) -> Vec<str> {
             }
         }
         if !mut_loopback {
-            problems.push("admin_listen must bind a loopback address (it can reconfigure the server): ${cfg.admin_listen}".clone())
+            problems.push("admin_listen must bind a loopback address (it can reconfigure the server): ${cfg.admin_listen}")
         }
         if cfg.control_token.len() < 16 {
-            problems.push("control_token must be at least 16 chars when admin_listen is set (use `artery keygen` output as a token)".clone())
+            problems.push("control_token must be at least 16 chars when admin_listen is set (use `artery keygen` output as a token)")
         }
     }
     problems
@@ -447,9 +447,9 @@ pub fn encode_share(domain: str, psk: str, resolvers: Vec<str>, mode: str, note:
     let sc = ShareConfig { v: 2, domain: domain.clone(), psk: psk.clone(), resolvers: resolvers.clone(), mode: mode.clone(), note: note.clone() }
     let json = std.json.encode<ShareConfig>(sc)
     let payload = std.bytes.of_str(json)
-    let out = "artery://".clone()
-    out.push(b64url_encode(payload.view_of()))
-    out
+    let mut_out = "artery://"
+    mut_out.push(b64url_encode(payload.view_of()))
+    mut_out
 }
 
 /// Parses an `artery://` share link. Returns .None on any structural error;

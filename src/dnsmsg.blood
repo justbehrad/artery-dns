@@ -37,17 +37,9 @@ pub fn push_qname(mut out: std.bytes.Bytes, cid: str, payload: str, domain: str,
     out.push_byte(cid.len().to_u8())
     out.push_str(cid)
     if payload.len() > 0 {
-        // `payload` is already base32 text; split it straight into length-prefixed labels.
-        let n = payload.len()
-        loop (at: u64 = 0) {
-            let take = if n - at > 63 { 63 } else { n - at }
-            out.push_byte(take.to_u8())
-            out.push_str(payload[at..at + take])
-            if at + take == n {
-                break ()
-            }
-            continue(at + take)
-        }
+        // `payload` is already base32 text; the 63-char wire-label rule lives
+        // in exactly one place (b32.append_wire_labels — wire-tested there).
+        artery.b32.append_wire_labels(payload, mut out)
     }
     for label in domain.split(".") {
         if label.len() > 0 {

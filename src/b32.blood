@@ -81,21 +81,19 @@ pub fn decode(s: str) -> Vec<u8> fails { std.Malformed } {
     out
 }
 
-/// Appends `data` base32-encoded, split into DNS labels of at most 63 characters,
-/// with `.` separators (and one leading separator when `out` is non-empty).
-pub fn encode_labels(data: [u8], mut out: std.bytes.Bytes) {
-    if out.len() > 0 {
-        out.push_byte('.')
-    }
-    let encoded = encode(data)
-    let n = encoded.len()
+/// Appends an ALREADY-base32 text payload as DNS wire labels: each label is a
+/// length byte followed by at most 63 characters (RFC 1035). The single
+/// production label-splitter — dnsmsg.push_qname uses this for every uplink
+/// QNAME, so the 63-char wire rule lives in exactly one place.
+pub fn append_wire_labels(payload: str, mut out: std.bytes.Bytes) {
+    let n = payload.len()
     loop (at: u64 = 0) {
         let take = if n - at > 63 { 63 } else { n - at }
-        out.push_str(encoded[at..at + take])
+        out.push_byte(take.to_u8())
+        out.push_str(payload[at..at + take])
         if at + take == n {
             break ()
         }
-        out.push_byte('.')
         continue(at + take)
     }
 }
@@ -141,14 +139,30 @@ test "decode accepts upper case but rejects junk and non-canonical" {
     assert non_canonical
 }
 
-test "labels split at 63" {
-    let out = std.bytes.Bytes.new()
+test "wire labels split at 63 and roundtrip" {
     let data = Vec.filled<u8>(80, 97u8)
-    encode_labels(data, mut out)
-    let text = out.to_str() catch { std.Malformed { .. } => "" }
-    let parts = text.split(".")
-    assert parts.len() == 3
-    assert parts[0].len() == 63
-    assert parts[2].len() == 2
+    let payload = encode(data)
+    let out = std.bytes.Bytes.new()
+    append_wire_labels(payload, mut out)
+    // Walk length-prefixed labels: 80 bytes encode to 128 base32 chars,
+    // which split as 63 + 63 + 2.
+    let joined = std.bytes.Bytes.new()
+    let mut_at: u64 = 0
+    let mut_labels: u64 = 0
+    loop {
+        if mut_at >= out.len() {
+            break ()
+        }
+        let l = out.byte(mut_at).to_u64()
+        mut_at = mut_at + 1
+        for i in 0..l {
+            joined.push_byte(out.byte(mut_at + i))
+        }
+        mut_at = mut_at + l
+        mut_labels = mut_labels + 1
+    }
+    assert mut_labels == 3
+    assert out.len() == 128 + 3
+    let text = joined.to_str() catch { std.Malformed { .. } => "" }
     assert decode(text)? == data
 }
