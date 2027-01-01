@@ -1,0 +1,204 @@
+/// Minimal HTTP proxy surface for the client listener (v2).
+///
+/// Why: many apps (and PAC-aware system configurations) speak HTTP proxy, not
+/// SOCKS5. The client can open a second local listener (`http_listen`) that
+/// understands:
+///
+///   - `CONNECT host:port HTTP/1.x` — tunneled like a SOCKS CONNECT (the default
+///     for HTTPS traffic; the dominant use case);
+///   - `GET /pac` — serves a generated PAC file pointing apps at the local SOCKS
+///     listener, so system proxy settings can be pointed at artery directly.
+///
+/// Plain-HTTP forward proxying (absolute-URI GET/POST) is deliberately NOT
+/// implemented in v2 — it is rarely used by modern apps and doubles the attack
+/// surface; see ROADMAP.md.
+///
+/// Targets are re-encoded into the same compact header SOCKS uses, so the tunnel
+/// stream path is shared end-to-end.
+namespace artery.httpproxy
+
+/// A CONNECT target as text ("example.com", "1.2.3.4", "2001:db8::5") + port.
+pub struct HttpTarget {
+    pub host: str
+    pub port: u16
+}
+
+/// One parsed local request.
+pub struct HttpReq {
+    pub is_connect: bool
+    pub is_pac: bool
+    pub consumed: u64
+    pub target: HttpTarget
+}
+
+/// Finds the end of the HTTP header block ("\r\n\r\n") with a raw byte scan —
+/// never a UTF-8 validation of the whole buffer (app bytes may follow the
+/// headers and contain arbitrary binary). Returns the offset just past it, or
+/// .None when the headers are not complete yet.
+fn header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 {
+        return .None
+    }
+    loop (i: u64 = 0) {
+        if i + 4 > buf.len() {
+            return .None
+        }
+        if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return .Some(i + 4)
+        }
+        continue(i + 1)
+    }
+}
+
+/// Parses `CONNECT host:port HTTP/1.x` or `GET /pac HTTP/1.x` from the head of
+/// `buf`. Returns .None when more bytes are needed or the request is unsupported.
+pub fn parse_request(buf: [u8]) -> Option<HttpReq> {
+    let end = header_end(buf)?
+    let text = std.bytes.to_str(buf[0..end]) catch { std.Malformed { .. } => return .None }
+    let line_end = text.find("\r\n") catch { std.NotFound {} => return .None }
+    let line = text[0..line_end].clone()
+    let parts = line.split(" ")
+    if parts.len() < 3 {
+        return .None
+    }
+    let method = parts[0].clone()
+    if method == "CONNECT" {
+        let hp = parts[1].clone()
+        let target = parse_host_port_pair(hp)?
+        .Some(HttpReq { is_connect: true, is_pac: false, consumed: end, target: target })
+    } else if method == "GET" {
+        let path = parts[1].clone()
+        if path == "/pac" || path.starts_with("/pac?") {
+            .Some(HttpReq { is_connect: false, is_pac: true, consumed: end, target: HttpTarget { host: "", port: 0 } })
+        } else {
+            // Plain-HTTP forward proxying is not implemented in v2.
+            .None
+        }
+    } else {
+        .None
+    }
+}
+
+/// Parses "host:port", "[v6]:port", "v6" (default port applied when absent).
+pub fn parse_host_port_pair(s: str) -> Option<HttpTarget> {
+    if s.starts_with("[") {
+        let close = s.find("]") catch { std.NotFound {} => return .None }
+        let host = s[1..close].clone()
+        let rest = s[close + 1..s.len()].clone()
+        if rest.starts_with(":") {
+            let port = try {
+                std.num.parse_u64(rest[1..rest.len()].clone())?
+            } catch {
+                std.Malformed { .. } => 0,
+                std.Overflow {} => 0,
+            }
+            if port == 0 || port > 65535 {
+                return .None
+            }
+            return .Some(HttpTarget { host: host, port: port.to_u16() })
+        }
+        return .Some(HttpTarget { host: host, port: 443 })
+    }
+    // host:port (single colon) or bare host — but bare IPv6 has several colons.
+    let parts = s.split(":")
+    if parts.len() == 2 {
+        let port = try {
+            std.num.parse_u64(parts[1].clone())?
+        } catch {
+            std.Malformed { .. } => 0,
+            std.Overflow {} => 0,
+        }
+        if port == 0 || port > 65535 {
+            return .None
+        }
+        return .Some(HttpTarget { host: parts[0].clone(), port: port.to_u16() })
+    }
+    .Some(HttpTarget { host: s.clone(), port: 443 })
+}
+
+/// "HTTP/1.1 200 Connection established" (tunnel opened).
+pub fn build_connect_reply(ok: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(64)
+    if ok {
+        b.push_str("HTTP/1.1 200 Connection established\r\n\r\n")
+    } else {
+        b.push_str("HTTP/1.1 502 Tunnel failed\r\n\r\n")
+    }
+    b
+}
+
+/// Plain error reply for unsupported/malformed requests.
+pub fn build_error(code: u16, reason: str) -> std.bytes.Bytes {
+    let body = "<html><body>artery: unsupported request</body></html>"
+    let head = "HTTP/1.1 ${code} ${reason}\r\nContent-Type: text/html\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let b = std.bytes.Bytes.with_capacity(head.len() + body.len())
+    b.push_str(head)
+    b.push_str(body)
+    b
+}
+
+/// The PAC file served at /pac — points PAC-aware systems at the local SOCKS5.
+pub fn pac_js(socks_host: str, socks_port: u16) -> str {
+    let host = if socks_host.len() == 0 { "127.0.0.1" } else { socks_host.clone() }
+    "function FindProxyForURL(url, host) {\r\n  return \"SOCKS5 ${host}:${socks_port}; SOCKS ${host}:${socks_port}; DIRECT\";\r\n}\r\n"
+}
+
+/// Full HTTP response wrapping the PAC body.
+pub fn build_pac_response(body: str) -> std.bytes.Bytes {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let b = std.bytes.Bytes.with_capacity(head.len() + body.len())
+    b.push_str(head)
+    b.push_str(body)
+    b
+}
+
+test "parse connect request" {
+    let req = "CONNECT example.com:443 HTTP/1.1\r\nUser-Agent: x\r\n\r\n"
+    let parsed = parse_request(std.bytes.of_str(req).view_of())
+    assert parsed is .Some
+    if parsed is .Some(r) {
+        assert r.is_connect
+        assert !r.is_pac
+        assert r.target.host == "example.com"
+        assert r.target.port == 443
+    }
+}
+
+test "parse pac request" {
+    let req = "GET /pac HTTP/1.1\r\nHost: x\r\n\r\n"
+    let parsed = parse_request(std.bytes.of_str(req).view_of())
+    assert parsed is .Some
+    if parsed is .Some(r) {
+        assert r.is_pac
+        assert !r.is_connect
+    }
+    let other = parse_request(std.bytes.of_str("GET / HTTP/1.1\r\n\r\n").view_of())
+    assert other is .None
+}
+
+test "incomplete headers need more bytes" {
+    let partial = parse_request(std.bytes.of_str("CONNECT a.com:443 HTTP/1.1\r\n").view_of())
+    assert partial is .None
+}
+
+test "host port pair variants" {
+    let a = parse_host_port_pair("example.com:8443")
+    assert a is .Some
+    if a is .Some(t) {
+        assert t.port == 8443
+    }
+    let v6 = parse_host_port_pair("[2001:db8::1]:443")
+    assert v6 is .Some
+    if v6 is .Some(t2) {
+        assert t2.host == "2001:db8::1"
+    }
+    let bare = parse_host_port_pair("example.com")
+    assert bare is .Some
+}
+
+test "reply shapes" {
+    assert build_connect_reply(true).len() > 30
+    assert build_error(405, "Method Not Allowed").len() > 40
+    let pac = build_pac_response(pac_js("", 1080))
+    assert pac.len() > 60
+}
