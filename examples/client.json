@@ -36,5 +36,6 @@
   "edns_pad": false,
   "pacing": true,
   "lang": "en",
-  "dns_forward": "1.1.1.1:53"
+  "dns_forward": "1.1.1.1:53",
+  "dial_timeout_ms": 4000
 }

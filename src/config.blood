@@ -39,6 +39,10 @@ pub struct ServerConfig {
     pub control_token: str = ""    // shared admin token; required when admin_listen is set
     pub log_level: str = "info"    // quiet | error | info | debug
     pub verbose: bool = false      // legacy: implies "debug" behavior for stats
+    // C4 (audit O-01): dials are non-blocking; a pending dial that misses this
+    // deadline fails with the normal connect-failure semantics. Appended at the
+    // END so parallel server/config branches merge textually.
+    pub dial_timeout_ms: u64 = artery.dialq.DEFAULT_TIMEOUT_MS
 }
 
 /// Client configuration (`client.json`).
@@ -77,6 +81,10 @@ pub struct ClientConfig {
     pub lang: str = "en"           // CLI strings language: "en" | "fa"
     pub log_level: str = "info"    // quiet | error | info | debug
     pub verbose: bool = false      // legacy: implies "debug" behavior for stats
+    // C4 (audit O-01): deadline for non-blocking dials (split-direct relays,
+    // resolver TCP fallback, TLS resolvers). Appended at the END so parallel
+    // client/config branches merge textually.
+    pub dial_timeout_ms: u64 = artery.dialq.DEFAULT_TIMEOUT_MS
 }
 
 /// `artery://` share links: the whole client bootstrap in one pasteable string.
@@ -329,6 +337,9 @@ pub fn validate_client(cfg: ClientConfig) -> Vec<str> {
     if cfg.lang != "en" && cfg.lang != "fa" {
         problems.push("lang must be \"en\" or \"fa\" (got ${cfg.lang})".clone())
     }
+    if cfg.dial_timeout_ms < artery.dialq.MIN_TIMEOUT_MS || cfg.dial_timeout_ms > artery.dialq.MAX_TIMEOUT_MS {
+        problems.push("dial_timeout_ms must be between ${artery.dialq.MIN_TIMEOUT_MS} and ${artery.dialq.MAX_TIMEOUT_MS} (got ${cfg.dial_timeout_ms})")
+    }
     problems
 }
 
@@ -410,6 +421,9 @@ pub fn validate_server(cfg: ServerConfig) -> Vec<str> {
         if cfg.control_token.len() < 16 {
             problems.push("control_token must be at least 16 chars when admin_listen is set (use `artery keygen` output as a token)")
         }
+    }
+    if cfg.dial_timeout_ms < artery.dialq.MIN_TIMEOUT_MS || cfg.dial_timeout_ms > artery.dialq.MAX_TIMEOUT_MS {
+        problems.push("dial_timeout_ms must be between ${artery.dialq.MIN_TIMEOUT_MS} and ${artery.dialq.MAX_TIMEOUT_MS} (got ${cfg.dial_timeout_ms})")
     }
     problems
 }
@@ -625,4 +639,42 @@ test "client config validation" {
     mut_bad.query_payload = 500
     let probs = validate_client(mut_bad)
     assert probs.len() == 1
+}
+
+test "dial_timeout_ms validation bounds both configs" {
+    // Valid default: no complaint.
+    let mut_ok = default_client_cfg()
+    mut_ok.domain = "t.example.com"
+    mut_ok.psk = b64_encode(Vec.filled<u8>(32, 9u8))
+    mut_ok.resolvers = ["1.1.1.1"].to_vec()
+    assert mut_ok.dial_timeout_ms == artery.dialq.DEFAULT_TIMEOUT_MS
+    assert validate_client(mut_ok).len() == 0
+    // Client: below the floor and above the ceiling are both rejected.
+    let mut_low = default_client_cfg()
+    mut_low.domain = "t.example.com"
+    mut_low.psk = b64_encode(Vec.filled<u8>(32, 9u8))
+    mut_low.resolvers = ["1.1.1.1"].to_vec()
+    mut_low.dial_timeout_ms = 50
+    let low_probs = validate_client(mut_low)
+    assert low_probs.len() == 1
+    assert (low_probs.get(0) ?? "").contains("dial_timeout_ms")
+    let mut_high = default_client_cfg()
+    mut_high.domain = "t.example.com"
+    mut_high.psk = b64_encode(Vec.filled<u8>(32, 9u8))
+    mut_high.resolvers = ["1.1.1.1"].to_vec()
+    mut_high.dial_timeout_ms = 120000
+    assert validate_client(mut_high).len() == 1
+    // Server: same knob, same bounds.
+    let mut_srv = default_server_cfg()
+    mut_srv.domain = "t.example.com"
+    mut_srv.psk = b64_encode(Vec.filled<u8>(32, 9u8))
+    mut_srv.dial_timeout_ms = 10
+    let srv_probs = validate_server(mut_srv)
+    assert srv_probs.len() == 1
+    assert (srv_probs.get(0) ?? "").contains("dial_timeout_ms")
+    let mut_srv_ok = default_server_cfg()
+    mut_srv_ok.domain = "t.example.com"
+    mut_srv_ok.psk = b64_encode(Vec.filled<u8>(32, 9u8))
+    mut_srv_ok.dial_timeout_ms = 8000
+    assert validate_server(mut_srv_ok).len() == 0
 }

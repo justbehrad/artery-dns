@@ -242,6 +242,7 @@ files. Key v2 knobs:
 | `poll_ms` / `idle_poll_ms` / `idle_backoff_max_ms` | `100`/`2000`/`60000` | poll cadence with idle backoff |
 | `timeout_ms` | `900` | watchdog: silence → failover, 3 silent rounds → re-HELLO |
 | `max_qps_per_src` | `20` | per-source token bucket (server, pre-auth) |
+| `dial_timeout_ms` | `4000` | deadline for one non-blocking dial (client relays/resolvers, server upstreams); expiry = normal connect failure |
 | `allow_targets` / `blocked_targets` | empty | server egress filter (domain suffixes) |
 | `scan_interval_ms` | `0` | background e2e re-scan of the resolver pool |
 | `history_file` | empty | `resolvers.json` from `scan --save`; seeds pool health |

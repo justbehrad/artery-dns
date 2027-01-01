@@ -24,5 +24,6 @@
   "blocked_targets": [],
   "log_level": "info",
   "admin_listen": "",
-  "control_token": ""
+  "control_token": "",
+  "dial_timeout_ms": 4000
 }

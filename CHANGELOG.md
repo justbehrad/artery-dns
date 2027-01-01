@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Availability
+
+- **Non-blocking upstream dials on the server** (roadmap C4, audit O-01, first
+  half): upstream dials (`dial_target`) no longer block the event loop. The
+  socket is created with `std.sys.Net.connect_start`; an `InProgress` dial
+  parks in a bounded pending-dial queue (registered for writability,
+  FIFO-ordered) and completes via `connect_finish` on the writable event. A
+  dial that misses `dial_timeout_ms` (new knob, default 4000, validated
+  100..60000) fails exactly like a refused connect: the app sees OPEN_ERR 2
+  through the normal path. Data arriving while a dial runs is buffered on the
+  pending dial (one dial per stream). The connect itself no longer stalls every
+  app connection; the remaining stall is the blocking `std.sys.Dns.resolve`
+  for a fresh domain target (no async resolver in std.sys — documented).
+- New pure dial-queue policy module `src/dialq.blood` (deadline math,
+  admission cap, FIFO expiry sweep) unit-tested in the VM engine; regression
+  tests named for the O-01 symptom.
+
 ## 2.1.0 — 2027-01-02 (v2 protocol unchanged; big survivability + product release)
 
 No wire-format change: 2.0 clients and 2.1 servers interoperate (byte-exact
