@@ -635,8 +635,31 @@ priv fn tls_open(mut cl: artery.client.Client, idx: u64, q: [u8], now_ms: u64) n
         .None => tls.TrustStore.new(),
     }
     let req = build_request(ep, q)
+    // RFC 9525: an IP literal must match via iPAddress SANs, never be sent as
+    // a Dns SNI (AWS-LC rejects an IP in the Dns variant outright).
+    let parsed_ip: Option<std.sys.IpAddr> = try {
+        Option.Some(std.sys.IpAddr.parse(ep.host.clone())?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    let name = match parsed_ip {
+        .Some(ip) => match ip {
+            .V4(v4) => {
+                let o = v4.octets()
+                let u32be = ((o[0].to_u64() << 24) | (o[1].to_u64() << 16) | (o[2].to_u64() << 8) | o[3].to_u64()).to_u32()
+                tls.ServerName.Ip4 { addr: u32be }
+            },
+            .V6(v6) => {
+                let o = v6.octets()
+                let hi = (o[0].to_u64() << 56) | (o[1].to_u64() << 48) | (o[2].to_u64() << 40) | (o[3].to_u64() << 32) | (o[4].to_u64() << 24) | (o[5].to_u64() << 16) | (o[6].to_u64() << 8) | o[7].to_u64()
+                let lo = (o[8].to_u64() << 56) | (o[9].to_u64() << 48) | (o[10].to_u64() << 40) | (o[11].to_u64() << 32) | (o[12].to_u64() << 24) | (o[13].to_u64() << 16) | (o[14].to_u64() << 8) | o[15].to_u64()
+                tls.ServerName.Ip6 { hi: hi, lo: lo }
+            },
+        },
+        .None => tls.ServerName.Dns(ep.host.clone()),
+    }
     let cfg = tls.ClientConfig {
-        server_name: tls.ServerName.Dns(ep.host.clone()),
+        server_name: name,
         roots: roots,
         alpn: alpn,
         sig_schemes: Vec.new(),

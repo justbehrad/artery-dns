@@ -108,7 +108,7 @@ fn exchange(udp: std.os.Fd, addr: std.sys.SocketAddr, query: [u8], timeout_ms: u
             .Some(di) => {
                 if di.len > 0 {
                     mut_ok = true
-                    mut_rtt = (std.time.wall_ns().to_u64() - t0) / 1_000_000
+                    mut_rtt = artery.sess.ns_since(std.time.wall_ns().to_u64(), t0) / 1_000_000
                     for b in buf.view_of() {
                         got.push(b)
                     }
@@ -246,7 +246,7 @@ pub fn run_with_save(move domain: str, psk_b64: str, resolvers: Vec<str>, timeou
             continue ()
         }
         let addr = std.sys.SocketAddr.from_ip(pair.0, pair.1)
-        let res: ScanResult = probe_one(udp, addr, show_addr(pair.0, pair.1), domain.clone(), psk.view_of(), key_id, tmo)
+        let res: ScanResult = probe_one(udp, addr, show_addr(pair.0, pair.1), domain, psk.view_of(), key_id, tmo)
         results.push(res)
     }
     std.sys.Net.close_quiet(move udp)

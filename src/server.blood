@@ -714,7 +714,7 @@ fn qps_allow(mut sv: Server, peer: std.sys.SocketAddr, now: u64) -> bool {
     let key = addr_key(peer)
     let got = sv.qps.get(key) ?? QpsBucket { tokens: rate, last_ns: now }
     let mut_b = got
-    let elapsed_ms = (now - mut_b.last_ns) / 1_000_000
+    let elapsed_ms = artery.sess.ns_since(now, mut_b.last_ns) / 1_000_000
     let refill = elapsed_ms * rate / 1000
     let grown = mut_b.tokens + refill
     mut_b.tokens = if grown > rate { rate } else { grown }
@@ -1159,7 +1159,7 @@ fn evict_oldest(mut sv: Server) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll
     // Read the victim's label through a linear view: sessions hold upstream
     // fds, so they must never be get()-copied out of the vec.
     let victim_label = items[mut_oldest].label.clone()
-    if victim_label.len() > 0 {
+    if victim_label.len() > 0 && artery.log.enabled("info", sv.cfg.log_level) {
         artery.log.info("max_sessions reached: evicting session ${victim_label}")
         sess_drop(mut sv, victim_label)
     }
@@ -1744,7 +1744,7 @@ fn gc_sessions(mut sv: Server) needs { std.sys.Net, std.sys.Clock, std.sys.Poll 
             .Some(v) => v,
             .None => continue (),
         }
-        let idle = now - s.last_ns > SESSION_IDLE_MS * 1_000_000
+        let idle = artery.sess.ns_since(now, s.last_ns) > SESSION_IDLE_MS * 1_000_000
         if idle {
             // Put back then drop through the index-aware path so up_idx stays
             // consistent.
@@ -1769,7 +1769,7 @@ fn gc_sessions(mut sv: Server) needs { std.sys.Net, std.sys.Clock, std.sys.Poll 
         }
         match removed {
             .Some(c) => {
-                if now - c.last_ns > TCP_IDLE_MS * 1_000_000 {
+                if artery.sess.ns_since(now, c.last_ns) > TCP_IDLE_MS * 1_000_000 {
                     let raw = c.raw
                     std.sys.Net.close_quiet(move c.fd)
                     drop_poll(mut sv, raw)

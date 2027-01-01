@@ -111,21 +111,30 @@ priv fn doh_exchange(roots: tls.TrustStore, q: std.bytes.Bytes, now: std.time.Ti
         sig_schemes: Vec.new(),
         groups: Vec.new(),
     }
-    let hs = tls.io.Handshake.client(cfg, fd, seed, now, now_ms, 10000)?
-    let driven = tls.io.Handshake.drive(hs, now_ms)?
-    let stream = match driven {
-        .Open(s) => s,
-        .Waiting(h2) => {
-            tls.io.Handshake.close(h2)
-            std.sys.Stdio.eprintln("DoH FAIL: handshake still waiting after first drive")
+    let mut_hs = tls.io.Handshake.client(cfg, fd, seed, now, now_ms, 10000)?
+    // Non-blocking fd: drive the handshake until it opens or hits the
+    // 10 s deadline tls.io enforces internally.
+    let mut_stream = loop (round: u64 = 0) {
+        let driven = tls.io.Handshake.drive(mut_hs, std.time.wall_ns().to_u64() / 1_000_000)?
+        match driven {
+            .Open(s) => break s,
+            .Waiting(h2) => {
+                mut_hs = h2
+                std.time.sleep(std.time.millis(5))
+            },
+        }
+        if round > 2000 {
+            tls.io.Handshake.close(move mut_hs)
+            std.sys.Stdio.eprintln("DoH FAIL: handshake still waiting after 2000 drives")
             return 2
-        },
+        }
+        continue(round + 1)
     }
     let req = std.bytes.Bytes.with_capacity(160)
     req.push_str("GET /dns-query?dns=")
     req.push_str(b64url(q.view_of()))
     req.push_str(" HTTP/1.1\r\nHost: cloudflare-dns.com\r\nAccept: application/dns-message\r\nConnection: close\r\n\r\n")
-    let wr = tls.io.Stream.write(stream, req.view_of())
+    let wr = tls.io.Stream.write(mut_stream, req.view_of())
     let mut_stream = wr.0
     let body = std.bytes.Bytes.new()
     loop (round: u64 = 0) {
@@ -137,17 +146,19 @@ priv fn doh_exchange(roots: tls.TrustStore, q: std.bytes.Bytes, now: std.time.Ti
             return 2
         }
         if rd.1 is tls.io.Flow.Blocked {
-            if round > 20000 {
+            if round > 3000 {
                 tls.io.Stream.close(move mut_stream)
                 std.sys.Stdio.eprintln("DoH FAIL: no reply within budget")
                 return 2
             }
+            std.time.sleep(std.time.millis(2))
             continue(round + 1)
         }
         if tls.io.Stream.peer_closed(mut_stream) {
             break ()
         }
-        continue(round + 1)
+        std.time.sleep(std.time.millis(2))
+            continue(round + 1)
     }
     tls.io.Stream.close(move mut_stream)
     let view = body.view_of()
@@ -202,26 +213,33 @@ priv fn dot_exchange(roots: tls.TrustStore, q: std.bytes.Bytes, now: std.time.Ti
     let fd = std.sys.Net.connect(addr, Option.None)?
     std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => () }
     let cfg = tls.ClientConfig {
-        server_name: tls.ServerName.Dns("1.1.1.1"),
+        server_name: tls.ServerName.Ip4 { addr: 16843009 }, // 1.1.1.1, matched via iPAddress SAN
         roots: roots.clone(),
         alpn: Vec.new(),
         sig_schemes: Vec.new(),
         groups: Vec.new(),
     }
-    let hs = tls.io.Handshake.client(cfg, fd, seed, now, now_ms, 10000)?
-    let driven = tls.io.Handshake.drive(hs, now_ms)?
-    let stream = match driven {
-        .Open(s) => s,
-        .Waiting(h2) => {
-            tls.io.Handshake.close(h2)
-            std.sys.Stdio.eprintln("DoT FAIL: handshake still waiting after first drive")
+    let mut_hs = tls.io.Handshake.client(cfg, fd, seed, now, now_ms, 10000)?
+    let mut_stream = loop (round: u64 = 0) {
+        let driven = tls.io.Handshake.drive(mut_hs, std.time.wall_ns().to_u64() / 1_000_000)?
+        match driven {
+            .Open(s) => break s,
+            .Waiting(h2) => {
+                mut_hs = h2
+                std.time.sleep(std.time.millis(5))
+            },
+        }
+        if round > 2000 {
+            tls.io.Handshake.close(move mut_hs)
+            std.sys.Stdio.eprintln("DoT FAIL: handshake still waiting after 2000 drives")
             return 2
-        },
+        }
+        continue(round + 1)
     }
     let framed = std.bytes.Bytes.with_capacity(2 + q.len())
     framed.push_u16_be(q.len().to_u16())
     framed.push_bytes(q.view_of())
-    let wr = tls.io.Stream.write(stream, framed.view_of())
+    let wr = tls.io.Stream.write(mut_stream, framed.view_of())
     let mut_stream = wr.0
     let inbox = std.bytes.Bytes.new()
     loop (round: u64 = 0) {
@@ -233,11 +251,12 @@ priv fn dot_exchange(roots: tls.TrustStore, q: std.bytes.Bytes, now: std.time.Ti
             return 2
         }
         if rd.1 is tls.io.Flow.Blocked {
-            if round > 20000 {
+            if round > 3000 {
                 tls.io.Stream.close(move mut_stream)
                 std.sys.Stdio.eprintln("DoT FAIL: no framed reply within budget")
                 return 2
             }
+            std.time.sleep(std.time.millis(2))
         }
         let view = inbox.view_of()
         if view.len() >= 2 {

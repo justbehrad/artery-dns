@@ -195,6 +195,9 @@ pub struct Client {
     // INDEX with resolver_addrs/transports; tls_conns holds the live TLS
     // exchanges; tls_roots is the OS trust store loaded once at startup
     // (.None when no TLS resolver is configured).
+    // A1 pacing: earliest instant the next NEW data packet may leave
+    // (srtt/cwnd spread); retransmissions bypass pacing (they are overdue).
+    pub next_send_ns: u64
     pub tls_slots: Vec<artery.dotransport.TlsSlot>
     pub tls_conns: Vec<artery.dotransport.TlsDnsConn>
     pub tls_roots: Option<tls.TrustStore>
@@ -223,7 +226,9 @@ pub fn transmit(mut cl: Client, d: artery.wire.Datagram) needs { std.sys.Net, st
     let payload_b32 = artery.b32.encode(framed.view_of())
     let name = std.bytes.Bytes.new()
     artery.dnsmsg.push_qname(mut name, cl.cid_label, payload_b32, cl.cfg.domain, 253)
-    let q = artery.dnsmsg.build_query(cl.qid, name.view_of(), cl.cfg.edns_size)
+    // A5: RFC 8467-style EDNS0 padding option when configured (stealth).
+    let pad = if cl.cfg.edns_pad { 468 } else { 0 }
+    let q = artery.dnsmsg.build_query_padded(cl.qid, name.view_of(), cl.cfg.edns_size, pad)
     cl.qid = if cl.qid == 65535 { 1 } else { cl.qid + 1 }
     let targets = artery.balancer.pick(cl.bal, now_ns())
     let now = now_ns()
@@ -259,6 +264,45 @@ pub fn transmit(mut cl: Client, d: artery.wire.Datagram) needs { std.sys.Net, st
     }
     if cl.bal.mode == artery.balancer.MODE_ROUNDROBIN {
         artery.balancer.advance_rr(mut cl.bal)
+    }
+}
+
+/// Transmits a datagram to the single fastest healthy resolver (A6). Used for
+/// retransmissions: the original resolver already had its chance.
+pub fn transmit_fastest(mut cl: Client, d: artery.wire.Datagram) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
+    let body = artery.wire.encode(d)
+    let blob = artery.cryptoutil.seal_up(cl.keys, cl.cid, d.seq, body.view_of())
+    let framed = std.bytes.Bytes.with_capacity(5 + blob.len())
+    framed.push_byte(cl.key_id)
+    framed.push_u32_be(d.seq)
+    framed.push_bytes(blob.view_of())
+    let payload_b32 = artery.b32.encode(framed.view_of())
+    let name = std.bytes.Bytes.new()
+    artery.dnsmsg.push_qname(mut name, cl.cid_label, payload_b32, cl.cfg.domain, 253)
+    let q = artery.dnsmsg.build_query(cl.qid, name.view_of(), cl.cfg.edns_size)
+    cl.qid = if cl.qid == 65535 { 1 } else { cl.qid + 1 }
+    let now = now_ns()
+    let target = artery.balancer.pick_fastest(cl.bal, now)
+    cl.stats.queries_sent = cl.stats.queries_sent + 1
+    cl.stats.bytes_up = cl.stats.bytes_up + blob.len()
+    artery.balancer.on_send(mut cl.bal, target)
+    let stamps = cl.sent_stamps.remove(target) ?? Vec.new()
+    let mut_stamps = stamps
+    mut_stamps.push(now)
+    cl.sent_stamps.insert(target, mut_stamps)
+    let trans_got = cl.transports.get(target) ?? artery.dnstransport.new_transport(false)
+    if trans_got.prefer_tcp {
+        tcp_send(mut cl, target, q.view_of())
+    } else {
+        let addr = resolver_addr_of(cl.resolver_addrs, target)
+        let sent: Option<u64> = try {
+            Option.Some(std.sys.Net.send_to(cl.udp, addr, q.view_of())?)
+        } catch {
+            std.sys.IoError { .. } => Option.Some(0)
+        }
+        if (sent ?? 0) == 0 {
+            artery.balancer.on_timeout(mut cl.bal, target, now_ns())
+        }
     }
 }
 
@@ -358,16 +402,14 @@ pub fn pump(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, st
             if p.kind == artery.wire.KIND_DATA {
                 cl.stats.retransmits = cl.stats.retransmits + 1
             }
-            transmit(mut cl, artery.sess.encode_packet(p))
+            // A6: overdue packets go to the FASTEST healthy resolver, not
+            // whoever happens to hold the round-robin cursor.
+            transmit_fastest(mut cl, artery.sess.encode_packet(p))
         }
     }
     if cl.established {
         let ids = stream_ids(cl)
         for sid in ids.view_of() {
-            let dbg_buf = match cl.streams.lookup(sid) {
-                .Some(st) => st.buf.len(),
-                .None => 999999,
-            }
             let got = cl.streams.remove(sid)
             let st = match got {
                 .Some(v) => v,
@@ -375,10 +417,18 @@ pub fn pump(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, st
             }
             let mut_st = st
             loop {
+                // A1 pacing (BBR-lite): spread NEW data over the measured RTT
+                // (srtt/cwnd per packet) instead of bursting the window in one
+                // tick. Retransmissions below bypass this gate — they are
+                // already overdue. Toggle off with pacing=false.
+                if cl.cfg.pacing && now < cl.next_send_ns {
+                    break ()
+                }
                 let made = artery.sess.next_data_packet(mut cl.send, mut mut_st, cl.mtu, now)
                 if made is .Some(d) {
                     let packed = artery.sess.maybe_compress(move d, cl.cfg.compress)
                     let padded = if cl.cfg.pad_pow2 { artery.sess.maybe_pad(move packed, cl.mtu) } else { packed }
+                    cl.next_send_ns = now + artery.sess.pacing_gap_ns(cl.send.srtt_ms, artery.sess.cwnd_of(cl.send))
                     transmit(mut cl, padded)
                 } else {
                     break ()
@@ -632,7 +682,7 @@ pub fn watchdog(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock
         return ()
     }
     cl.last_watchdog_ns = now
-    let silence = now - cl.last_reply_ns
+    let silence = artery.sess.ns_since(now, cl.last_reply_ns)
     let limit = jittered(cl.cfg.timeout_ms) * 1_000_000
     if cl.established {
         if silence > limit {
@@ -659,7 +709,7 @@ pub fn watchdog(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock
                 cl.silent_rounds = 0
             }
         }
-    } else if silence > limit && now - cl.hello_sent_ns > limit {
+    } else if silence > limit && artery.sess.ns_since(now, cl.hello_sent_ns) > limit {
         send_hello(mut cl)
         cl.last_reply_ns = now
     }
@@ -690,7 +740,7 @@ pub fn maybe_scan(mut cl: Client) needs { std.sys.Net, std.sys.Clock, std.sys.Ra
     let mut_keep = Vec.new<ProbePending>()
     for i in 0..cl.probes.len() {
         let p = cl.probes.get(i) ?? probe_dead()
-        if now - p.sent_ns > 3_000_000_000 {
+        if artery.sess.ns_since(now, p.sent_ns) > 3_000_000_000 {
             artery.balancer.on_probe_fail(mut cl.bal, p.idx)
         } else {
             mut_keep.push(p)
@@ -757,7 +807,7 @@ pub fn stats_line(cl: Client) -> str {
 /// carriage-return-rewritten status line.
 pub fn hud_line(cl: Client) -> str needs { std.sys.Clock } {
     let now = now_ns()
-    let uptime_s = (now - cl.started_ns) / 1_000_000_000
+    let uptime_s = artery.sess.ns_since(now, cl.started_ns) / 1_000_000_000
     let s = ""
     let mut_s = s
     mut_s.push("artery | est=${cl.established} cwnd=${artery.sess.cwnd_of(cl.send)} w=${cl.send.window} up=${cl.stats.bytes_up} down=${cl.stats.bytes_down} streams=${cl.stats.streams_opened} conns=${cl.conns.len()} up_s=${uptime_s} | ")
@@ -768,7 +818,7 @@ pub fn hud_line(cl: Client) -> str needs { std.sys.Clock } {
 /// Multi-line one-shot status (for `--status` printers and logs).
 pub fn status_text(cl: Client) -> str needs { std.sys.Clock } {
     let now = now_ns()
-    let uptime_s = (now - cl.started_ns) / 1_000_000_000
+    let uptime_s = artery.sess.ns_since(now, cl.started_ns) / 1_000_000_000
     let s = ""
     let mut_s = s
     mut_s.push("established: ${cl.established}\n")
@@ -924,7 +974,44 @@ fn start_client(
 ) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.os.Libc, tls.Tls } {
     let mirror_k = cfg.mirror_k
     let bal0 = artery.balancer.new(addrs, mode, mirror_k)
-    let bal = artery.balancer.with_window(move bal0, cfg.window)
+    let mut_bal = bal0
+    // A2: seed balancer health from a previous scan (history_file): measured
+    // RTT becomes the selection baseline, and resolvers whose tunnel probe
+    // failed start demoted (whitelist/redirect signature).
+    if cfg.history_file.len() > 0 {
+        let hist = artery.scan.load_history(cfg.history_file.clone())
+        if hist is .None {
+            artery.log.warn("history_file unreadable: ${cfg.history_file} (continuing without seeded health)")
+        }
+        if hist is .Some(rows) {
+            let mut_seeded: u64 = 0
+            for i in 0..mut_bal.resolvers.len() {
+                let row_got = mut_bal.resolvers.get(i) ?? bal_dead_row()
+                let row_key = entry_addr_text(row_got.addr.clone())
+                for r in rows.view_of() {
+                    if r.addr == row_key {
+                        // Rebuild the row as an owned value (no borrow escapes).
+                        let mut_row = artery.balancer.ResolverHealth { addr: row_got.addr.clone(), rtt_ms: row_got.rtt_ms, sent: row_got.sent, replies: row_got.replies, strikes: row_got.strikes, cooldown_until_ns: row_got.cooldown_until_ns, last_reply_ns: row_got.last_reply_ns, outstanding: row_got.outstanding, throttle_until_ns: row_got.throttle_until_ns, bad_rcodes: row_got.bad_rcodes, probe_streak: row_got.probe_streak, bytes_reply: row_got.bytes_reply }
+                        if r.rtt_ms > 0 {
+                            mut_row.rtt_ms = r.rtt_ms
+                        }
+                        if !r.tunnel_ok && r.reachable {
+                            mut_row.probe_streak = 3
+                        }
+                        if !r.reachable {
+                            mut_row.strikes = 1
+                        }
+                        mut_bal.resolvers.set(i, mut_row) catch { std.NotFound {} => () }
+                        mut_seeded = mut_seeded + 1
+                    }
+                }
+            }
+            if mut_seeded > 0 {
+                artery.log.info("seeded ${mut_seeded} resolvers from ${cfg.history_file}")
+            }
+        }
+    }
+    let bal = artery.balancer.with_window(move mut_bal, cfg.window)
     let hud_flag = cfg.hud
     // Optional HTTP proxy listener (CONNECT + PAC), bound before cfg moves.
     let http_fd = if cfg.http_listen.len() > 0 {
@@ -1014,6 +1101,7 @@ fn start_client(
         last_sample_ns: now_ns(),
         keepalive_ticks: 0,
         direct_waits: Vec.new(),
+        next_send_ns: 0,
         tls_slots: tls_slots,
         tls_conns: Vec.new(),
         tls_roots: match trust.len() > 0 {
@@ -1087,6 +1175,7 @@ fn start_client(
         last_sample_ns: _lsn,
         keepalive_ticks: _kt,
         direct_waits: dwaits,
+        next_send_ns: _nsn,
         tls_slots: _slots,
         tls_conns: tls_conns,
         tls_roots: _roots,
@@ -1230,7 +1319,7 @@ fn serve(mut cl: Client, verbose: bool, hud: bool) -> u8 needs { std.sys.Net, st
         watchdog(mut cl)
         maybe_scan(mut cl)
         let now = now_ns()
-        if verbose && now >= cl.last_stats_ns + 10_000_000_000 {
+        if verbose && artery.log.enabled("info", cl.cfg.log_level) && now >= cl.last_stats_ns + 10_000_000_000 {
             cl.last_stats_ns = now
             let line = stats_line(cl)
             artery.log.info("client ${line} | ${artery.balancer.summary(cl.bal, now)}")
@@ -1360,8 +1449,9 @@ pub fn handle_dns_reply(mut cl: Client, buf: [u8], from_idx: Option<u64>) needs 
         if mut_stamps.len() > 0 {
             let t0 = mut_stamps.get(0) ?? 0
             mut_stamps = mut_stamps.slice(1, mut_stamps.len())
-            let rtt_ms = (now - t0) / 1_000_000
+            let rtt_ms = artery.sess.ns_since(now, t0) / 1_000_000
             artery.balancer.on_reply(mut cl.bal, ix, rtt_ms, now)
+            artery.balancer.on_reply_bytes(mut cl.bal, ix, buf.len())
         } else {
             artery.balancer.on_reply(mut cl.bal, ix, 0, now)
         }
@@ -1529,6 +1619,35 @@ fn open_candidate(keys: artery.cryptoutil.SessionKeys, cid: [u8; 5], txt: [u8]) 
             }
         },
         .None => .None,
+    }
+}
+
+/// Canonical "ip:port" text for a resolver ENTRY as configured ("1.1.1.1",
+/// "tcp://9.9.9.9:5353", "udp://8.8.8.8"), matching the scanner's addr format
+/// so history files seed the right rows. Unparseable entries return "".
+pub fn entry_addr_text(entry: str) -> str {
+    let mut_rest = entry.clone()
+    if mut_rest.starts_with("udp://") || mut_rest.starts_with("tcp://") {
+        mut_rest = mut_rest[6..mut_rest.len()].clone()
+    }
+    let pair = artery.config.parse_host_port(mut_rest, 53)
+    match pair {
+        .Some((ip, port)) => addr_text(ip, port),
+        .None => "",
+    }
+}
+
+fn addr_text(ip: std.sys.IpAddr, port: u16) -> str {
+    match ip {
+        .V4(v4) => {
+            let o = v4.octets()
+            "${o[0]}.${o[1]}.${o[2]}.${o[3]}:${port}"
+        },
+        .V6(v6) => {
+            let o = v6.octets()
+            let h = std.enc.hex_str(o.to_vec())
+            "[v6 ${h}]:${port}"
+        },
     }
 }
 

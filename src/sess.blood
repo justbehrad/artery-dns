@@ -226,6 +226,18 @@ pub fn seq_is_newer(a: u32, b: u32) -> bool {
     seq_lt(b, a)
 }
 
+/// Saturating elapsed-time helper: `now - then` clamped at 0. Wall clocks can
+/// step BACKWARDS (NTP corrections, VM pauses) — a plain u64 subtraction would
+/// TRAP and kill a long-running tunnel, so every elapsed-time computation in
+/// the client/server goes through this.
+pub fn ns_since(now: u64, then: u64) -> u64 {
+    if now >= then {
+        now - then
+    } else {
+        0
+    }
+}
+
 pub fn seq_inc(x: u32) -> u32 {
     ((x.to_u64() + 1) % 4294967296).to_u32()
 }
@@ -1290,6 +1302,12 @@ test "stream id reincarnation after delivered EOF resets reassembly" {
     let dup = artery.wire.Datagram { kind: artery.wire.KIND_DATA, seq: 4u32, stream: 3u16, offset: 0u32, flags: 0, payload: [1u8].to_vec() }
     let o4 = recv_datagram(mut rs2, dup)
     assert o4.deliveries.len() == 0
+}
+
+test "ns_since saturates on clock steps" {
+    assert ns_since(100, 40) == 60
+    assert ns_since(40, 100) == 0
+    assert ns_since(5, 5) == 0
 }
 
 test "stream ids are monotonic and never reused in a session" {
