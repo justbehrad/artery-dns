@@ -94,8 +94,15 @@ blood build -o artery
 باینری‌های Release به‌همراه SHA256SUMS در بخش Releases گیت‌هاب قرار می‌گیرند
 (دیگر هیچ باینری داخل مخزن ذخیره نمی‌شود).
 
-برای VPS، اسکریپت `scripts/install-server.sh` مراحل ۱ تا ۳ را خودکار می‌کند و
- Dockerfile هم در مخزن هست (`docker compose up -d`).
+برای VPS، اسکریپت `scripts/install-server.sh` مراحل ۱ تا ۳ را خودکار می‌کند
+(تأیید شکست-بستهٔ چک‌سام، اجرای مجدد بی‌خطر، `--unattended`/`--version`/
+`--dry-run` — قرارداد کامل در [docs/DEPLOY.fa.md](docs/DEPLOY.fa.md))؛
+Dockerfile هم در مخزن هست (`docker compose up -d`). دستور‌العمل‌های زیرساخت
+رایگان (دامنه، VPS، مانیتورینگ): [docs/FREE-INFRA.md](docs/FREE-INFRA.md). نمی‌خواهید فایل‌های
+تنظیمات را دستی بسازید؟ `artery setup` چند پرسش می‌پرسد (یا با `--yes` از
+پرچم‌ها می‌گیرد)، فایل‌های `server.json` و `client.json` را می‌نویسد و رکوردهای
+DNS، واحد systemd و گام‌های بعدی را چاپ می‌کند. همهٔ پیام‌های خط فرمان دو زبانه‌اند:
+با `--lang fa` (یا `"lang": "fa"` در client.json) فارسی می‌شوند.
 
 ### ۱. ساخت کلید مشترک (یک راز برای همه‌چیز)
 
@@ -161,13 +168,35 @@ HTTP / فایل PAC اگر `http_listen` را روشن کرده‌اید). `--hu
 رزولورها را نشان می‌دهد. برای اندروید با هر برنامه VPN پشتیبان SOCKS جفت
 کنید (در docs/DEPLOY.fa.md دقیق‌تر نوشته شده).
 
+### شروع سریع اندروید (Termux)
+
+```sh
+# داخل Termux (نسخهٔ F-Droid)، پس از pkg update && pkg upgrade:
+sh scripts/install-termux.sh          # وابستگی‌ها + تول‌چین + ساخت + تست
+cd ~/artery-dns && ./artery client --config client.json --hud
+```
+
+برنامه‌های اندروید را به لیسنرهای محلی وصل کنید: SOCKS5 روی `127.0.0.1:1080`
+(SocksDroid / Every Proxy / ورودی SOCKS در v2rayNG) یا پراکسی HTTP روی
+`127.0.0.1:8080`. Termux را در تنظیمات باتری روی **Unrestricted** بگذارید و از
+`termux-wake-lock` استفاده کنید. شرح کامل: [docs/DEPLOY.fa.md](docs/DEPLOY.fa.md)؛
+راهنمای گام‌به‌گام فارسی: [docs/GUIDE-FA.md](docs/GUIDE-FA.md).
+
 ### اشتراک‌گذاری با دوستان
 
 ```sh
 ./artery share --config client.json     # خروجی: artery://<base64url>
+./artery share --config client.json --qr  # لینک + مراحل ساخت QR محلی
 # دوست شما اجرا می‌کند:
-./artery import --link artery://... --out client.json
+./artery import --link artery://... --out client.json   # با --out - روی stdout
 ```
+
+**هرگز** لینک `artery://` را در سایت‌های سازندهٔ QR یا هر وب‌سایتی وارد نکنید —
+لینک حاوی PSK است و سایت، کلید تونل‌تان را می‌بیند. `--qr` راه درست را چاپ
+می‌کند: ساخت محلی با ابزار آفلاین، مثل
+`qrencode -t ANSIUTF8 "$(artery share --config client.json)"`. آرتری عمداً
+کدساز QR ندارد: یک کدساز دست‌سازِ راستی‌آزمایی‌نشده می‌تواند در قطعی اینترنت،
+تنظیماتِ اسکن‌شده را بی‌صدا خراب کند.
 
 ## تنظیمات
 
@@ -192,6 +221,7 @@ HTTP / فایل PAC اگر `http_listen` را روشن کرده‌اید). `--hu
 | `allow_targets` / `blocked_targets` | خالی | فیلتر مقصد سرور (پسوند دامنه) |
 | `scan_interval_ms` | `0` | اسکن مجدد پس‌زمینه‌ای استخر رزولور |
 | `socks_user` / `socks_pass` | خالی | احراز هویت اختیاری SOCKS5 |
+| `lang` | `en` | زبان پیام‌های خط فرمان: `en` / `fa` (فارسی) |
 | `log_level` / `hud` | `info` / `false` | quiet/error/info/debug / خط وضعیت زنده |
 
 ## چطور زنده می‌ماند (یادداشت‌های طراحی)
@@ -219,7 +249,7 @@ HTTP / فایل PAC اگر `http_listen` را روشن کرده‌اید). `--hu
 ## چیدمان مخزن
 
 ```
-main.blood            رابط خط فرمان: keygen / server / client / scan / check / share / import / update
+main.blood            رابط خط فرمان: keygen / setup / server / client / scan / check / share / import / update
 src/b32.blood         base32 و کمکی‌های label دی‌ان‌اس
 src/dnsmsg.blood      کدک سیمی DNS (TXT + EDNS0، اشاره‌گرها، TC، بودجه دقیق)
 src/wire.blood        فرمت بسته‌های تونل (نسخه ۲)
@@ -233,6 +263,8 @@ src/client.blood      حلقه رویداد کلاینت (پراکسی‌ها + 
 src/server.blood      حلقه رویداد سرور (UDP+TCP :53، سشن‌ها، upstream)
 src/scan.blood        اسکنر رزولور (plain / e2e / جست‌وجوی دودویی MTU)
 src/config.blood      ساختار تنظیمات، ریاضی بودجه دقیق، اعتبارسنجی، لینک اشتراک
+src/setup.blood       ویزارد `artery setup` (سازندهٔ برنامهٔ خلص + پوستهٔ نازک)
+src/i18n.blood        جدول رشته‌های en/fa خط فرمان (`--lang`)
 src/log.blood         کمکی‌های لاگ سطح‌بندی‌شده
 ```
 

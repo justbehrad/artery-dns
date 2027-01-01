@@ -1,0 +1,299 @@
+/// i18n: the English/Persian string table for the artery CLI surface.
+///
+/// Persian users are a first-class audience, so every CLI message that lives
+/// in main.blood resolves through `t(lang, key)`: `lang` is "en" or "fa"
+/// (normalized — anything unknown falls back to "en"), `key` is a plain `str`
+/// constant. A key that is missing from a table returns the English string in
+/// `fa` mode and the key itself in `en` mode — never an empty string.
+///
+/// Dynamic values travel as `{placeholder}` tokens inside the table strings;
+/// call sites substitute with `.replace("{name}", value)`. No formatting
+/// logic lives here on purpose: the table stays boring and greppable.
+namespace artery.i18n
+
+/// Language tags accepted by `normalize_lang` beyond the canonical "en"/"fa".
+pub const LANG_EN: str = "en"
+pub const LANG_FA: str = "fa"
+
+/// Normalizes a user-supplied language tag. "fa", "fa-IR", "fa_IR", "fas",
+/// "farsi" and "persian" all mean Persian; everything else (including empty
+/// and unknown tags) means English.
+pub fn normalize_lang(tag: str) -> str {
+    let s = std.text.ascii_lower_str(tag.trim())
+    if s == "fa" {
+        return LANG_FA
+    }
+    if s == "fa-ir" {
+        return LANG_FA
+    }
+    if s == "fa_ir" {
+        return LANG_FA
+    }
+    if s == "fas" {
+        return LANG_FA
+    }
+    if s == "farsi" {
+        return LANG_FA
+    }
+    if s == "persian" {
+        return LANG_FA
+    }
+    LANG_EN
+}
+
+/// Resolves `key` for `lang`. Unknown languages are normalized to English;
+/// unknown keys return the key itself (visible, never silently empty).
+pub fn t(lang: str, key: str) -> str {
+    if normalize_lang(lang) == LANG_FA {
+        return fa_str(key)
+    }
+    en_str(key)
+}
+
+fn en_str(key: str) -> str {
+    match key {
+        "usage.header" => "artery {version} — multi-resolver DNS tunnel (protocol v2, Blood)",
+        "usage.body" => std.text.join(
+            [
+                "usage:",
+                "  artery keygen                          generate a PSK (+ key_id)",
+                "  artery setup                           interactive wizard: writes server.json + client.json",
+                "  artery server --config server.json     run the endpoint",
+                "  artery client --config client.json     run the local proxy",
+                "  artery scan --domain D --psk K --resolvers r.txt [--csv] [--save FILE]",
+                "  artery check --domain D --psk K --resolvers r.txt [--timeout MS]",
+                "  artery share --config client.json      print an artery:// link (--qr for local QR steps)",
+                "  artery import --link artery://.. --out client.json",
+                "  artery update                          check for a newer release",
+                "client flags: --preset stealth|balanced|fast --profile NAME --hud --lang en|fa",
+                "              --socks A --http A --mode M --resolvers r --query-payload N",
+                "config examples ship with the repo; see README.md / README.fa.md",
+            ].to_vec(),
+            "\n",
+        ),
+        "keygen.psk" => "psk: ",
+        "keygen.keyid_suffix" => " (derived automatically; informational)",
+        "keygen.advice" => "put this same psk into server.json and client.json; keep it secret",
+        "scan.need_args" => "scan needs --domain, --psk and --resolvers/--resolver-file",
+        "check.header" => "artery check: probing resolvers end-to-end (plain, tunnel, MTU)...",
+        "check.need_args" => "check needs --domain, --psk and --resolvers/--resolver-file",
+        "share.need_config" => "share needs --config client.json (or --domain/--psk/--resolvers)",
+        "share.hint" => "send this link to your user; they run: artery import --link <link> --out client.json",
+        "share.qr.header" => "QR code: build it LOCALLY — never paste this link into a web QR generator",
+        "share.qr.howto" => "offline way (with qrencode installed):\n  qrencode -t ANSIUTF8 \"{link}\"\nany offline QR tool that takes plain text works too.",
+        "share.qr.warning" => "WARNING: this link carries your PSK (the tunnel secret). A website that renders it as QR sees the secret too.",
+        "import.need_link" => "import needs --link artery://...",
+        "import.bad_link" => "bad share link (expected artery://<base64url>)",
+        "import.wrote" => "wrote {path}",
+        "import.wrote_stdout" => "client config printed to stdout (--out -)",
+        "import.next_scan" => "next: 1) artery scan --domain {domain} --psk <psk> --resolvers your-resolvers.txt",
+        "import.next_client" => "      2) artery client --config {path}",
+        "update.current" => "current: artery {version}",
+        "update.check_failed" => "update check failed (offline? curl missing?)",
+        "update.github_error" => "update check failed (GitHub returned an error)",
+        "update.parse_error" => "could not parse the GitHub response (rate limit?)",
+        "update.latest" => "you are on the latest release ({tag})",
+        "update.newer" => "latest release: {tag} — download from:",
+        "update.verify_sums" => "verify the SHA256SUMS entry before replacing your binary",
+        "save.hint" => "--save is accepted; resolver-history writing lands with the transport-core merge",
+        "setup.welcome" => "artery setup — answer a few questions; artery writes server.json + client.json and prints the DNS records to create",
+        "setup.prompt_domain" => "1) tunnel domain (e.g. t.yourdomain.com): ",
+        "setup.prompt_ip" => "2) server IP (the public IP of your VPS): ",
+        "setup.prompt_psk" => "3) PSK — press Enter to generate a fresh one: ",
+        "setup.prompt_resolvers" => "4) resolvers — comma-separated list, or path of a text file (one per line): ",
+        "setup.need_flag" => "missing required flag: {flag} (unattended mode needs --domain, --server-ip and --resolvers)",
+        "setup.eof" => "input ended (EOF) before all questions were answered — re-run with --domain/--server-ip/--psk/--resolvers",
+        "setup.no_resolvers" => "no resolvers given — a comma-separated list or a resolver file is required",
+        "setup.err.bad_domain" => "not a valid tunnel domain: {value} (lowercase letters, digits, dots and dashes only)",
+        "setup.err.bad_ip" => "not a valid IP address: {value}",
+        "setup.err.bad_psk" => "psk must be base64 of exactly 32 bytes (the output of artery keygen)",
+        "setup.err.bad_resolver" => "bad resolver entry: {value} (use ip, ip:port, udp://, tcp://, tls:// or https://)",
+        "setup.err.domain_budget_zero" => "uplink budget for {value} is 0 — the domain is too long for DNS queries; use a shorter tunnel subdomain",
+        "setup.wrote" => "wrote {path}",
+        _ => key,
+    }
+}
+
+fn fa_str(key: str) -> str {
+    match key {
+        "usage.header" => "آرتری {version} — تونل DNS چند-ریزالور (پروتکل v2، زبان Blood)",
+        "usage.body" => std.text.join(
+            [
+                "راهنما:",
+                "  artery keygen                          ساخت یک PSK (به‌همراه key_id)",
+                "  artery setup                           ویزارد گام‌به‌گام: ساخت server.json و client.json",
+                "  artery server --config server.json     اجرای endpoint روی سرور",
+                "  artery client --config client.json     اجرای پراکسی محلی",
+                "  artery scan --domain D --psk K --resolvers r.txt [--csv] [--save FILE]",
+                "  artery check --domain D --psk K --resolvers r.txt [--timeout MS]",
+                "  artery share --config client.json      چاپ لینک artery:// (با --qr: مراحل ساخت QR)",
+                "  artery import --link artery://.. --out client.json",
+                "  artery update                          بررسی نسخهٔ جدیدتر",
+                "پرچم‌های کلاینت: --preset stealth|balanced|fast --profile NAME --hud --lang en|fa",
+                "                --socks A --http A --mode M --resolvers r --query-payload N",
+                "نمونهٔ تنظیمات در مخزن هست؛ README.md و README.fa.md را ببینید",
+            ].to_vec(),
+            "\n",
+        ),
+        "keygen.psk" => "کلید (psk): ",
+        "keygen.keyid_suffix" => " (به‌طور خودکار مشتق می‌شود؛ فقط جهت اطلاع است)",
+        "keygen.advice" => "همین psk را در server.json و client.json بگذارید و مخفی نگهش دارید",
+        "scan.need_args" => "scan به --domain و --psk و --resolvers/--resolver-file نیاز دارد",
+        "check.header" => "artery check: آزمون سر-تا-سر رزولورها (plain، tunnel، MTU)...",
+        "check.need_args" => "check به --domain و --psk و --resolvers/--resolver-file نیاز دارد",
+        "share.need_config" => "share به --config client.json نیاز دارد (یا --domain/--psk/--resolvers)",
+        "share.hint" => "این لینک را برای کاربر خود بفرستید؛ او اجرا می‌کند: artery import --link <link> --out client.json",
+        "share.qr.header" => "کد QR: آن را «محلی» بسازید — هرگز این لینک را در سایت‌های سازندهٔ QR آنلاین وارد نکنید",
+        "share.qr.howto" => "راه آفلاین (با qrencode نصب‌شده):\n  qrencode -t ANSIUTF8 \"{link}\"\nهر ابزار QR آفلاینی که متن ساده می‌پذیرد هم کار می‌کند.",
+        "share.qr.warning" => "هشدار: این لینک حاوی PSK شما (راز تونل) است. سایتی که آن را برایتان QR کند، همان راز را هم می‌بیند.",
+        "import.need_link" => "import به --link artery://... نیاز دارد",
+        "import.bad_link" => "لینک اشتراک نامعتبر است (شکل درست: artery://<base64url>)",
+        "import.wrote" => "در {path} نوشته شد",
+        "import.wrote_stdout" => "تنظیمات کلاینت روی stdout چاپ شد (--out -)",
+        "import.next_scan" => "گام بعدی: ۱) artery scan --domain {domain} --psk <psk> --resolvers your-resolvers.txt",
+        "import.next_client" => "         ۲) artery client --config {path}",
+        "update.current" => "نسخهٔ فعلی: artery {version}",
+        "update.check_failed" => "بررسی به‌روزرسانی ناموفق بود (آفلاین هستید؟ curl نصب نیست؟)",
+        "update.github_error" => "بررسی به‌روزرسانی ناموفق بود (گیت‌هاب خطا برگرداند)",
+        "update.parse_error" => "پاسخ گیت‌هاب قابل تحلیل نبود (محدودیت نرخ؟)",
+        "update.latest" => "روی آخرین نسخهٔ منتشرشده هستید ({tag})",
+        "update.newer" => "آخرین نسخه: {tag} — از این‌جا بگیرید:",
+        "update.verify_sums" => "پیش از جایگزینی باینری، مقدار SHA256SUMS را تأیید کنید",
+        "save.hint" => "--save پذیرفته شد؛ نوشتن تاریخچهٔ رزولورها با ادغام transport-core اضافه می‌شود",
+        "setup.welcome" => "ویزارد راه‌اندازی آرتری — به چند پرسش پاسخ دهید؛ آرتری فایل‌های server.json و client.json را می‌سازد و رکوردهای DNS را چاپ می‌کند",
+        "setup.prompt_domain" => "۱) دامنهٔ تونل (مثلاً t.yourdomain.com): ",
+        "setup.prompt_ip" => "۲) آی‌پی سرور (آی‌پی عمومی VPS شما): ",
+        "setup.prompt_psk" => "۳) کلید PSK — برای ساختن کلید تازه فقط Enter بزنید: ",
+        "setup.prompt_resolvers" => "۴) رزولورها — فهرست جدا با کاما، یا مسیر یک فایل متنی (هر خط یکی): ",
+        "setup.need_flag" => "پرچم ضروری داده نشده: {flag} (حالت بی‌پرسش به --domain و --server-ip و --resolvers نیاز دارد)",
+        "setup.eof" => "ورودی پیش از پاسخ به همهٔ پرسش‌ها تمام شد — دوباره با --domain/--server-ip/--psk/--resolvers اجرا کنید",
+        "setup.no_resolvers" => "هیچ رزولوری داده نشده — یک فهرست جدا با کاما یا یک فایل رزولور لازم است",
+        "setup.err.bad_domain" => "دامنهٔ تونل نامعتبر است: {value} (فقط حروف کوچک انگلیسی، رقم، نقطه و خط تیره مجاز است)",
+        "setup.err.bad_ip" => "آدرس آی‌پی نامعتبر است: {value}",
+        "setup.err.bad_psk" => "psk باید base64 دقیقاً ۳۲ بایت باشد (خروجی artery keygen)",
+        "setup.err.bad_resolver" => "ورودی رزولور نامعتبر است: {value} (شکل‌های مجاز: ip، ip:port، udp://، tcp://، tls:// و https://)",
+        "setup.err.domain_budget_zero" => "بودجهٔ آپلینک برای {value} صفر است — این دامنه برای کوئری‌های DNS بیش از حد بلند است؛ یک زیردامنهٔ کوتاه‌تر برگزینید",
+        "setup.wrote" => "در {path} نوشته شد",
+        _ => en_str(key),
+    }
+}
+
+test "every key resolves in both languages" {
+    // This list is the completeness contract: when a key is added to the
+    // tables, add it here too so both renders are proven non-empty.
+    let all_keys = [
+        "usage.header",
+        "usage.body",
+        "keygen.psk",
+        "keygen.keyid_suffix",
+        "keygen.advice",
+        "scan.need_args",
+        "check.header",
+        "check.need_args",
+        "share.need_config",
+        "share.hint",
+        "share.qr.header",
+        "share.qr.howto",
+        "share.qr.warning",
+        "import.need_link",
+        "import.bad_link",
+        "import.wrote",
+        "import.wrote_stdout",
+        "import.next_scan",
+        "import.next_client",
+        "update.current",
+        "update.check_failed",
+        "update.github_error",
+        "update.parse_error",
+        "update.latest",
+        "update.newer",
+        "update.verify_sums",
+        "save.hint",
+        "setup.welcome",
+        "setup.prompt_domain",
+        "setup.prompt_ip",
+        "setup.prompt_psk",
+        "setup.prompt_resolvers",
+        "setup.need_flag",
+        "setup.eof",
+        "setup.no_resolvers",
+        "setup.err.bad_domain",
+        "setup.err.bad_ip",
+        "setup.err.bad_psk",
+        "setup.err.bad_resolver",
+        "setup.err.domain_budget_zero",
+        "setup.wrote",
+    ].to_vec()
+    for key in all_keys.view_of() {
+        let en = t("en", key)
+        let fa = t("fa", key)
+        assert en.len() > 0
+        assert fa.len() > 0
+        // No key may silently fall back: both tables carry the real string.
+        assert en != key
+        assert fa != key
+    }
+}
+
+test "lang tag normalization" {
+    assert normalize_lang("fa") == "fa"
+    assert normalize_lang("FA") == "fa"
+    assert normalize_lang("fa-IR") == "fa"
+    assert normalize_lang("fa_IR") == "fa"
+    assert normalize_lang("farsi") == "fa"
+    assert normalize_lang("persian") == "fa"
+    assert normalize_lang("") == "en"
+    assert normalize_lang("en") == "en"
+    assert normalize_lang("de") == "en"
+    assert normalize_lang("francais") == "en"
+}
+
+test "t normalizes unknown languages to english" {
+    assert t("de", "keygen.advice") == t("en", "keygen.advice")
+    assert t("", "check.need_args") == t("en", "check.need_args")
+    assert t("fa", "check.need_args") != t("en", "check.need_args")
+}
+
+test "persian render contains RTL text" {
+    // Inlined Arabic-script scan (Persian block U+0600–U+06FF): proves the
+    // fa table renders real RTL text, not a Finglish transcription.
+    let fa_usage = t("fa", "usage.body")
+    let mut_rtl: bool = false
+    loop (at: u64 = 0) {
+        if at >= fa_usage.len() {
+            break ()
+        }
+        let d = std.text.decode_char(fa_usage, at)
+        if d.c >= 0x0600 && d.c <= 0x06FF {
+            mut_rtl = true
+            break ()
+        }
+        continue(at + d.len)
+    }
+    assert mut_rtl
+    // The English table stays Latin-only for this key.
+    let en_usage = t("en", "usage.body")
+    loop (at: u64 = 0) {
+        if at >= en_usage.len() {
+            break ()
+        }
+        let d = std.text.decode_char(en_usage, at)
+        assert !(d.c >= 0x0600 && d.c <= 0x06FF)
+        continue(at + d.len)
+    }
+}
+
+test "placeholders survive the roundtrip through replace" {
+    let fa = t("fa", "import.wrote").replace("{path}", "client.json")
+    assert fa == "در client.json نوشته شد"
+    let en = t("en", "update.newer").replace("{tag}", "v2.1.0")
+    assert en.contains("v2.1.0")
+    // The howto keeps the command intact after substitution.
+    let howto = t("fa", "share.qr.howto").replace("{link}", "artery://AAAA")
+    assert howto.contains("qrencode -t ANSIUTF8 \"artery://AAAA\"")
+}
+
+test "unknown key never yields an empty string" {
+    assert t("en", "no.such.key") == "no.such.key"
+    assert t("fa", "no.such.key") == "no.such.key"
+}

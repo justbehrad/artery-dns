@@ -94,8 +94,15 @@ Requires Clang 16+ (`sudo apt install clang lld` on Debian/Ubuntu). Release
 binaries + SHA256SUMS are attached to GitHub Releases (no binaries are stored
 in this repository anymore).
 
-For a VPS, `scripts/install-server.sh` does steps 1–3 for you; a Docker image
-(`docker compose up -d`) is included as well.
+For a VPS, `scripts/install-server.sh` does steps 1–3 for you (fail-closed
+checksum verification, idempotent re-runs, `--unattended`/`--version`/
+`--dry-run` — the full contract is in [docs/DEPLOY.md](docs/DEPLOY.md)); a
+Docker image (`docker compose up -d`) is included as well. Free domain/VPS/
+monitoring recipes: [docs/FREE-INFRA.md](docs/FREE-INFRA.md). Don't want to
+hand-write configs? `artery setup` asks a few questions (or takes flags with
+`--yes`), writes `server.json` + `client.json`, and prints the DNS records, a
+systemd unit and the next steps. All CLI messages are localized: pass
+`--lang fa` (or set `"lang": "fa"` in client.json) for Persian.
 
 ### 1. Generate the shared key (one secret for everything)
 
@@ -159,13 +166,35 @@ Point Firefox/System Proxy at `socks5://127.0.0.1:1080` (or the HTTP proxy /
 PAC if you enabled `http_listen`). `--hud` shows live resolver health. For
 Android, pair with any SOCKS-capable VPN app (see docs/DEPLOY.md).
 
+### Android quick start (Termux)
+
+```sh
+# inside Termux (F-Droid build), after pkg update && pkg upgrade:
+sh scripts/install-termux.sh          # deps + toolchain + build + tests
+cd ~/artery-dns && ./artery client --config client.json --hud
+```
+
+Pair Android apps with the local listeners: SOCKS5 `127.0.0.1:1080`
+(SocksDroid / Every Proxy / v2rayNG inbound) or the HTTP proxy
+`127.0.0.1:8080`. Keep Termux on battery **Unrestricted** and use
+`termux-wake-lock`. Full walkthrough: [docs/DEPLOY.md](docs/DEPLOY.md);
+Persian step-by-step: [docs/GUIDE-FA.md](docs/GUIDE-FA.md).
+
 ### Share with a friend
 
 ```sh
 ./artery share --config client.json     # prints artery://<base64url>
+./artery share --config client.json --qr  # link + local QR-rendering steps
 # they run:
-./artery import --link artery://... --out client.json
+./artery import --link artery://... --out client.json   # --out - prints to stdout
 ```
+
+**Never** paste an `artery://` link into a web QR generator or any website —
+the link contains the PSK, so the site would learn your tunnel key. `--qr`
+prints the honest way: render it locally with an offline tool such as
+`qrencode -t ANSIUTF8 "$(artery share --config client.json)"`. Artery ships
+no QR encoder on purpose: an unverified hand-rolled one could silently
+corrupt scanned configs in a blackout.
 
 ## Configuration
 
@@ -190,6 +219,7 @@ files. Key v2 knobs:
 | `allow_targets` / `blocked_targets` | empty | server egress filter (domain suffixes) |
 | `scan_interval_ms` | `0` | background e2e re-scan of the resolver pool |
 | `socks_user` / `socks_pass` | empty | optional SOCKS5 auth |
+| `lang` | `en` | CLI messages language: `en` / `fa` (Persian) |
 | `log_level` / `hud` | `info` / `false` | quiet/error/info/debug / live status line |
 
 ## How it survives (design notes)
@@ -231,6 +261,8 @@ src/client.blood      client event loop (proxies + pump + pool + HUD)
 src/server.blood      server event loop (UDP+TCP :53, sessions, upstream)
 src/scan.blood        resolver scanner (plain / e2e / binary-search MTU)
 src/config.blood      config structs, exact budget math, validation, share links
+src/setup.blood       `artery setup` wizard (pure plan builder + thin shell)
+src/i18n.blood        en/fa CLI string table (`--lang`)
 src/log.blood         leveled logging helpers
 ```
 
