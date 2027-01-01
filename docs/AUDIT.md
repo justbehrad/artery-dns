@@ -59,7 +59,20 @@ suggested fix (open).
 | O-10 | Low | `dotransport` | TLS resolvers bypass `scan`/`check` verification (see O-04) and `history_file` seeding ignores them. Same fix set. |
 | O-11 | Medium | Windows port | `dotransport.load_trust` reads PEM bundles (Debian/RHEL/mac paths + `SSL_CERT_FILE`) — **no Windows cert-store integration**. Windows builds must ship a CA PEM bundle at a known path or read the store (see `docs/PLAN-WINDOWS.md` §TLS). |
 | O-12 | Info | release engineering | Windows/macOS release binaries are CI-built but have never been *run* end-to-end. Before the next release tag: run the e2e harness (or at least `scan` + a SOCKS fetch) on windows-latest and macos-latest runners. |
-| O-13 | Info | crypto | AES-256-GCM + BLAKE2b via `std.crypto`, TLS via AWS-LC: **unaudited integration** (library-level quality but no formal review). The tunnel's confidentiality rests on the PSK AEAD; TLS is an anti-blocking wrapper only. Keep SECURITY.md's phrasing. |
+| O-13 | Info | crypto | AES-256-GCM + BLAKE2b via `std.crypto`, TLS via AWS-LC: **unaudited integration** (library-level quality but no formal review). The tunnel's confidentiality rests on the PSK AEAD; TLS is an anti-blocking wrapper only. Keep SECURITY.md's phrasing.
+
+**status 2027-01-02 (O-07, branch `d/audit-hygiene`):** fixed. The overflow
+valve no longer clears the whole token-bucket map: past `QPS_TRACK_CAP` (65536)
+it evicts a small fixed batch (`QPS_EVICTION_BATCH` = 256) of the OLDEST
+tracked sources (std.Map insertion order), so one spoofed flood resets at most
+256 sources instead of everyone. Insertion-order behavior otherwise unchanged;
+pure eviction policy regression-tested (`qps_evict_list`).
+
+**status 2027-01-02 (O-08, branch `d/audit-hygiene`):** fixed. Outstanding RTT
+stamps per resolver are capped at `window * 4` (`cap_stamps`, applied in
+`transmit`), dropping the oldest so the reply path's RTT anchor stays a
+still-outstanding query; a wedged cwnd with lost ACKs can no longer grow the
+vec unbounded. Normal path (under cap) is byte-identical; regression-tested. |
 
 ## 4. Accepted risks (by design — do not "fix" without rethinking)
 

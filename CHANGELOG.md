@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Correctness / hygiene
+
+- **Per-source rate-limit flood resilience** (audit O-07): when the tracked
+  source cap (65536) overflows, the server now evicts a small fixed batch of
+  the OLDEST tracked sources instead of wiping every token bucket — one
+  spoofed flood no longer resets everyone's budget.
+- **Bounded outstanding RTT stamps** (audit O-08): per-resolver `sent_stamps`
+  is capped at `window * 4` (oldest dropped), so a wedged congestion window
+  with lost ACKs can no longer grow client memory unbounded.
+
 ## 2.1.0 — 2027-01-02 (v2 protocol unchanged; big survivability + product release)
 
 No wire-format change: 2.0 clients and 2.1 servers interoperate (byte-exact

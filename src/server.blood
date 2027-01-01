@@ -709,6 +709,41 @@ fn flush_tcp_conn(mut c: TcpClientConn) needs { std.sys.Net } {
     }
 }
 
+/// Cap on tracked per-source token buckets (audit O-07). Past this, a small
+/// fixed batch of the OLDEST tracked sources is evicted per query turn —
+/// previously-seen sources keep their budgets; one spoofed flood can no longer
+/// reset everyone at once.
+pub const QPS_TRACK_CAP: u64 = 65536
+pub const QPS_EVICTION_BATCH: u64 = 256
+
+/// O-07 eviction policy, pure: given the tracked-source keys in Map insertion
+/// order (oldest first), returns the oldest `batch` keys to evict.
+fn qps_evict_list(keys: [str], batch: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = if batch < keys.len() { batch } else { keys.len() }
+    for i in 0..n {
+        let k: str = (keys.get(i) ?? "").to_owned()
+        out.push(k)
+    }
+    out
+}
+
+test "qps overflow evicts a small oldest batch; most budgets survive (regression: O-07)" {
+    let keys = Vec.new<str>()
+    for i in 0..64 {
+        keys.push("src-${i}")
+    }
+    let evict = qps_evict_list(keys.view_of(), 8)
+    assert evict.len() == 8
+    assert (evict.get(0) ?? "") == "src-0"
+    assert (evict.get(7) ?? "") == "src-7"
+    // 56 of 64 previously-seen sources keep their budget after the flood.
+    assert 64 - evict.len() == 56
+    // A batch larger than the map still terminates (bounded floor).
+    let all = qps_evict_list(keys.view_of(), 999)
+    assert all.len() == 64
+}
+
 /// Per-source-IP token bucket; refills at max_qps_per_src per second with a
 /// one-second burst. 0 disables limiting. Returns false when the source is
 /// over quota (the query is dropped silently).
@@ -717,9 +752,18 @@ fn qps_allow(mut sv: Server, peer: std.sys.SocketAddr, now: u64) -> bool {
     if rate == 0 {
         return true
     }
-    if sv.qps.len() > 65536 {
-        // Safety valve against source-IP spoofing blowing up the map.
-        sv.qps = Map.new()
+    if sv.qps.len() > QPS_TRACK_CAP {
+        // O-07 safety valve: a spoofed flood must NOT wipe every source's
+        // budget. Evict a small fixed batch of the OLDEST tracked sources
+        // (std.Map keeps insertion order) instead of clearing the whole map.
+        let mut_keys = Vec.new<str>()
+        for k in sv.qps.keys_view() {
+            mut_keys.push(k.clone())
+        }
+        let evict = qps_evict_list(mut_keys.view_of(), QPS_EVICTION_BATCH)
+        for k in evict.view_of() {
+            sv.qps.remove(k.clone())
+        }
     }
     let key = addr_key(peer)
     let got = sv.qps.get(key) ?? QpsBucket { tokens: rate, last_ns: now }
