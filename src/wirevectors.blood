@@ -1,0 +1,97 @@
+/// Byte-exact interop test vectors for protocol v2: an independent
+/// implementation can verify its framing and crypto OFFLINE against these
+/// constants, without a server or any network. See docs/PROTOCOL.md,
+/// "Interop test vectors", for the inputs and regeneration instructions.
+///
+/// The vectors were produced by THIS implementation (src/cryptoutil.blood +
+/// src/wire.blood + src/b32.blood, std.crypto AES-256-GCM / keyed BLAKE2b) and
+/// are frozen here so accidental crypto or framing changes break the build.
+/// This file deliberately contains no pub functions and touches no production
+/// code: it is a contract, not a library.
+namespace artery.wirevectors
+
+// Fixed interop inputs (docs/PROTOCOL.md):
+//   psk = 32 bytes of 0xAB; cid = 01 02 03 04 05; hello ts_ms = 1700000000000.
+priv fn interop_psk() -> [u8; 32] {
+    [0xABu8; 32]
+}
+
+priv fn interop_cid() -> [u8; 5] {
+    [1u8, 2, 3, 4, 5]
+}
+
+/// Vector 1: cryptoutil.key_id(psk) selects the PSK row in the uplink framing.
+priv const KEY_ID_HEX: str = "13"
+
+/// Vector 2: cryptoutil.nonce(DIR_UP, cid, seq = 1) — dir(1) || cid(5) || seq(4 BE) || zeros(2).
+priv const NONCE_UP_SEQ1_HEX: str = "010102030405000000010000"
+
+/// Vector 3: seal_up(hello) — AES-256-GCM over wire.encode(make_hello(seq = 1,
+/// ts_ms = 1700000000000, flags = HELLO_FLAG_PROBE, down_hint = 1232)) at
+/// seq 1; ciphertext || 16-byte tag (17 + 16 = 33 bytes).
+priv const SEALED_HELLO_HEX: str = "c05645ffdb943ba3a7518c57f31b0afef13e7b6d9cba6c1664ef684d54f94ed41f"
+
+/// Vector 4: seal_up(ack) — wire.encode(make_ack(seq = 0x80000001, base = 5,
+/// mask = 0x0F)) sealed at control-band seq 0x80000001.
+priv const SEALED_ACK_HEX: str = "b04878dac91ba4fa24b052f416067d8e54ff106ef3c8cea05543ef7eaff3e04254"
+
+/// Vector 5: base32 of the framed uplink carrying vector 3 —
+/// key_id(1) || seq(4 BE = 1) || sealed hello blob; lowercase RFC 4648.
+priv const FRAMED_HELLO_B32: str = "cmaaaaabyblel763sq52hj2rrrl7ggyk73yt463nts5gyfte55ue2vhzj3kb6"
+
+priv fn hex_to_vec(hex: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(hex) catch { std.Malformed { .. } => Vec.new() }
+}
+
+priv fn to_vec(b: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for x in b {
+        out.push(x)
+    }
+    out
+}
+
+test "v2 interop vectors: framing bytes" {
+    let psk = interop_psk()
+    let cid = interop_cid()
+    // Vector 1: key_id.
+    assert std.enc.hex_str([artery.cryptoutil.key_id(psk)?]) == KEY_ID_HEX
+    // Vector 2: uplink nonce for seq 1.
+    assert std.enc.hex_str(artery.cryptoutil.nonce(artery.wire.DIR_UP, cid, 1)) == NONCE_UP_SEQ1_HEX
+    // Vector 5: base32 of the framed uplink; decode must invert it exactly.
+    let keys = artery.cryptoutil.derive_keys(psk, cid)?
+    let hello = artery.wire.make_hello(1, 1700000000000, artery.wire.HELLO_FLAG_PROBE, 1232)
+    let hello_body = artery.wire.encode(hello)
+    let blob_h = artery.cryptoutil.seal_up(keys, cid, 1, hello_body.view_of())
+    let framed = std.bytes.Bytes.with_capacity(5 + blob_h.len())
+    framed.push_byte(0x13u8)
+    framed.push_u32_be(1)
+    framed.push_bytes(blob_h.view_of())
+    assert artery.b32.encode(framed.view_of()) == FRAMED_HELLO_B32
+    assert artery.b32.decode(FRAMED_HELLO_B32)? == to_vec(framed.view_of())
+}
+
+test "v2 interop vectors: seal matches and opens" {
+    let psk = interop_psk()
+    let cid = interop_cid()
+    let keys = artery.cryptoutil.derive_keys(psk, cid)?
+    // Vector 3: sealing is deterministic (RFC 8439 AEAD) — byte-exact match.
+    let hello = artery.wire.make_hello(1, 1700000000000, artery.wire.HELLO_FLAG_PROBE, 1232)
+    let hello_body = artery.wire.encode(hello)
+    let blob_h = artery.cryptoutil.seal_up(keys, cid, 1, hello_body.view_of())
+    assert std.enc.hex_str(blob_h.view_of()) == SEALED_HELLO_HEX
+    // ...and the frozen bytes open back to the exact plaintext.
+    let opened = artery.cryptoutil.open_up(keys, cid, 1, to_vec(hex_to_vec(SEALED_HELLO_HEX)).view_of()) ?? Vec.new()
+    assert opened == to_vec(hello_body.view_of())
+    // Vector 4: control-band seal, same contract.
+    let ack = artery.wire.make_ack(0x80000001u32, 5, 0x0F)
+    let ack_body = artery.wire.encode(ack)
+    let blob_a = artery.cryptoutil.seal_up(keys, cid, 0x80000001u32, ack_body.view_of())
+    assert std.enc.hex_str(blob_a.view_of()) == SEALED_ACK_HEX
+    let opened_a = artery.cryptoutil.open_up(keys, cid, 0x80000001u32, to_vec(hex_to_vec(SEALED_ACK_HEX)).view_of()) ?? Vec.new()
+    assert opened_a == to_vec(ack_body.view_of())
+    // The AAD binds cid AND seq: the frozen hello blob must fail under any
+    // other slot, proving the vectors really exercise the binding.
+    let wrong_seq = artery.cryptoutil.open_up(keys, cid, 2, to_vec(hex_to_vec(SEALED_HELLO_HEX)).view_of())
+    assert wrong_seq is .None
+}
