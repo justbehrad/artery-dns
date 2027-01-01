@@ -442,7 +442,10 @@ test "fuzz: every truncation of a query parses or fails cleanly" {
     let q = build_query(0x1234, name.view_of(), 1232)
     let full = q.view_of()
     // A query cut off mid-flight (UDP truncation is a real network event) must
-    // produce a clean std.Malformed or a struct — never a trap.
+    // produce a clean std.Malformed or a struct — never a trap. Both verdicts
+    // really occur: the full length parses, cuts below the header fail.
+    let mut_parsed: u64 = 0
+    let mut_failed: u64 = 0
     for k in 0..q.len() {
         let piece = Vec.new<u8>()
         for i in 0..k {
@@ -454,10 +457,14 @@ test "fuzz: every truncation of a query parses or fails cleanly" {
         } catch {
             std.Malformed { .. } => false
         }
-        // Either verdict is fine (a cut exactly on a section boundary parses);
-        // the contract under test is "no trap".
-        let _ = ok
+        if ok {
+            mut_parsed = mut_parsed + 1
+        } else {
+            mut_failed = mut_failed + 1
+        }
     }
+    assert mut_parsed > 0
+    assert mut_failed > 0
     // Cuts below the 12-byte header can never parse.
     let tiny = Vec.new<u8>()
     tiny.push(1u8)
@@ -478,38 +485,48 @@ test "fuzz: bit-flipped queries never trap parse_response" {
     let r = std.rand.seeded(99)
     let masks = [1u8, 2, 4, 8, 16, 32, 64, 128]
     // Every byte position (bounded query size), one random bit per position,
-    // plus ~40 fully random (position, bit) samples — all deterministic.
+    // plus ~40 fully random (position, bit) samples — all deterministic. Flips
+    // in the trailing OPT bytes keep the message parseable (qd walks, an = 0);
+    // flips that corrupt a QNAME label length overrun and fail cleanly.
+    let mut_parsed: u64 = 0
+    let mut_failed: u64 = 0
     for pos in 0..q.len() {
         let bit = r.below(8)
         let copy = Vec.new<u8>()
-        for b in full {
-            copy.push(b)
+        for j in 0..q.len() {
+            copy.push(if j == pos {
+                full[j] ^ masks[bit]
+            } else {
+                full[j]
+            })
         }
-        copy.set(pos, copy[pos] ^ masks[bit]) catch { std.NotFound {} => () }
-        let ok = try {
+        try {
             let _ = parse_response(copy.view_of())?
-            true
+            mut_parsed = mut_parsed + 1
         } catch {
-            std.Malformed { .. } => false
+            std.Malformed { .. } => mut_failed = mut_failed + 1
         }
-        let _ = ok
     }
     for round in 0..40 {
         let pos = r.below(q.len())
         let bit = r.below(8)
         let copy = Vec.new<u8>()
-        for b in full {
-            copy.push(b)
+        for j in 0..q.len() {
+            copy.push(if j == pos {
+                full[j] ^ masks[bit]
+            } else {
+                full[j]
+            })
         }
-        copy.set(pos, copy[pos] ^ masks[bit]) catch { std.NotFound {} => () }
-        let ok = try {
+        try {
             let _ = parse_response(copy.view_of())?
-            true
+            mut_parsed = mut_parsed + 1
         } catch {
-            std.Malformed { .. } => false
+            std.Malformed { .. } => mut_failed = mut_failed + 1
         }
-        let _ = ok
     }
+    assert mut_parsed > 0
+    assert mut_failed > 0
 }
 
 /// Maximum EDNS0 padding block (RFC 8467 guidance: pad in multiples of 468).
