@@ -15,6 +15,10 @@ artery-gui --port 9000 --no-open
   local proxy port, preset (survival / balanced / speed). Keys are stored in
   the per-user data directory and are **never shown again**; leaving the key
   field empty keeps the stored key.
+- **Import an existing config** — paste an artery `client.json`, a
+  MasterDnsVPN `client_config.toml` (with resolver lines), or plain
+  `domain=`/`key=`/`resolver=` lines on your own machine and a profile is
+  created from it. Never send a key-bearing config through a chat/bridge.
 - **One-click connect/disconnect** — generates the engine config and starts
   the engine as a child process. Closing the GUI does not stop a running
   tunnel; only the disconnect button does.

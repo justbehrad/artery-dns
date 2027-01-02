@@ -220,6 +220,152 @@ fn render_resolvers_file(p: &Profile) -> String {
     out
 }
 
+
+// ------------------------------------------------------------ config import
+
+fn quoted_strings(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            let mut value = String::new();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => {
+                        if let Some(n) = chars.next() {
+                            value.push(n);
+                        }
+                    }
+                    '"' => break,
+                    c => value.push(c),
+                }
+            }
+            out.push(value);
+        }
+    }
+    out
+}
+
+fn toml_value<'a>(lines: &[&'a str], key: &str) -> Option<&'a str> {
+    lines.iter().find_map(|line| {
+        let (k, v) = line.split_once('=')?;
+        if k.trim().eq_ignore_ascii_case(key) {
+            Some(v.trim())
+        } else {
+            None
+        }
+    })
+}
+
+/// Parse a config the user pastes into the GUI on their own machine:
+/// an artery client.json, a MasterDnsVPN client_config.toml, or plain
+/// key=value lines (domain / key / psk / resolver). Generic fields only;
+/// no third-party proprietary format is reproduced. The imported key is
+/// stored like any profile key and never returned by the API.
+fn parse_import(text: &str, name: &str) -> Result<Profile, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("paste a config first".into());
+    }
+    let mut profile = Profile {
+        id: String::new(),
+        name: if name.trim().is_empty() {
+            "imported".to_string()
+        } else {
+            name.trim().to_string()
+        },
+        engine: "artery".into(),
+        domain: String::new(),
+        key: String::new(),
+        resolvers: Vec::new(),
+        socks_port: 1080,
+        preset: "survival".into(),
+        system_proxy: false,
+    };
+    if text.starts_with('{') {
+        let doc = json::parse(text).map_err(|e| format!("invalid JSON config: {e}"))?;
+        profile.domain = doc
+            .get("domain")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        profile.key = doc
+            .get("psk")
+            .or_else(|| doc.get("key"))
+            .or_else(|| doc.get("encryption_key"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if let Some(items) = doc.get("resolvers").and_then(|v| v.as_arr()) {
+            profile.resolvers = items
+                .iter()
+                .filter_map(|r| r.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(listen) = doc.get("socks_listen").and_then(|v| v.as_str()) {
+            if let Some(port) = listen.rsplit(':').next().and_then(|p| p.parse::<u64>().ok()) {
+                profile.socks_port = port;
+            }
+        }
+        if let Some(engine) = doc.get("engine").and_then(|v| v.as_str()) {
+            profile.engine = engine.to_string();
+        }
+    } else {
+        let lines: Vec<&str> = text.lines().map(|l| l.trim()).collect();
+        if let Some(domains) = toml_value(&lines, "DOMAINS") {
+            profile.engine = "masterdns".into();
+            if let Some(first) = quoted_strings(domains).into_iter().next() {
+                profile.domain = first.to_ascii_lowercase();
+            }
+        }
+        if let Some(v) = toml_value(&lines, "ENCRYPTION_KEY") {
+            profile.engine = "masterdns".into();
+            profile.key = quoted_strings(v).into_iter().next().unwrap_or_default();
+        }
+        if let Some(v) = toml_value(&lines, "LISTEN_PORT") {
+            if let Ok(port) = v.trim_matches('"').parse::<u64>() {
+                profile.socks_port = port;
+            }
+        }
+        for line in &lines {
+            if let Some((k, v)) = line.split_once('=') {
+                let value = v.trim().trim_matches('"').trim_matches('\'');
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "domain" => profile.domain = value.to_ascii_lowercase(),
+                    "key" | "psk" => profile.key = value.to_string(),
+                    "resolver" | "resolvers" => {
+                        for r in value.split([',', ' ', ';']) {
+                            if !r.trim().is_empty() {
+                                profile.resolvers.push(r.trim().to_string());
+                            }
+                        }
+                    }
+                    "socks_port" | "port" => {
+                        if let Ok(port) = value.parse::<u64>() {
+                            profile.socks_port = port;
+                        }
+                    }
+                    _ => {}
+                }
+            } else if valid_resolver(line) && line.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '[') {
+                // Bare resolver lines, as in a resolvers file pasted together
+                // with the config above them.
+                profile.resolvers.push(line.to_string());
+            }
+        }
+    }
+    if profile.resolvers.is_empty() {
+        profile.resolvers = vec!["1.1.1.1".into(), "8.8.8.8".into(), "9.9.9.9".into()];
+    }
+    profile.resolvers.dedup();
+    validate(&profile)?;
+    if profile.key.is_empty() {
+        return Err("config has no key; add the key in the profile form after import".into());
+    }
+    Ok(profile)
+}
+
 // ------------------------------------------------------------------- state
 
 struct Running {
@@ -839,6 +985,29 @@ fn handle(app: &App, req: &Request, stream: &mut TcpStream) {
             }
             respond_json(stream, 200, Json::obj(vec![("ok", Json::Bool(true))]));
         }
+        ("POST", "/api/import") => {
+            let Ok(body) = json::parse(&req.body) else {
+                return error_json(stream, 400, "invalid JSON body");
+            };
+            let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            match parse_import(text, name) {
+                Err(e) => error_json(stream, 400, &e),
+                Ok(mut profile) => {
+                    match random_hex(8) {
+                        Ok(h) => profile.id = format!("p{h}"),
+                        Err(e) => return error_json(stream, 500, &e),
+                    }
+                    let id = profile.id.clone();
+                    let mut profiles = app.profiles.lock().unwrap();
+                    profiles.push(profile);
+                    if let Err(e) = app.save_profiles(&profiles) {
+                        return error_json(stream, 500, &e);
+                    }
+                    respond_json(stream, 200, Json::obj(vec![("id", Json::Str(id))]));
+                }
+            }
+        }
         ("POST", "/api/connect") => {
             if app.running.lock().unwrap().is_some() {
                 return error_json(stream, 409, "an engine is already running; disconnect first");
@@ -1118,6 +1287,28 @@ mod tests {
         let text = render_artery_client_json(&p, Path::new("/tmp/status.json"));
         let parsed = json::parse(&text).unwrap();
         assert_eq!(parsed.get("psk").unwrap().as_str(), Some("a\"b\\c"));
+    }
+
+
+    #[test]
+    fn import_artery_json_and_masterdns_toml() {
+        let p = parse_import(
+            r#"{"domain":"T.Example.com","psk":"abc12345","resolvers":["1.1.1.1"],"socks_listen":"127.0.0.1:1081"}"#,
+            "home",
+        )
+        .unwrap();
+        assert_eq!(p.engine, "artery");
+        assert_eq!(p.domain, "t.example.com");
+        assert_eq!(p.socks_port, 1081);
+        let p = parse_import(
+            "DOMAINS = [\"v.example.com\"]\nENCRYPTION_KEY = \"keyvalue\"\nLISTEN_PORT = 18000\n1.1.1.1\n8.8.8.8\n",
+            "",
+        )
+        .unwrap();
+        assert_eq!(p.engine, "masterdns");
+        assert_eq!(p.domain, "v.example.com");
+        assert_eq!(p.resolvers.len(), 2);
+        assert!(parse_import("domain=t.example.com\n", "").is_err()); // no key
     }
 
     #[test]

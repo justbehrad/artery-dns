@@ -105,6 +105,12 @@
         <button type="button" id="delBtn"></button>
       </div>
     </form>
+    <label data-i="importLabel"></label>
+    <textarea id="importText" placeholder="domain=t.example.com"></textarea>
+    <div class="row" style="margin-top:10px">
+      <button type="button" id="importBtn"></button>
+      <span class="muted" data-i="importHint"></span>
+    </div>
   </section>
 
   <section class="card">
@@ -123,7 +129,7 @@ const T = {
     resolversList:"حل‌کننده‌ها، هر کدام در یک خط",socksPort:"درگاه پروکسی محلی",preset:"حالت",
     survival:"بقا، برای شبکه بسیار خراب",balanced:"متعادل",speed:"سرعت",
     sysProxy:"پروکسی سراسری ویندوز هنگام اتصال، فقط موتور اصلی و با برگرداندن تنظیم قبلی هنگام قطع",
-    save:"ذخیره",scan:"پیدا کردن حل‌کننده سالم",del:"حذف",log:"گزارش موتور",
+    save:"ذخیره",importLabel:"وارد کردن کانفیگ موجود",importBtn:"ساخت پروفایل از کانفیگ",importHint:"کانفیگ را همین‌جا روی رایانه خودت بگذار؛ کلید نمایش داده نمی‌شود.",imported:"پروفایل از کانفیگ ساخته شد.",scan:"پیدا کردن حل‌کننده سالم",del:"حذف",log:"گزارش موتور",
     foot:"این صفحه فقط روی همین رایانه کار می‌کند. بستن آن تونل در حال اجرا را قطع نمی‌کند.",
     connect:"اتصال",disconnect:"قطع اتصال",connected:"متصل است",disconnected:"متصل نیست",
     running:"در حال اجرا",pickFirst:"اول یک پروفایل بساز و ذخیره کن.",saved:"ذخیره شد.",
@@ -136,7 +142,7 @@ const T = {
     resolversList:"Resolvers, one per line",socksPort:"Local proxy port",preset:"Preset",
     survival:"Survival, for very hostile networks",balanced:"Balanced",speed:"Speed",
     sysProxy:"Windows system proxy while connected (artery engine only; previous setting restored on disconnect)",
-    save:"Save",scan:"Find working resolvers",del:"Delete",log:"Engine log",
+    save:"Save",importLabel:"Import an existing config",importBtn:"Create profile from config",importHint:"Paste the config here on your own computer; the key is never shown.",imported:"Profile created from config.",scan:"Find working resolvers",del:"Delete",log:"Engine log",
     foot:"This page works only on this computer. Closing it does not stop a running tunnel.",
     connect:"Connect",disconnect:"Disconnect",connected:"Connected",disconnected:"Not connected",
     running:"running",pickFirst:"Create and save a profile first.",saved:"Saved.",
@@ -154,7 +160,7 @@ function applyLang(){
   $("langBtn").textContent = t("lang");
   document.querySelectorAll("[data-i]").forEach(el => el.textContent = t(el.dataset.i));
   $("newBtn").textContent = t("newP"); $("saveBtn").textContent = t("save");
-  $("scanBtn").textContent = t("scan"); $("delBtn").textContent = t("del");
+  $("scanBtn").textContent = t("scan"); $("importBtn").textContent = t("importBtn"); $("delBtn").textContent = t("del");
   $("keyHint").textContent = t("keyKeep");
   document.querySelectorAll("#fPreset option").forEach(o => o.textContent = t(o.value));
   render();
@@ -244,6 +250,13 @@ $("form").addEventListener("submit", async ev => {
   try{
     const r = await api("/api/profiles", body);
     selectedId = r.id; $("fKey").value = ""; msg(t("saved"), true); await refresh();
+  }catch(e){ msg(String(e.message || e), false); }
+});
+$("importBtn").addEventListener("click", async () => {
+  try{
+    const r = await api("/api/import", {text:$("importText").value, name:$("fName").value.trim()});
+    selectedId = r.id; $("importText").value = ""; msg(t("imported"), true); await refresh();
+    const p = profiles.find(x => x.id === selectedId); if (p) fillForm(p);
   }catch(e){ msg(String(e.message || e), false); }
 });
 $("delBtn").addEventListener("click", async () => {
