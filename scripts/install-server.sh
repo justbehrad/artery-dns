@@ -34,6 +34,8 @@
 #   --version V     (ARTERY_VERSION)      release tag ("v2.1.0") or "latest"
 #   --listen A      (ARTERY_LISTEN)       UDP listen, default 0.0.0.0:53
 #   --listen-tcp A  (ARTERY_LISTEN_TCP)   optional TCP listen
+#   --admin-listen A (ARTERY_ADMIN_LISTEN)  loopback admin/control surface, e.g. 127.0.0.1:9000
+#   --control-token T (ARTERY_CONTROL_TOKEN) admin token (>= 16 chars); auto-generated if omitted
 #   --repo OWNER/R  (ARTERY_REPO)         default justbehrad/artery-dns
 #   --force-config  (ARTERY_FORCE_CONFIG) replace an existing server.json
 #   --unattended                          require flags/env, never prompt
@@ -51,6 +53,8 @@ PSK="${ARTERY_PSK:-}"
 WANT_VERSION="${ARTERY_VERSION:-latest}"
 LISTEN="${ARTERY_LISTEN:-0.0.0.0:53}"
 LISTEN_TCP="${ARTERY_LISTEN_TCP:-}"
+ADMIN_LISTEN="${ARTERY_ADMIN_LISTEN:-}"
+CONTROL_TOKEN="${ARTERY_CONTROL_TOKEN:-}"
 FORCE_CONFIG="${ARTERY_FORCE_CONFIG:-0}"
 UNATTENDED=0
 DRY_RUN=0
@@ -69,6 +73,8 @@ while [ $# -gt 0 ]; do
     --version) [ $# -ge 2 ] || die "--version needs a value"; WANT_VERSION="$2"; shift 2 ;;
     --listen) [ $# -ge 2 ] || die "--listen needs a value"; LISTEN="$2"; shift 2 ;;
     --listen-tcp) [ $# -ge 2 ] || die "--listen-tcp needs a value"; LISTEN_TCP="$2"; shift 2 ;;
+    --admin-listen) [ $# -ge 2 ] || die "--admin-listen needs a value"; ADMIN_LISTEN="$2"; shift 2 ;;
+    --control-token) [ $# -ge 2 ] || die "--control-token needs a value"; CONTROL_TOKEN="$2"; shift 2 ;;
     --repo) [ $# -ge 2 ] || die "--repo needs a value"; REPO="$2"; shift 2 ;;
     --force-config) FORCE_CONFIG=1; shift ;;
     --unattended) UNATTENDED=1; shift ;;
@@ -289,6 +295,14 @@ say ""
 say "Next steps:"
 say "  1. Point DNS:  $DOMAIN          NS  ->  ns.$PARENT"
 say "                 ns.$PARENT   A   ->  $PUBLIC_IP"
-say "  2. Verify:     dig @127.0.0.1 $DOMAIN TXT   (expect NXDOMAIN)"
-say "  3. Client:     artery scan --domain $DOMAIN --psk $PSK --resolvers 1.1.1.1,8.8.8.8"
-say "  4. Logs:       journalctl -u artery -f"
+say "  2. Firewall:   allow DNS to this host — ufw: ufw allow 53/udp && ufw allow 53/tcp"
+say "                 (cloud providers: also open UDP+TCP 53 in the security group)"
+if [ -n "$ADMIN_LISTEN" ]; then
+say "  3. Admin:      control surface on $ADMIN_LISTEN (loopback-only, docs/ADMIN.md)"
+say "                 control token: $CONTROL_TOKEN"
+say "                 ^ save it — it is the GUI/ops secret for this server"
+fi
+say "  4. Verify:     dig @127.0.0.1 $DOMAIN TXT   (expect NXDOMAIN)"
+say "  5. Client:     artery scan --domain $DOMAIN --psk $PSK --resolvers 1.1.1.1,8.8.8.8"
+say "  6. Logs:       journalctl -u artery -f"
+say "  Windows GUI:   artery-gui can import domain+psk as a profile (import screen)"
