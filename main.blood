@@ -78,7 +78,7 @@ fn options_of(cmd: str) -> Option<artery.args.Known> {
         "setup" => .Some(artery.args.known(["--out-dir", "--domain", "--server-ip", "--psk", "--resolvers", "--resolver-file", "--listen", "--listen-tcp", "--ns-host"], [], ["--yes", "--force"])),
         "server" => .Some(artery.load.server_options()),
         "client" => .Some(client),
-        "scan" => .Some(artery.args.with(client, artery.args.known(["--save"], ["--timeout", "--limit"], ["--csv", "--json"]))),
+        "scan" => .Some(artery.args.with(client, artery.args.known(["--save"], ["--timeout", "--limit"], ["--csv", "--json", "--builtin"]))),
         "check" => .Some(artery.args.with(client, artery.args.known([], ["--timeout"], ["--json"]))),
         "hud" => .Some(artery.args.with(client, artery.args.known([], ["--status-interval", "--snapshot"], []))),
         "share" => .Some(artery.args.with(client, artery.args.known(["--note"], [], ["--qr"]))),
@@ -190,7 +190,7 @@ fn client_cmd(o: artery.args.Options) -> u8 needs { std.sys.Net, std.sys.Poll, s
         complain(problems)
         return 1
     }
-    provide { artery.log.Filter(cfg.log_level.clone()) } {
+    provide { artery.log.Filter(cfg.log_level.clone(), cfg.log_time) } {
         // A proxy that is open to the network is open to everybody on it.
         for at in [("socks_listen", cfg.socks_listen.clone()), ("http_listen", cfg.http_listen.clone()), ("dns_listen", cfg.dns_listen.clone())] {
             let guarded = at.0 != "dns_listen" && cfg.socks_user.len() > 0
@@ -213,7 +213,7 @@ fn server_cmd(o: artery.args.Options) -> u8 needs { std.sys.Net, std.sys.Poll, s
         complain(problems)
         return 1
     }
-    provide { artery.log.Filter(cfg.log_level.clone()) } {
+    provide { artery.log.Filter(cfg.log_level.clone(), cfg.log_time) } {
         let keys = cfg.psks.len() + (if cfg.psk.len() > 0 { 1 } else { 0 })
         artery.log.info("artery server $ARTERY_VERSION: domain=${cfg.domain} listen=${cfg.listen} tcp=${cfg.listen_tcp} keys=${keys} upstream=${cfg.upstream}")
         artery.server.run(cfg)?
@@ -237,6 +237,10 @@ fn sample_stride(move list: Vec<str>, limit: u64) -> Vec<str> {
 /// the options. .None after an error.
 fn scan_config(o: artery.args.Options) -> Option<artery.config.ClientConfig> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let cfg = artery.load.client(o)?
+    if artery.args.has(o, "--builtin") {
+        cfg.resolvers.append_move(artery.resolvers_ir.public_fallbacks())
+        cfg.resolvers.append_move(artery.resolvers_ir.list())
+    }
     if cfg.domain.len() == 0 || cfg.psk.len() == 0 || cfg.resolvers.len() == 0 {
         std.sys.Stdio.eprintln(artery.i18n.t(artery.args.lang(o), "scan.need_args"))
         return .None

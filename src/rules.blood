@@ -47,65 +47,59 @@ pub struct RulesFile {
     pub rules: Vec<Rule> = Vec.new()
 }
 
-/// Parses rules JSON (pure). Invalid entries are dropped, not fatal: a rule
-/// with an unknown kind/action is skipped so a typo cannot silently invert the
-/// user's routing. `default` normalizes to "tunnel" unless it says "direct".
-pub fn parse_rules_text(text: str) -> Option<RulesFile> {
-    let decoded: Option<RulesFile> = try {
-        Option.Some(std.json.decode<RulesFile>(text)?)
-    } catch {
-        std.json.Bad {} => Option.None
-    }
-    let rf = match decoded {
-        .Some(v) => v,
-        .None => return .None,
-    }
-    let mut_rules = Vec.new<Rule>()
+/// What `parse_rules_text` made of a file: the usable rules in order, and the
+/// entries it could not use.
+pub struct Parsed {
+    pub default: str
+    pub rules: Vec<Rule>
+    pub skipped: Vec<str>
+}
+
+/// Parses a rules file (pure). .None when it is no rules file at all. An entry
+/// with a typo is skipped and reported: one bad line must not change where
+/// everything else goes. `default` is "tunnel" unless it says "direct".
+pub fn parse_rules_text(text: str) -> Option<Parsed> {
+    let rf = std.json.decode<RulesFile>(text.replace("\u{FEFF}", "")) catch { std.json.Bad {} => return .None }
+    let rules = Vec.new<Rule>()
+    let skipped = Vec.new<str>()
     for r in rf.rules.view_of() {
         let kind = std.text.ascii_lower_str(r.kind.trim())
         let action = std.text.ascii_lower_str(r.action.trim())
-        let value = r.value.trim().clone()
-        if value.len() == 0 {
-            continue ()
+        let value = if kind == "ip-cidr" { whole_range(r.value.trim()) } else { artery.egress.plain(r.value) }
+        let fits = match kind {
+            "domain-suffix" => value.len() > 0 && !value.contains(" "),
+            "domain" => value.len() > 0 && !value.contains(" "),
+            "ip-cidr" => artery.egress.is_address_range(value),
+            _ => false,
         }
-        if kind != "domain-suffix" && kind != "domain" && kind != "ip-cidr" {
-            continue ()
+        if fits && (action == "direct" || action == "tunnel") {
+            rules.push(Rule { kind: kind, value: value, action: action })
+        } else {
+            skipped.push("${r.kind} ${r.value} ${r.action}")
         }
-        if action != "direct" && action != "tunnel" {
-            continue ()
-        }
-        mut_rules.push(Rule { kind: kind, value: value, action: action })
     }
     let def = std.text.ascii_lower_str(rf.default.trim())
-    let def_norm = if def == "direct" { "direct" } else { "tunnel" }
-    .Some(RulesFile { default: def_norm, rules: mut_rules })
+    .Some(Parsed { default: if def == "direct" { "direct" } else { "tunnel" }, rules: rules, skipped: skipped })
 }
 
-/// Reads + parses a rules file. Returns .None when the file is missing,
-/// unreadable, or not valid JSON — callers keep tunnel-everything.
-pub fn load_rules_file(path: str) -> Option<RulesFile> needs { std.sys.Fs } {
+/// A single address as the range that holds only it.
+fn whole_range(text: str) -> str {
+    if text.contains("/") {
+        text.clone()
+    } else if text.contains(":") {
+        "${text}/128"
+    } else {
+        "${text}/32"
+    }
+}
+
+/// Reads and parses a rules file; .None when it is missing or no JSON.
+pub fn load_rules_file(path: str) -> Option<Parsed> needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } => return .None,
         std.Malformed { .. } => return .None,
     }
     parse_rules_text(text)
-}
-
-/// Just the rules (callers that also need `default` should call
-/// `load_rules_file` once instead — one read, one parse).
-pub fn load_rules(path: str) -> Option<Vec<Rule>> needs { std.sys.Fs } {
-    match load_rules_file(path) {
-        .Some(rf) => .Some(rf.rules),
-        .None => .None,
-    }
-}
-
-/// Just the default action; "tunnel" when the file cannot be read.
-pub fn load_default(path: str) -> str needs { std.sys.Fs } {
-    match load_rules_file(path) {
-        .Some(rf) => rf.default,
-        .None => "tunnel",
-    }
 }
 
 /// True when `host` equals `suffix` or ends with ".suffix" (label boundary,
@@ -517,16 +511,15 @@ test "decide matrix" {
     assert decide(mut_rules, "tunnel", "EXACT.example", .None, .None)
 }
 
-test "rules json parse normalizes and drops junk" {
-    let text = "{\"default\":\" DIRECT \",\"rules\":[{\"kind\":\"Domain-Suffix\",\"value\":\" a.example \",\"action\":\"direct\"},{\"kind\":\"weird\",\"value\":\"x\",\"action\":\"direct\"},{\"kind\":\"ip-cidr\",\"value\":\"\",\"action\":\"tunnel\"},{\"kind\":\"ip-cidr\",\"value\":\"10.0.0.0/8\",\"action\":\"maybe\"},{\"kind\":\"domain\",\"value\":\"ok.example\",\"action\":\"tunnel\"}]}"
-    let rf = parse_rules_text(text) ?? RulesFile { default: "", rules: Vec.new() }
-    assert rf.default == "direct"
-    assert rf.rules.len() == 2
-    let first = rf.rules.get(0) ?? Rule { kind: "", value: "", action: "" }
-    assert first.kind == "domain-suffix"
-    assert first.value == "a.example"
-    assert first.action == "direct"
-    // Garbage JSON -> .None (caller keeps tunnel-everything).
+test "rules are tidied up, and entries with a typo are reported" {
+    let text = "{\"default\":\" DIRECT \",\"rules\":[{\"kind\":\"Domain-Suffix\",\"value\":\" *.A.example \",\"action\":\"direct\"},{\"kind\":\"weird\",\"value\":\"x\",\"action\":\"direct\"},{\"kind\":\"ip-cidr\",\"value\":\"10.0.0.0/40\",\"action\":\"tunnel\"},{\"kind\":\"ip-cidr\",\"value\":\"10.0.0.0/8\",\"action\":\"maybe\"},{\"kind\":\"domain-suffix\",\"value\":\".ir\",\"action\":\"direct\"},{\"kind\":\"ip-cidr\",\"value\":\"192.0.2.7\",\"action\":\"tunnel\"}]}"
+    let assert .Some(p) = parse_rules_text(text)
+    assert p.default == "direct"
+    assert p.rules.map(|r| "${r.kind} ${r.value} ${r.action}") == ["domain-suffix a.example direct", "domain-suffix ir direct", "ip-cidr 192.0.2.7/32 tunnel"].to_vec()
+    assert p.skipped.len() == 3
+    assert p.skipped[0] == "weird x direct"
+    assert !decide(p.rules, "tunnel", "bank.ir", .None, .None)
+    // No JSON at all: the caller tunnels everything.
     assert parse_rules_text("{not json") is .None
 }
 

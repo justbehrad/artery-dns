@@ -23,7 +23,7 @@ pub fn policy(cfg: artery.config.ServerConfig) -> Policy {
 
 /// An entry without decoration: "*.example.com" and ".example.com" both mean
 /// the domain and everything below it.
-fn plain(e: str) -> str {
+pub fn plain(e: str) -> str {
     let t = artery.config.tidy_domain(e)
     if t.starts_with("*.") {
         t[2..t.len()].clone()
@@ -62,8 +62,13 @@ pub fn ip_allowed(p: Policy, host: str, ip: std.sys.IpAddr) -> bool {
 
 /// Whether `e` is an entry that can match something.
 pub fn entry_ok(e: str) -> bool {
+    is_address_range(e) || (!is_address_entry(e) && artery.config.domain_ok(plain(e)))
+}
+
+/// An address, or a range like "10.0.0.0/8" whose length fits the address.
+pub fn is_address_range(e: str) -> bool {
     if !is_address_entry(e) {
-        return artery.config.domain_ok(plain(e))
+        return false
     }
     let parts = e.split("/")
     if parts.len() == 1 {

@@ -53,6 +53,7 @@ pub struct ServerConfig {
     /// Lets clients reach loopback and private addresses from the server. Off:
     /// the PSK opens the internet, not the server's own services.
     pub allow_private_targets: bool = false
+    pub log_time: bool = false     // put the time in front of each log line (journald does that by itself)
 }
 
 /// Client configuration (`client.json`).
@@ -104,6 +105,7 @@ pub struct ClientConfig {
     // --- config work merges textually). Opt-in: empty path = zero writes.
     pub status_json_path: str = ""          // where the client writes status.json; "" = off
     pub status_json_interval_ms: u64 = 1000 // write cadence when the path is set (100..600000)
+    pub log_time: bool = false              // put the time in front of each log line
 }
 
 /// `artery://` share links: the whole client bootstrap in one pasteable string.

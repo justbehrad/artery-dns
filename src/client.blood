@@ -262,15 +262,18 @@ fn load_pool(cfg: artery.config.ClientConfig, mut rs: Resolvers) -> artery.balan
     bal
 }
 
-fn load_split_rules(path: str) -> artery.rules.RulesFile needs { std.sys.Fs, std.sys.Stdio } {
+fn load_split_rules(path: str) -> artery.rules.Parsed needs { std.sys.Fs, std.sys.Stdio } {
     if path.len() > 0 {
         if artery.rules.load_rules_file(path) is .Some(rf) {
             artery.log.info("split rules: ${rf.rules.len()} rules, default ${rf.default} (${path})")
+            for s in rf.skipped.view_of() {
+                artery.log.warn("${path}: cannot use the rule \"${s}\"; skipped")
+            }
             return rf
         }
         artery.log.error("split rules unreadable: ${path}; everything goes through the tunnel")
     }
-    artery.rules.RulesFile { rules: Vec.new(), default: "tunnel" }
+    artery.rules.Parsed { rules: Vec.new(), default: "tunnel", skipped: Vec.new() }
 }
 
 fn open_listener(what: str, text: str, default_port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Stdio, std.os.Libc } {

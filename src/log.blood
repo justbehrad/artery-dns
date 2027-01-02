@@ -46,10 +46,17 @@ fn shown(line: str, level: str) -> bool {
     }
 }
 
-/// Drops the lines that `level` does not ask for.
-pub layer Filter(move level: str): std.sys.Stdio needs { std.sys.Stdio } {
+/// Drops the lines that `level` does not ask for, and puts the time (UTC) in
+/// front of the others if `stamp` is set.
+pub layer Filter(move level: str, stamp: bool): std.sys.Stdio needs { std.sys.Stdio, std.sys.Clock } {
     fn eprintln(s: str) {
-        if shown(s, level) {
+        if !shown(s, level) {
+            return ()
+        }
+        if stamp {
+            let sec = std.time.wall_ns() / 1_000_000_000
+            std.sys.Stdio.eprintln("${std.time.format_rfc3339(std.time.Timestamp { ns: sec * 1_000_000_000 })} $s")
+        } else {
             std.sys.Stdio.eprintln(s)
         }
     }
@@ -70,11 +77,22 @@ test "each level shows what it promises" {
         ("info", "artery: error: E\nartery: warn: W\nartery: I\n"),
         ("debug", "artery: error: E\nartery: warn: W\nartery: I\nartery: debug: D\n"),
     ] {
-        provide { std.sys.Stdio.Capture } {
-            provide { Filter(c.0.clone()) } {
+        provide { std.sys.Stdio.Capture, std.sys.Clock.Live } {
+            provide { Filter(c.0.clone(), false) } {
                 say_all()
             }
             assert std.sys.Stdio.Capture.stderr_text()? == c.1
         }
+    }
+}
+
+test "lines carry the time when asked to" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        provide { Filter("info", true) } {
+            say_all()
+        }
+        let line = std.sys.Stdio.Capture.stderr_text()?.split("\n")[0]
+        assert line.ends_with("Z artery: error: E")
+        assert line.len() == "2027-01-02T03:04:05Z artery: error: E".len()
     }
 }
