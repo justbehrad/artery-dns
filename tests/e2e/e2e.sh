@@ -146,7 +146,8 @@ ok "52 KB multi-packet transfer intact (ACK/reassembly path)"
 step "share link roundtrip"
 LINK=$("$ARTERY" share --config /tmp/artery-e2e/client.json 2>/dev/null | head -1)
 [[ "$LINK" == artery://* ]] || fail "share produced no link"
-"$ARTERY" import --link "$LINK" --out /tmp/artery-e2e/imported.json >/dev/null 2>&1
+"$ARTERY" import "$LINK" --out /tmp/artery-e2e/imported.json --force >/dev/null 2>&1
+"$ARTERY" import "$LINK" --out /tmp/artery-e2e/imported.json >/dev/null 2>&1 && fail "import replaced a config without --force"
 python3 - "$PSK" <<'EOF'
 import json, sys
 c = json.load(open("/tmp/artery-e2e/imported.json"))

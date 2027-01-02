@@ -11,6 +11,7 @@
 ///   client_dns.blood      the local DNS forwarder
 ///   client_tcp.blood      resolvers reached over TCP
 ///   dotransport.blood     resolvers reached over TLS (DoT) and HTTPS (DoH)
+///   client_scan.blood     the resolver scanner, built on the same transports
 ///
 /// Each app connection becomes a tunnel stream. The first bytes of a stream are
 /// a compact target header (socks5.encode_target), so the server knows where to
@@ -113,6 +114,8 @@ pub struct Client {
     pub tls_roots: Option<tls.TrustStore>
     pub probes: Vec<ProbePending>
     pub last_probe_ns: u64
+    /// Answers to scan probes, for the scanner to pick up.
+    pub scan_replies: Vec<ScanReply>
 
     // --- local apps ---
     pub listener: std.os.Fd
@@ -174,10 +177,17 @@ pub struct Resolvers {
     pub tls: Vec<artery.dotransport.TlsSlot>
 }
 
-/// Parses the configured resolvers. Host names are looked up once, here.
+/// Parses the configured resolvers. Host names are looked up once, here. An
+/// entry that is there twice counts once: answers are told apart by address.
 fn load_resolvers(entries: Vec<str>) -> Resolvers needs { std.sys.Dns, std.sys.Stdio } {
     let out = Resolvers { names: Vec.new(), addrs: Vec.new(), transports: Vec.new(), tls: Vec.new() }
+    let seen = Set.new<str>()
     for r in entries.view_of() {
+        let key = canonical_entry(r)
+        if key.len() > 0 && seen.contains(key) {
+            continue ()
+        }
+        seen.insert(key)
         if artery.dotransport.parse_endpoint(r) is .Some(ep) {
             // The connection goes to this address; SNI and the Host header keep
             // the name.
@@ -218,8 +228,8 @@ fn mode_of(text: str) -> u8 {
 }
 
 /// The resolver pool, started with what the last scan found (`history_file`).
-fn load_pool(cfg: artery.config.ClientConfig, names: Vec<str>) -> artery.balancer.Balancer needs { std.sys.Fs, std.sys.Stdio } {
-    let bal = artery.balancer.with_window(artery.balancer.new(names, mode_of(cfg.mode), cfg.mirror_k), cfg.window)
+fn load_pool(cfg: artery.config.ClientConfig, mut rs: Resolvers) -> artery.balancer.Balancer needs { std.sys.Fs, std.sys.Stdio } {
+    let bal = artery.balancer.with_window(artery.balancer.new(rs.names, mode_of(cfg.mode), cfg.mirror_k), cfg.window)
     if cfg.history_file.len() == 0 {
         return bal
     }
@@ -231,12 +241,19 @@ fn load_pool(cfg: artery.config.ClientConfig, names: Vec<str>) -> artery.balance
         },
     }
     let mut_seeded: u64 = 0
-    for i in 0..names.len() {
-        let key = entry_addr_text(names.view_of()[i])
+    for i in 0..rs.names.len() {
+        let key = canonical_entry(rs.names.view_of()[i])
         for r in rows.view_of() {
-            if r.addr == key {
+            // The scan found that this one only works over TCP.
+            let over_tcp = r.addr == "tcp://${key}"
+            if r.addr == key || over_tcp {
                 artery.balancer.seed(mut bal, i, r.rtt_ms, r.tunnel_ok)
+                if over_tcp {
+                    let cells = rs.transports.slice_mut(i, i + 1)
+                    cells[0].prefer_tcp = true
+                }
                 mut_seeded = mut_seeded + 1
+                break ()
             }
         }
     }
@@ -294,12 +311,13 @@ fn die_poller(msg: str) -> std.sys.Poller needs { std.sys.Stdio, std.os.Libc } {
     die_poller(msg)
 }
 
-/// Builds a client from its config and runs the event loop until killed.
-pub fn run(move cfg: artery.config.ClientConfig) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.TlsRoots, std.os.Libc, std.tasks.Tasks, tls.Tls } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
+/// A client with its resolvers and sockets, before anything is sent. .None after
+/// an error in the config. An empty `socks_listen` means no proxies (a scan).
+fn open_client(move cfg: artery.config.ClientConfig) -> Option<Client> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.TlsRoots, std.os.Libc } fails { std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
     let rs = load_resolvers(cfg.resolvers)
     if rs.names.len() == 0 {
         artery.log.error("no usable resolvers in config")
-        return 1
+        return .None
     }
     let psk = artery.config.psk_bytes(cfg.psk)?
     let key_id = artery.cryptoutil.key_id(psk.view_of())?
@@ -311,20 +329,20 @@ pub fn run(move cfg: artery.config.ClientConfig) -> u8 needs { std.sys.Net, std.
         let t = artery.dotransport.load_trust()
         if t is .None {
             artery.log.error("tls:// and https:// resolvers need root certificates and none were found; install ca-certificates or set SSL_CERT_FILE")
-            return 1
+            return .None
         }
         t
     } else {
         .None
     }
-    let bal = load_pool(cfg, rs.names)
+    let bal = load_pool(cfg, mut rs)
     let split = load_split_rules(cfg.rules_file)
     let mtu = artery.config.uplink_mtu(cfg.domain, cfg.query_payload)
     let v4 = rs.addrs.any(|a| std.sys.SocketAddr.family(a) is .V4)
     let v6 = rs.addrs.any(|a| std.sys.SocketAddr.family(a) is .V6)
     // From here on everything that can fail ends the process.
     let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => die_poller("artery: cannot open poll queue") }
-    let listener = open_listener("socks_listen", cfg.socks_listen, 1080)
+    let listener = if cfg.socks_listen.len() > 0 { open_listener("socks_listen", cfg.socks_listen, 1080) } else { open_udp(.V4, false) }
     let http_listener = if cfg.http_listen.len() > 0 { open_listener("http_listen", cfg.http_listen, 8080) } else { open_udp(.V4, false) }
     let fwd = bind_dns_forwarder(cfg)
     let now = now_ns()
@@ -376,6 +394,7 @@ pub fn run(move cfg: artery.config.ClientConfig) -> u8 needs { std.sys.Net, std.
         tls_roots: roots,
         probes: Vec.new(),
         last_probe_ns: 0,
+        scan_replies: Vec.new(),
         listener: listener,
         http_listener: http_listener,
         conns: Vec.new(),
@@ -393,6 +412,15 @@ pub fn run(move cfg: artery.config.ClientConfig) -> u8 needs { std.sys.Net, std.
     }
     new_session(mut cl)
     watch_all(mut cl, v4, v6)
+    .Some(cl)
+}
+
+/// Runs a client until it is killed.
+pub fn run(move cfg: artery.config.ClientConfig) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.TlsRoots, std.os.Libc, std.tasks.Tasks, tls.Tls } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
+    let cl = match open_client(move cfg)? {
+        .Some(v) => v,
+        .None => return 1,
+    }
     if cl.cfg.http_listen.len() > 0 {
         artery.log.info("http proxy on ${cl.cfg.http_listen} (CONNECT, http://, /pac)")
     }
@@ -412,7 +440,9 @@ pub fn run(move cfg: artery.config.ClientConfig) -> u8 needs { std.sys.Net, std.
 }
 
 fn watch_all(mut cl: Client, v4: bool, v6: bool) needs { std.sys.Poll } {
-    artery.netio.watch(mut cl.poll, cl.listener.borrow().raw_fd().to_u64(), TOKEN_LISTENER, true, false)
+    if cl.cfg.socks_listen.len() > 0 {
+        artery.netio.watch(mut cl.poll, cl.listener.borrow().raw_fd().to_u64(), TOKEN_LISTENER, true, false)
+    }
     if v4 {
         artery.netio.watch(mut cl.poll, cl.udp.borrow().raw_fd().to_u64(), TOKEN_UDP, true, false)
     }
@@ -454,7 +484,7 @@ fn serve(mut cl: Client, desk: artery.lookup.Desk) needs { std.sys.Net, std.sys.
     loop {
         for host in cl.to_look_up.view_of() {
             if !artery.lookup.ask(desk, host) {
-                artery.log.warn("too many name lookups at once; dropping ${host}")
+                artery.log.warn("too many name lookups at once; dropping one")
             }
         }
         cl.to_look_up.clear()
@@ -553,7 +583,7 @@ fn housekeeping(mut cl: Client, mut last: Clockwork, now: u64) needs { std.sys.N
         last.sample_ns = now
         artery.hud.sample(mut cl.hud_state, cl.stats.bytes_up, cl.stats.bytes_down, now)
     }
-    if cl.cfg.verbose && artery.log.enabled("info", cl.cfg.log_level) && now >= last.stats_ns + 10_000_000_000 {
+    if cl.cfg.verbose && now >= last.stats_ns + 10_000_000_000 {
         last.stats_ns = now
         artery.log.info("client ${stats_line(cl)} | ${artery.balancer.summary(cl.bal, now)}")
     }
@@ -578,17 +608,35 @@ fn housekeeping(mut cl: Client, mut last: Clockwork, now: u64) needs { std.sys.N
 
 // ---- what the outside sees ----
 
-/// Canonical "ip:port" text for a resolver entry as configured ("1.1.1.1",
-/// "tcp://9.9.9.9:5353", "udp://8.8.8.8"), matching the scanner's addresses so
-/// that history files seed the right rows. Unparseable entries return "".
-pub fn entry_addr_text(entry: str) -> str {
-    let mut_rest = entry.clone()
-    if mut_rest.starts_with("udp://") || mut_rest.starts_with("tcp://") {
-        mut_rest = mut_rest[6..mut_rest.len()].clone()
+/// The one spelling of a resolver entry: "1.1.1.1:53" for plain DNS,
+/// "tcp://1.1.1.1:53", "tls://dns.google:853", "https://dns.google:443/dns-query".
+/// Scan results and history files use it, so they match the config however that
+/// is written. "" for what is no resolver.
+pub fn canonical_entry(entry: str) -> str {
+    if artery.dotransport.parse_endpoint(entry) is .Some(ep) {
+        let host = if ep.host.contains(":") { "[${ep.host}]" } else { ep.host.clone() }
+        return if ep.dot { "tls://${host}:${ep.port}" } else { "https://${host}:${ep.port}${ep.path}" }
     }
-    match artery.config.parse_host_port(mut_rest, 53) {
-        .Some(p) => std.sys.SocketAddr.text(std.sys.SocketAddr.from_ip(p.0, p.1)),
+    match artery.dnstransport.parse_resolver(entry, 53) {
+        .Some(p) => "${if p.2 { "tcp://" } else { "" }}${std.sys.SocketAddr.text(std.sys.SocketAddr.from_ip(p.0, p.1))}",
         .None => "",
+    }
+}
+
+test "one spelling per resolver" {
+    for c in [
+        ("1.1.1.1", "1.1.1.1:53"),
+        ("udp://1.1.1.1:53", "1.1.1.1:53"),
+        ("tcp://9.9.9.9", "tcp://9.9.9.9:53"),
+        ("2001:db8::1", "[2001:db8::1]:53"),
+        ("tls://DNS.Google", "tls://dns.google:853"),
+        ("tls://[2001:db8::1]", "tls://[2001:db8::1]:853"),
+        ("https://1.1.1.1", "https://1.1.1.1:443/dns-query"),
+        ("https://dns.example:8443/q", "https://dns.example:8443/q"),
+        ("dns.google", ""),
+    ] {
+        assert canonical_entry(c.0) == c.1
+        assert c.1 == "" || canonical_entry(c.1) == c.1
     }
 }
 

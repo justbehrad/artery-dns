@@ -1,0 +1,244 @@
+/// From config files and command line options to a checked config.
+///
+/// Everything that goes wrong on the way is said, with the file and the line.
+/// An unreadable or broken file used to count as an empty one.
+namespace artery.load
+
+/// Options that change a client config.
+pub fn client_options() -> artery.args.Known {
+    artery.args.known(
+        ["--config", "--profile", "--preset", "--domain", "--psk", "--socks", "--http", "--dns", "--rules", "--mode", "--socks-user", "--socks-pass", "--log-level", "--resolvers", "--resolver-file", "--tls-sni-override", "--status-json"],
+        ["--query-payload", "--down-payload", "--window", "--scan-interval", "--status-json-interval"],
+        ["--hud", "--verbose", "--tls-insecure"],
+    )
+}
+
+/// Options that change a server config.
+pub fn server_options() -> artery.args.Known {
+    artery.args.known(["--config", "--domain", "--psk", "--ns-host", "--listen", "--listen-tcp", "--upstream", "--log-level", "--admin-listen", "--control-token"], [], ["--verbose"])
+}
+
+/// A config file's text, or .None after saying why it cannot be read.
+fn read_file(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: kind, .. } => {
+            artery.log.error("cannot read ${path} (${kind})")
+            return .None
+        },
+        std.Malformed { at: at } => {
+            artery.log.error("${path} is not UTF-8 text (byte ${at})")
+            return .None
+        },
+    }
+    // Windows editors put a byte order mark in front.
+    .Some(text.replace("\u{FEFF}", ""))
+}
+
+fn config_problem(path: str, text: str, bad: std.json.Bad) -> str {
+    "${path}: ${std.json.Bad.format_in(bad, std.bytes.of_str(text).view_of())}"
+}
+
+/// Keys of the object in `text` that `defaults` (the same object with every key
+/// in it) does not have.
+fn unknown_keys(text: str, defaults: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let have = std.json.decode<std.json.Value>(text) catch { std.json.Bad { .. } => return out }
+    let known = std.json.decode<std.json.Value>(defaults) catch { std.json.Bad { .. } => return out }
+    match have {
+        .Object { keys: keys, .. } => for i in 0..keys.len() {
+            let key = keys.get(i).clone()
+            let _ = std.json.Value.get(known, key) catch { std.NotFound {} => {
+                out.push(key)
+                continue ()
+            } }
+        },
+        _ => (),
+    }
+    out
+}
+
+fn warn_unknown(path: str, text: str, defaults: str) needs { std.sys.Stdio } {
+    for key in unknown_keys(text, defaults).view_of() {
+        artery.log.warn("${path}: there is no setting called \"${key}\"; ignored")
+    }
+}
+
+/// The home directory; Windows calls it differently.
+fn home() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? "."
+}
+
+/// The file `--config` names, or `--profile NAME` in ~/.artery/profiles.
+fn config_path(o: artery.args.Options) -> str needs { std.sys.Env } {
+    if artery.args.text(o, "--config") is .Some(p) {
+        return p
+    }
+    match artery.args.text(o, "--profile") {
+        .Some(name) => "${home()}/.artery/profiles/${name}.json",
+        .None => "",
+    }
+}
+
+/// The client config: the file or profile, then `--preset`, then the options.
+/// .None after an error.
+pub fn client(o: artery.args.Options) -> Option<artery.config.ClientConfig> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let path = config_path(o)
+    let mut_cfg = artery.config.default_client_cfg()
+    if path.len() > 0 {
+        let text = read_file(path)?
+        mut_cfg = std.json.decode<artery.config.ClientConfig>(text) catch { bad => {
+            artery.log.error(config_problem(path, text, bad))
+            return .None
+        } }
+        warn_unknown(path, text, std.json.encode<artery.config.ClientConfig>(artery.config.default_client_cfg()))
+    }
+    if artery.args.text(o, "--preset") is .Some(name) {
+        if !artery.config.one_of(name, artery.config.PRESETS) {
+            artery.log.error("there is no preset \"${name}\" (${std.text.join(artery.config.PRESETS.to_vec(), ", ")})")
+            return .None
+        }
+        mut_cfg = artery.config.apply_preset(mut_cfg, name)
+    }
+    client_overrides(mut_cfg, o)
+}
+
+fn client_overrides(move cfg: artery.config.ClientConfig, o: artery.args.Options) -> Option<artery.config.ClientConfig> needs { std.sys.Fs, std.sys.Stdio } {
+    cfg.domain = artery.args.text(o, "--domain") ?? cfg.domain
+    cfg.psk = artery.args.text(o, "--psk") ?? cfg.psk
+    cfg.socks_listen = artery.args.text(o, "--socks") ?? cfg.socks_listen
+    cfg.http_listen = artery.args.text(o, "--http") ?? cfg.http_listen
+    cfg.dns_listen = artery.args.text(o, "--dns") ?? cfg.dns_listen
+    cfg.rules_file = artery.args.text(o, "--rules") ?? cfg.rules_file
+    cfg.mode = artery.args.text(o, "--mode") ?? cfg.mode
+    cfg.query_payload = artery.args.number(o, "--query-payload") ?? cfg.query_payload
+    cfg.down_payload = artery.args.number(o, "--down-payload") ?? cfg.down_payload
+    cfg.window = artery.args.number(o, "--window") ?? cfg.window
+    cfg.scan_interval_ms = artery.args.number(o, "--scan-interval") ?? cfg.scan_interval_ms
+    cfg.socks_user = artery.args.text(o, "--socks-user") ?? cfg.socks_user
+    cfg.socks_pass = artery.args.text(o, "--socks-pass") ?? cfg.socks_pass
+    cfg.log_level = artery.args.text(o, "--log-level") ?? cfg.log_level
+    cfg.tls_sni_override = artery.args.text(o, "--tls-sni-override") ?? cfg.tls_sni_override
+    cfg.status_json_path = artery.args.text(o, "--status-json") ?? cfg.status_json_path
+    cfg.status_json_interval_ms = artery.args.number(o, "--status-json-interval") ?? cfg.status_json_interval_ms
+    cfg.tls_insecure = cfg.tls_insecure || artery.args.has(o, "--tls-insecure")
+    cfg.hud = cfg.hud || artery.args.has(o, "--hud")
+    cfg.verbose = cfg.verbose || artery.args.has(o, "--verbose")
+    if artery.args.has(o, "--lang") {
+        cfg.lang = artery.args.lang(o)
+    }
+    if artery.args.has(o, "--resolvers") || artery.args.has(o, "--resolver-file") {
+        cfg.resolvers = resolvers(o)?
+    }
+    cfg.domain = artery.config.tidy_domain(cfg.domain)
+    .Some(cfg)
+}
+
+/// The resolvers the options name: `--resolvers a,b,c`, and one per line in
+/// `--resolver-file`. .None after an error.
+pub fn resolvers(o: artery.args.Options) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Stdio } {
+    let out = split_list(artery.args.text(o, "--resolvers") ?? "")
+    if artery.args.text(o, "--resolver-file") is .Some(path) {
+        out.append_cloned(list_lines(read_file(path)?))
+    }
+    .Some(out)
+}
+
+pub fn split_list(text: str) -> Vec<str> {
+    text.split(",").map(|p| p.trim().clone()).filter(|p| p.len() > 0)
+}
+
+/// The entries of a list file; "#" and ";" start comments.
+pub fn list_lines(text: str) -> Vec<str> {
+    text.lines().map(|l| l.trim().clone()).filter(|l| l.len() > 0 && !l.starts_with("#") && !l.starts_with(";"))
+}
+
+/// The server config: the file, then the options. .None after an error.
+pub fn server(o: artery.args.Options) -> Option<artery.config.ServerConfig> needs { std.sys.Fs, std.sys.Stdio } {
+    let mut_cfg = artery.config.default_server_cfg()
+    if artery.args.text(o, "--config") is .Some(path) {
+        let text = read_file(path)?
+        mut_cfg = std.json.decode<artery.config.ServerConfig>(text) catch { bad => {
+            artery.log.error(config_problem(path, text, bad))
+            return .None
+        } }
+        warn_unknown(path, text, std.json.encode<artery.config.ServerConfig>(artery.config.default_server_cfg()))
+    }
+    let cfg = mut_cfg
+    cfg.domain = artery.config.tidy_domain(artery.args.text(o, "--domain") ?? cfg.domain)
+    cfg.psk = artery.args.text(o, "--psk") ?? cfg.psk
+    cfg.ns_host = artery.config.tidy_domain(artery.args.text(o, "--ns-host") ?? cfg.ns_host)
+    cfg.listen = artery.args.text(o, "--listen") ?? cfg.listen
+    cfg.listen_tcp = artery.args.text(o, "--listen-tcp") ?? cfg.listen_tcp
+    cfg.upstream = artery.args.text(o, "--upstream") ?? cfg.upstream
+    cfg.log_level = artery.args.text(o, "--log-level") ?? cfg.log_level
+    cfg.admin_listen = artery.args.text(o, "--admin-listen") ?? cfg.admin_listen
+    cfg.control_token = artery.args.text(o, "--control-token") ?? cfg.control_token
+    cfg.verbose = cfg.verbose || artery.args.has(o, "--verbose")
+    .Some(cfg)
+}
+
+priv fn options(args: [str], k: artery.args.Known) -> artery.args.Options {
+    match artery.args.read(args, k) {
+        .Ok(o) => o,
+        .Err(_) => artery.args.Options { values: Map.new(), free: Vec.new() },
+    }
+}
+
+test "a broken client.json is an error with its place, not the defaults" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("/c.json", std.bytes.of_str("{\n  \"domain\": \"t.example.com\",\n  \"window\": \"abc\"\n}"))?
+        assert client(options(["--config", "/c.json"], client_options())) is .None
+        let said = std.sys.Stdio.Capture.stderr_text()?
+        assert said.contains("/c.json")
+        assert said.contains("window")
+        assert said.contains("3:")
+        assert client(options(["--config", "/missing.json"], client_options())) is .None
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot read /missing.json")
+    }
+}
+
+test "a file from a Windows editor loads, a misspelled key is mentioned" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("/c.json", std.bytes.of_str("\u{FEFF}{\"domain\": \"T.Example.com.\", \"resolver\": [\"1.1.1.1\"]}"))?
+        let assert .Some(cfg) = client(options(["--config", "/c.json"], client_options()))
+        assert cfg.domain == "t.example.com"
+        assert cfg.resolvers.len() == 0
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("no setting called \"resolver\"")
+    }
+}
+
+test "options win over the file, and a preset sits between them" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("/c.json", std.bytes.of_str("{\"domain\": \"a.example.com\", \"window\": 20, \"poll_ms\": 90}"))?
+        std.sys.Fs.write("/r.txt", std.bytes.of_str("# mine\n9.9.9.9\n\n ; no\n tcp://8.8.8.8 \n"))?
+        let assert .Some(cfg) = client(options(["--config", "/c.json", "--preset", "stealth", "--window", "12", "--mode", "mirror", "--resolvers", "1.1.1.1, 1.0.0.1", "--resolver-file", "/r.txt", "--hud", "--lang", "fa"], client_options()))
+        assert cfg.domain == "a.example.com"
+        assert cfg.window == 12
+        assert cfg.poll_ms == 150
+        assert cfg.mode == "mirror"
+        assert cfg.resolvers == ["1.1.1.1", "1.0.0.1", "9.9.9.9", "tcp://8.8.8.8"].to_vec()
+        assert cfg.hud
+        assert cfg.lang == "fa"
+        assert client(options(["--preset", "turbo"], client_options())) is .None
+        assert client(options(["--resolver-file", "/none.txt"], client_options())) is .None
+    }
+}
+
+test "profiles live in the home directory, also on Windows" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("USERPROFILE", "C:/Users/me")
+        assert config_path(options(["--profile", "home"], client_options())) == "C:/Users/me/.artery/profiles/home.json"
+    }
+}
+
+test "the server's options reach its config" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let assert .Some(cfg) = server(options(["--domain", "T.example.com", "--ns-host", "ns1.example.com", "--admin-listen", "127.0.0.1:9053", "--control-token", "0123456789abcdef"], server_options()))
+        assert cfg.domain == "t.example.com"
+        assert cfg.ns_host == "ns1.example.com"
+        assert cfg.admin_listen == "127.0.0.1:9053" // both were ignored
+        assert cfg.control_token == "0123456789abcdef"
+        std.sys.Fs.write("/s.json", std.bytes.of_str("{\"domain\": \"t.example.com\", "))?
+        assert server(options(["--config", "/s.json"], server_options())) is .None
+    }
+}

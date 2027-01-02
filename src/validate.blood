@@ -1,0 +1,310 @@
+/// What a config has to satisfy before anything starts. Every problem is
+/// reported, each with the key it is about.
+namespace artery.config
+
+pub const MODES: [str; 4] = ["failover", "roundrobin", "mirror", "aggregate"]
+
+fn in_range(mut problems: Vec<str>, key: str, value: u64, low: u64, high: u64) {
+    if value < low || value > high {
+        problems.push("${key} must be between ${low} and ${high} (got ${value})")
+    }
+}
+
+fn is_psk(text: str) -> bool {
+    let _ = psk_bytes(text) catch { std.Malformed { .. } => return false }
+    true
+}
+
+/// A listening address: a literal address and a port.
+fn is_listen(text: str) -> bool {
+    parse_host_port(text, 1) is .Some
+}
+
+/// Limits both ends share.
+fn check_common(mut problems: Vec<str>, window: u64, initial_window: u64, rto_min_ms: u64, rto_max_ms: u64, down_payload: u64, edns_size: u16, dial_timeout_ms: u64, log_level: str) {
+    in_range(mut problems, "window", window, 1, artery.sess.SPAN)
+    in_range(mut problems, "initial_window", initial_window, 1, std.num.max(window, 1))
+    in_range(mut problems, "rto_min_ms", rto_min_ms, 50, 30_000)
+    in_range(mut problems, "rto_max_ms", rto_max_ms, std.num.max(rto_min_ms, 50), 60_000)
+    in_range(mut problems, "down_payload", down_payload, 100, 65_000)
+    if edns_size < 512 {
+        problems.push("edns_size must be at least 512 (got ${edns_size})")
+    }
+    in_range(mut problems, "dial_timeout_ms", dial_timeout_ms, artery.dialq.MIN_TIMEOUT_MS, artery.dialq.MAX_TIMEOUT_MS)
+    if !one_of(log_level, artery.log.LEVELS) {
+        problems.push("log_level must be quiet, error, info or debug (got \"${log_level}\")")
+    }
+}
+
+/// One message per problem; empty = ready to start.
+pub fn validate_client(cfg: ClientConfig) -> Vec<str> {
+    let problems = Vec.new<str>()
+    if !domain_ok(cfg.domain) {
+        problems.push("domain must be the tunnel domain, like t.yourdomain.com (got \"${cfg.domain}\")")
+    } else if uplink_budget(cfg.domain) < MIN_PLAINTEXT {
+        problems.push("the tunnel domain ${cfg.domain} is too long: it leaves no room for data in a DNS name; use a shorter one")
+    }
+    if !is_psk(cfg.psk) {
+        problems.push("psk must be the output of `artery keygen`, the same as on the server")
+    }
+    if cfg.resolvers.len() == 0 {
+        problems.push("resolvers is empty: name at least one DNS resolver")
+    }
+    for r in cfg.resolvers.view_of() {
+        if !resolver_entry_ok(r) {
+            problems.push("bad resolver entry: ${r} (use ip, ip:port, tcp://ip, tls://name or https://name/path)")
+        }
+    }
+    if !one_of(cfg.mode, MODES) {
+        problems.push("mode must be failover, roundrobin, mirror or aggregate (got \"${cfg.mode}\")")
+    }
+    in_range(mut problems, "mirror_k", cfg.mirror_k, 1, 16)
+    if cfg.query_payload != 0 && cfg.query_payload < MIN_PLAINTEXT {
+        problems.push("query_payload must be 0 (automatic) or at least ${MIN_PLAINTEXT} (got ${cfg.query_payload})")
+    }
+    check_common(mut problems, cfg.window, cfg.initial_window, cfg.rto_min_ms, cfg.rto_max_ms, cfg.down_payload, cfg.edns_size, cfg.dial_timeout_ms, cfg.log_level)
+    in_range(mut problems, "poll_ms", cfg.poll_ms, 10, 60_000)
+    in_range(mut problems, "idle_poll_ms", cfg.idle_poll_ms, 100, 300_000)
+    // The server forgets a client it has not heard of for ten minutes.
+    in_range(mut problems, "idle_backoff_max_ms", cfg.idle_backoff_max_ms, std.num.min(cfg.idle_poll_ms, 300_000), 300_000)
+    in_range(mut problems, "timeout_ms", cfg.timeout_ms, 100, 30_000)
+    if !is_listen(cfg.socks_listen) {
+        problems.push("socks_listen must be an address like 127.0.0.1:1080 (got \"${cfg.socks_listen}\")")
+    }
+    if cfg.http_listen.len() > 0 && !is_listen(cfg.http_listen) {
+        problems.push("http_listen must be an address like 127.0.0.1:8080, or empty (got \"${cfg.http_listen}\")")
+    }
+    if cfg.dns_listen.len() > 0 {
+        if !is_listen(cfg.dns_listen) {
+            problems.push("dns_listen must be an address like 127.0.0.1:5353, or empty (got \"${cfg.dns_listen}\")")
+        }
+        if parse_host_port(cfg.dns_forward, 53) is .None {
+            problems.push("dns_forward must be the address of a DNS server, like 1.1.1.1:53 (got \"${cfg.dns_forward}\")")
+        }
+    }
+    // RFC 1929 gives each of them one length byte.
+    if cfg.socks_user.len() > 255 || cfg.socks_pass.len() > 255 {
+        problems.push("socks_user and socks_pass may be at most 255 bytes long")
+    }
+    if (cfg.socks_user.len() == 0) != (cfg.socks_pass.len() == 0) {
+        problems.push("socks_user and socks_pass only work together: set both or none")
+    }
+    if cfg.lang != "en" && cfg.lang != "fa" {
+        problems.push("lang must be \"en\" or \"fa\" (got \"${cfg.lang}\")")
+    }
+    if cfg.tls_sni_override.len() > 0 {
+        if !sni_override_ok(cfg.tls_sni_override) {
+            problems.push("bad tls_sni_override: ${cfg.tls_sni_override} (use a lower-case host name or an address)")
+        }
+        if !cfg.resolvers.any(|r| r.starts_with("tls://") || r.starts_with("https://")) {
+            problems.push("tls_sni_override has no effect without tls:// or https:// resolvers: remove it or add one")
+        }
+    }
+    if cfg.tls_insecure {
+        problems.push("tls_insecure is not supported: certificates are always checked. Remove it; a tls_sni_override needs a server whose certificate covers that name (docs/HYBRID-TRANSPORTS.md)")
+    }
+    if cfg.status_json_path.len() > 0 {
+        in_range(mut problems, "status_json_interval_ms", cfg.status_json_interval_ms, 100, 600_000)
+    }
+    problems
+}
+
+/// One message per problem; empty = ready to start.
+pub fn validate_server(cfg: ServerConfig) -> Vec<str> {
+    let problems = Vec.new<str>()
+    if !domain_ok(cfg.domain) {
+        problems.push("domain must be the tunnel domain, like t.yourdomain.com (got \"${cfg.domain}\")")
+    }
+    if cfg.psk.len() == 0 && cfg.psks.len() == 0 {
+        problems.push("no key: set psk (the output of `artery keygen`) or psks")
+    }
+    if cfg.psk.len() > 0 && !is_psk(cfg.psk) {
+        problems.push("psk must be the output of `artery keygen`")
+    }
+    let names = Set.new<str>()
+    for p in cfg.psks.view_of() {
+        if !is_psk(p.key) {
+            problems.push("psks: the key of \"${p.name}\" must be the output of `artery keygen`")
+        }
+        if p.name.len() == 0 || names.contains(p.name) {
+            problems.push("psks: every entry needs a name of its own (\"${p.name}\")")
+        }
+        names.insert(p.name.clone())
+    }
+    if cfg.ns_host.len() > 0 && !domain_ok(cfg.ns_host) {
+        problems.push("ns_host must be a host name like ns1.yourdomain.com (got \"${cfg.ns_host}\")")
+    }
+    if !is_listen(cfg.listen) {
+        problems.push("listen must be an address like 0.0.0.0:53 (got \"${cfg.listen}\")")
+    }
+    if cfg.listen_tcp.len() > 0 && cfg.listen_tcp != LISTEN_TCP_SAME && !is_listen(cfg.listen_tcp) {
+        problems.push("listen_tcp must be \"same\", an address like 0.0.0.0:53, or empty (got \"${cfg.listen_tcp}\")")
+    }
+    if cfg.upstream != "direct" && !is_fixed_upstream(cfg.upstream) {
+        problems.push("upstream must be \"direct\" or \"tcp:host:port\" (got \"${cfg.upstream}\")")
+    }
+    for e in cfg.allow_targets.view_of() {
+        check_target(mut problems, "allow_targets", e)
+    }
+    for e in cfg.blocked_targets.view_of() {
+        check_target(mut problems, "blocked_targets", e)
+    }
+    in_range(mut problems, "max_sessions", cfg.max_sessions, 1, 65_536)
+    check_common(mut problems, cfg.window, cfg.initial_window, cfg.rto_min_ms, cfg.rto_max_ms, cfg.down_payload, cfg.edns_size, cfg.dial_timeout_ms, cfg.log_level)
+    if cfg.admin_listen.len() > 0 {
+        if !is_loopback(cfg.admin_listen) {
+            problems.push("admin_listen must be a loopback address, because it can reconfigure the server (got \"${cfg.admin_listen}\")")
+        }
+        if cfg.control_token.len() < 16 {
+            problems.push("control_token must have at least 16 characters when admin_listen is set (the output of `artery keygen` will do)")
+        }
+    }
+    problems
+}
+
+/// An egress entry that can never match would look like protection and be none.
+fn check_target(mut problems: Vec<str>, key: str, entry: str) {
+    if !artery.egress.entry_ok(entry) {
+        problems.push("${key}: \"${entry}\" is neither a domain nor an address range like 10.0.0.0/8")
+    }
+}
+
+fn is_fixed_upstream(text: str) -> bool {
+    if !text.starts_with("tcp:") {
+        return false
+    }
+    let rest = text[4..text.len()].clone()
+    if parse_host_port(rest, 0) is .Some(at) {
+        return at.1 != 0
+    }
+    let parts = rest.split(":")
+    if parts.len() != 2 || !host_name_ok(tidy_domain(parts[0])) {
+        return false
+    }
+    let port = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } => 0, std.Overflow {} => 0 }
+    port > 0 && port <= 65535
+}
+
+/// Whether a listening address is only reachable from this computer.
+pub fn is_loopback(text: str) -> bool {
+    match parse_host_port(text, 1) {
+        .Some((.V4(v4), _)) => v4.octets()[0] == 127,
+        .Some((.V6(v6), _)) => v6 == std.sys.Ipv6Addr.from_octets([0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+        .None => false,
+    }
+}
+
+priv fn good_client() -> ClientConfig {
+    ClientConfig { domain: "t.example.com", psk: b64_encode(Vec.filled<u8>(32, 9u8)), resolvers: ["1.1.1.1"].to_vec() }
+}
+
+priv fn good_server() -> ServerConfig {
+    ServerConfig { domain: "t.example.com", psk: b64_encode(Vec.filled<u8>(32, 9u8)) }
+}
+
+/// The problems of a config must be exactly one, about `key`.
+priv fn only(problems: Vec<str>, key: str) -> bool {
+    problems.len() == 1 && (problems.get(0) ?? "").contains(key)
+}
+
+test "a minimal config is enough, on both sides" {
+    assert validate_client(good_client()).len() == 0
+    assert validate_server(good_server()).len() == 0
+    assert validate_client(ClientConfig {}).len() == 3
+    assert validate_server(ServerConfig {}).len() == 2
+}
+
+test "client: each wrong value is named" {
+    let c = good_client()
+    c.mode = "fastest" // used to mean failover
+    assert only(validate_client(c), "mode")
+    let c = good_client()
+    c.window = 500 // used to be cut to 64
+    assert only(validate_client(c), "window")
+    let c = good_client()
+    c.poll_ms = 0
+    assert only(validate_client(c), "poll_ms")
+    let c = good_client()
+    c.idle_backoff_max_ms = 3_600_000
+    assert only(validate_client(c), "idle_backoff_max_ms")
+    let c = good_client()
+    c.rto_min_ms = 5000
+    assert only(validate_client(c), "rto_max_ms")
+    let c = good_client()
+    c.socks_user = "me" // used to start without any password
+    assert only(validate_client(c), "socks_pass")
+    let c = good_client()
+    c.socks_listen = "localhost"
+    assert only(validate_client(c), "socks_listen")
+    let c = good_client()
+    c.dns_listen = "127.0.0.1:5353"
+    c.dns_forward = "dns.google"
+    assert only(validate_client(c), "dns_forward")
+    let c = good_client()
+    c.dial_timeout_ms = 50
+    assert only(validate_client(c), "dial_timeout_ms")
+    let c = good_client()
+    c.log_level = "trace"
+    assert only(validate_client(c), "log_level")
+}
+
+test "client: the query size follows the domain" {
+    let c = good_client()
+    c.query_payload = 7
+    assert only(validate_client(c), "query_payload")
+    // More than the domain allows is a limit that never applies, not an error.
+    c.query_payload = 500
+    assert validate_client(c).len() == 0
+    // A domain that fills the name leaves nothing for data.
+    let label = Vec.filled<u8>(60, 97u8).to_str()?
+    c.domain = "${label}.${label}.${label}.com"
+    assert only(validate_client(c), "too long")
+}
+
+test "client: the SNI override needs a TLS resolver, and certificates are checked" {
+    let c = good_client()
+    c.tls_sni_override = "permitted.example.com"
+    assert only(validate_client(c), "no effect")
+    c.resolvers = ["tls://9.9.9.9"].to_vec()
+    assert validate_client(c).len() == 0
+    c.tls_sni_override = " decoy.example.com"
+    assert only(validate_client(c), "tls_sni_override")
+    let c = good_client()
+    c.tls_insecure = true
+    assert only(validate_client(c), "tls_insecure")
+}
+
+test "server: each wrong value is named" {
+    let s = good_server()
+    s.upstream = "127.0.0.1:22" // used to mean direct
+    assert only(validate_server(s), "upstream")
+    for good in ["tcp:127.0.0.1:22", "tcp:db.example.com:5432", "tcp:[::1]:80", "tcp:localhost:80"] {
+        s.upstream = good.clone()
+        assert validate_server(s).len() == 0
+    }
+    for bad in ["tcp:", "tcp:127.0.0.1", "tcp:host name:80", "tcp:db.example.com:0"] {
+        s.upstream = bad.clone()
+        assert only(validate_server(s), "upstream")
+    }
+    let s = good_server()
+    s.blocked_targets = ["10.0.0.0/99"].to_vec() // used to block nothing
+    assert only(validate_server(s), "blocked_targets")
+    s.blocked_targets = ["10.0.0.0/8", "example.com", "2001:db8::/32", "192.0.2.7"].to_vec()
+    assert validate_server(s).len() == 0
+    let s = good_server()
+    s.max_sessions = 0
+    assert only(validate_server(s), "max_sessions")
+    let s = good_server()
+    s.psks = [PskEntry { name: "a", key: s.psk.clone() }, PskEntry { name: "a", key: s.psk.clone() }].to_vec()
+    assert only(validate_server(s), "psks")
+    let s = good_server()
+    s.admin_listen = "0.0.0.0:9053"
+    s.control_token = "0123456789abcdef"
+    assert only(validate_server(s), "admin_listen")
+    for local in ["127.0.0.1:9053", "127.1.2.3:9053", "[::1]:9053"] {
+        s.admin_listen = local.clone()
+        assert validate_server(s).len() == 0
+    }
+    s.control_token = "short"
+    assert only(validate_server(s), "control_token")
+}

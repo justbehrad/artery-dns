@@ -118,6 +118,16 @@ pub struct ShareConfig {
     pub tls_sni_override: str = ""  // C2: decoy SNI; links from older versions omit it and decode as off
 }
 
+/// Whether `text` is in `list`.
+pub fn one_of(text: str, list: [str]) -> bool {
+    for l in list {
+        if l == text {
+            return true
+        }
+    }
+    false
+}
+
 /// Base64 (standard alphabet, no padding) helpers used for PSKs and key output.
 pub fn b64_encode(data: [u8]) -> str {
     let n = std.enc.base64_encoded_len(data.len(), std.enc.Base64.StandardNoPad)
@@ -192,28 +202,37 @@ pub fn stub_ip() -> std.sys.IpAddr {
     std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([0u8, 0, 0, 0]))
 }
 
-/// Decodes the base64 PSK; enforces the 32-byte length.
+/// Decodes the base64 PSK, with or without the "=" at its end; enforces the
+/// 32-byte length.
 pub fn psk_bytes(psk_b64: str) -> Vec<u8> fails { std.Malformed } {
-    let raw = b64_decode(psk_b64)?
+    let raw = b64_decode(psk_b64.trim().replace("=", ""))?
     if raw.len() != artery.cryptoutil.PSK_LEN {
         fail std.Malformed { at: 0 }
     }
     raw
 }
 
+/// A domain as people type it, in the one form the rest of the code expects:
+/// lower case, no final dot, no blanks around it.
+pub fn tidy_domain(text: str) -> str {
+    let t = std.text.ascii_lower_str(text.trim())
+    if t.ends_with(".") { t[0..t.len() - 1].clone() } else { t }
+}
+
 /// True for a syntactically plausible tunnel domain ("t.example.com").
 pub fn domain_ok(domain: str) -> bool {
-    if domain.len() < 3 {
-        return false
-    }
-    for label in domain.split(".") {
+    domain.len() >= 3 && domain.contains(".") && host_name_ok(domain)
+}
+
+/// True for a host name in lower case, also one without dots ("localhost").
+pub fn host_name_ok(name: str) -> bool {
+    for label in name.split(".") {
         if label.len() == 0 || label.len() > 63 {
             return false
         }
         for i in 0..label.len() {
             let c = label.byte(i)
-            let ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45
-            if !ok {
+            if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45) {
                 return false
             }
         }
@@ -324,9 +343,10 @@ test "a full DATA packet fits the query name for every domain" {
     assert uplink_mtu("t.example.com", 60) == 52
 }
 
-/// Applies a named profile:
-///
-///   stealth | balanced | fast | blackout | whitelist | public
+/// The names `--preset` takes.
+pub const PRESETS: [str; 6] = ["balanced", "stealth", "fast", "blackout", "whitelist", "public"]
+
+/// Applies a named preset (one of `PRESETS`).
 ///
 /// `blackout` / `whitelist` / `public` are the RESOLVER-BANK presets: they
 /// fill `resolvers` from the embedded community bank (src/resolvers_ir.blood,
@@ -385,182 +405,8 @@ pub fn apply_preset(move cfg: ClientConfig, name: str) -> ClientConfig {
         cfg.mirror_k = 2
         cfg.timeout_ms = 900
     }
-    // "balanced" (default) and unknown names: keep values as-is.
+    // "balanced" is what the defaults are.
     cfg
-}
-
-/// Validates a client config; returns one message per problem (empty = ok).
-pub fn validate_client(cfg: ClientConfig) -> Vec<str> {
-    let problems = Vec.new<str>()
-    if !domain_ok(cfg.domain) {
-        problems.push("invalid tunnel domain: ${cfg.domain} (use lowercase labels like t.yourdomain.com)")
-    }
-    let psk_ok = try {
-        let _ = psk_bytes(cfg.psk.clone())?
-        true
-    } catch {
-        std.Malformed { .. } => false
-    }
-    if !psk_ok {
-        problems.push("psk must be the base64 output of `artery keygen` (32 raw bytes)")
-    }
-    if cfg.resolvers.len() == 0 {
-        problems.push("no resolvers configured (--resolvers or --resolver-file)")
-    }
-    for r in cfg.resolvers.view_of() {
-        if !resolver_entry_ok(r.clone()) {
-            problems.push("bad resolver entry: ${r} (use ip, ip:port, udp://, tcp://, tls:// (DoT) or https:// (DoH))")
-        }
-    }
-    if domain_ok(cfg.domain) && uplink_budget(cfg.domain) < MIN_PLAINTEXT {
-        problems.push("the tunnel domain ${cfg.domain} is too long: it leaves no room for data in a DNS name; use a shorter one")
-    }
-    if cfg.query_payload != 0 && cfg.query_payload < MIN_PLAINTEXT {
-        problems.push("query_payload must be 0 (automatic) or at least ${MIN_PLAINTEXT} (got ${cfg.query_payload})")
-    }
-    if cfg.down_payload > 65000 {
-        problems.push("down_payload above 65000 overflows the DNS TXT length field")
-    }
-    if cfg.window < cfg.initial_window {
-        problems.push("window must be >= initial_window")
-    }
-    if cfg.http_listen.len() > 0 {
-        if parse_host_port(cfg.http_listen.clone(), 8080) is .None {
-            problems.push("bad http_listen address: ${cfg.http_listen}")
-        }
-    }
-    if parse_host_port(cfg.socks_listen.clone(), 1080) is .None {
-        problems.push("bad socks_listen address: ${cfg.socks_listen}")
-    }
-    if cfg.dns_listen.len() > 0 {
-        if parse_host_port(cfg.dns_listen.clone(), 5353) is .None {
-            problems.push("bad dns_listen address: ${cfg.dns_listen}")
-        }
-    }
-    if cfg.lang != "en" && cfg.lang != "fa" {
-        problems.push("lang must be \"en\" or \"fa\" (got ${cfg.lang})".clone())
-    }
-    // C2 SNI family (docs/HYBRID-TRANSPORTS §2): opt-in knobs, loud validation.
-    if cfg.tls_sni_override.len() > 0 {
-        if !sni_override_ok(cfg.tls_sni_override) {
-            problems.push("bad tls_sni_override: ${cfg.tls_sni_override} (use a lowercase DNS name, one optional trailing dot, or a bare IP literal; no whitespace or wildcards)")
-        }
-        let mut_has_tls: bool = false
-        for r in cfg.resolvers.view_of() {
-            if r.starts_with("tls://") || r.starts_with("https://") {
-                mut_has_tls = true
-            }
-        }
-        if !mut_has_tls {
-            problems.push("tls_sni_override is set but no tls:///https:// resolver entries exist — the override would never apply; remove the key or add a TLS resolver entry")
-        }
-    }
-    if cfg.tls_insecure {
-        problems.push("tls_insecure is not supported by this build: the tls.awslc binding always enforces web-PKI verification (SSL_VERIFY_PEER, no verify bypass). Remove tls_insecure; decoy-SNI setups (tls_sni_override) need a server whose certificate covers the override name — see docs/HYBRID-TRANSPORTS.md §2.1")
-    }
-    if cfg.dial_timeout_ms < artery.dialq.MIN_TIMEOUT_MS || cfg.dial_timeout_ms > artery.dialq.MAX_TIMEOUT_MS {
-        problems.push("dial_timeout_ms must be between ${artery.dialq.MIN_TIMEOUT_MS} and ${artery.dialq.MAX_TIMEOUT_MS} (got ${cfg.dial_timeout_ms})")
-    }
-
-    // --- GUI-0 status writer bounds (gui/STATUS-CONTRACT.md): fail loudly at
-    // --- startup, never at runtime; when off (""), the interval is inert.
-    if cfg.status_json_path.len() > 0 {
-        if cfg.status_json_interval_ms < 100 {
-            problems.push("status_json_interval_ms below 100 ms would hammer the disk; use >= 100")
-        }
-        if cfg.status_json_interval_ms > 600_000 {
-            problems.push("status_json_interval_ms above 600000 ms is almost certainly a typo")
-        }
-    }
-    problems
-}
-
-/// Validates a server config; returns one message per problem (empty = ok).
-pub fn validate_server(cfg: ServerConfig) -> Vec<str> {
-    let problems = Vec.new<str>()
-    if !domain_ok(cfg.domain) {
-        problems.push("invalid tunnel domain: ${cfg.domain}")
-    }
-    let mut_have_psk: bool = false
-    if cfg.psk.len() > 0 {
-        let ok = try {
-            let _ = psk_bytes(cfg.psk.clone())?
-            true
-        } catch {
-            std.Malformed { .. } => false
-        }
-        if !ok {
-            problems.push("bad psk (must be base64 of 32 bytes)")
-        }
-        mut_have_psk = true
-    }
-    for p in cfg.psks.view_of() {
-        let ok = try {
-            let _ = psk_bytes(p.key.clone())?
-            true
-        } catch {
-            std.Malformed { .. } => false
-        }
-        if !ok {
-            problems.push("bad psk entry \"${p.name}\" (must be base64 of 32 bytes)".clone())
-        }
-        mut_have_psk = true
-    }
-    if !mut_have_psk {
-        problems.push("server needs --psk or psks entries")
-    }
-    if cfg.ns_host.len() > 0 && !domain_ok(cfg.ns_host) {
-        problems.push("ns_host must be a host name like ns1.yourdomain.com (got ${cfg.ns_host})")
-    }
-    if cfg.down_payload > 65000 {
-        problems.push("down_payload above 65000 overflows the DNS TXT length field")
-    }
-    if cfg.edns_size < 512 {
-        problems.push("edns_size below 512 is not a legal DNS payload size")
-    }
-    if cfg.window < cfg.initial_window {
-        problems.push("window must be >= initial_window")
-    }
-    if parse_host_port(cfg.listen.clone(), 53) is .None {
-        problems.push("bad listen address: ${cfg.listen}")
-    }
-    if cfg.listen_tcp.len() > 0 && cfg.listen_tcp != LISTEN_TCP_SAME {
-        if parse_host_port(cfg.listen_tcp.clone(), 53) is .None {
-            problems.push("bad listen_tcp address: ${cfg.listen_tcp}")
-        }
-    }
-    if cfg.admin_listen.len() > 0 {
-        let pair = parse_host_port(cfg.admin_listen.clone(), 9053)
-        let mut_loopback: bool = false
-        if pair is .Some(p) {
-            match p.0 {
-                .V4(v4) => {
-                    let o = v4.octets()
-                    mut_loopback = o[0] == 127u8
-                },
-                .V6(v6) => {
-                    let o = v6.octets()
-                    let mut_only_loopback: bool = true
-                    for i in 0..15 {
-                        if o[i] != 0u8 {
-                            mut_only_loopback = false
-                        }
-                    }
-                    mut_loopback = mut_only_loopback && o[15] == 1u8
-                },
-            }
-        }
-        if !mut_loopback {
-            problems.push("admin_listen must bind a loopback address (it can reconfigure the server): ${cfg.admin_listen}")
-        }
-        if cfg.control_token.len() < 16 {
-            problems.push("control_token must be at least 16 chars when admin_listen is set (use `artery keygen` output as a token)")
-        }
-    }
-    if cfg.dial_timeout_ms < artery.dialq.MIN_TIMEOUT_MS || cfg.dial_timeout_ms > artery.dialq.MAX_TIMEOUT_MS {
-        problems.push("dial_timeout_ms must be between ${artery.dialq.MIN_TIMEOUT_MS} and ${artery.dialq.MAX_TIMEOUT_MS} (got ${cfg.dial_timeout_ms})")
-    }
-    problems
 }
 
 /// Syntax check for a resolver entry: an address, optionally with a port, with
@@ -570,7 +416,7 @@ pub fn validate_server(cfg: ServerConfig) -> Vec<str> {
 pub fn resolver_entry_ok(entry: str) -> bool {
     if entry.starts_with("tls://") || entry.starts_with("https://") {
         return match artery.dotransport.parse_endpoint(entry) {
-            .Some(ep) => domain_ok(ep.host) || is_ip(ep.host),
+            .Some(ep) => host_name_ok(ep.host) || is_ip(ep.host),
             .None => false,
         }
     }
@@ -615,6 +461,37 @@ pub fn decode_share(link: str) -> Option<ShareConfig> {
     decoded
 }
 
+/// The client config a share link stands for. .None when there is no usable
+/// domain or key in it.
+pub fn client_from_share(link: str) -> Option<ClientConfig> {
+    let share = decode_share(link.trim())?
+    let domain = tidy_domain(share.domain)
+    let _ = psk_bytes(share.psk) catch { std.Malformed { .. } => return .None }
+    if !domain_ok(domain) {
+        return .None
+    }
+    .Some(ClientConfig {
+        http_listen: "127.0.0.1:8080",
+        domain: domain,
+        psk: share.psk.trim().clone(),
+        mode: if one_of(share.mode, MODES) { share.mode.clone() } else { "failover" },
+        resolvers: share.resolvers.filter(|r| resolver_entry_ok(r)),
+        tls_sni_override: share.tls_sni_override.clone(),
+    })
+}
+
+test "a share link becomes a config only when it can work" {
+    let key = b64_encode(Vec.filled<u8>(32, 5u8))
+    let made = encode_share("t.example.com", key, ["1.1.1.1", "???"].to_vec(), "turbo", "", "")
+    let assert .Some(cfg) = client_from_share(" ${made}\n")
+    assert cfg.resolvers == ["1.1.1.1"].to_vec()
+    assert cfg.mode == "failover"
+    assert validate_client(cfg).len() == 0
+    assert client_from_share(encode_share("t.example.com", "AAAA", Vec.new(), "failover", "", "")) is .None
+    assert client_from_share(encode_share("not a domain", key, Vec.new(), "failover", "", "")) is .None
+    assert client_from_share("https://example.com") is .None
+}
+
 test "psk decoding enforces length" {
     let good = b64_encode(Vec.filled<u8>(32, 1u8))
     assert psk_bytes(good)?.len() == 32
@@ -626,12 +503,16 @@ test "psk decoding enforces length" {
         std.Malformed { .. } => true
     }
     assert bad
+    // As `openssl rand -base64 32` prints it, and as it gets pasted.
+    assert psk_bytes(" ${good}=\n")? == psk_bytes(good)?
 }
 
 test "domain validation" {
     assert domain_ok("t.example.com")
     assert domain_ok("a.b")
     assert !domain_ok("")
+    assert !domain_ok("localhost")
+    assert tidy_domain(" T.Example.COM. ") == "t.example.com"
     assert !domain_ok("bad_domain.example.com")
     assert !domain_ok("space domain.com")
 }
@@ -658,7 +539,7 @@ test "resolver entry check" {
     assert resolver_entry_ok("tls://9.9.9.9")
     assert resolver_entry_ok("tls://9.9.9.9:853")
     assert resolver_entry_ok("https://cloudflare-dns.com/dns-query")
-    for good in ["tls://dns.google", "tls://dns.google:8853", "https://dns.example:8443/q", "https://1.1.1.1", "https://[2606:4700:4700::1111]/dns-query", "[2001:db8::1]:53", "2001:db8::1", "tcp://[2001:db8::1]:5353"] {
+    for good in ["tls://dns.google", "tls://dns.google:8853", "https://dns.example:8443/q", "https://1.1.1.1", "https://localhost:8443", "https://[2606:4700:4700::1111]/dns-query", "[2001:db8::1]:53", "2001:db8::1", "tcp://[2001:db8::1]:5353"] {
         assert resolver_entry_ok(good) // the first three used to be refused
     }
     for bad in ["", "dns.google", "1.1.1.1:0", "1.1.1.1:70000", "tls://", "tls://a b", "https://x:0/", "https://Bad_Host/", "ftp://1.1.1.1", "https://h/?q=1"] {
@@ -730,46 +611,6 @@ test "sni override validation rules" {
     assert !sni_override_ok(long64)
 }
 
-test "client validation refuses insecure and bad sni override" {
-    let mut_cfg = default_client_cfg()
-    mut_cfg.domain = "t.example.com"
-    mut_cfg.psk = b64_encode(Vec.filled<u8>(32, 9u8))
-    mut_cfg.resolvers = ["tls://9.9.9.9"].to_vec()
-    mut_cfg.tls_sni_override = "permitted.example.com"
-    assert validate_client(mut_cfg).len() == 0
-    // tls_insecure is explicit-refused: the binding has no verify bypass yet.
-    let mut_insec = default_client_cfg()
-    mut_insec.domain = "t.example.com"
-    mut_insec.psk = b64_encode(Vec.filled<u8>(32, 9u8))
-    mut_insec.resolvers = ["tls://9.9.9.9"].to_vec()
-    mut_insec.tls_insecure = true
-    let probs = validate_client(mut_insec)
-    assert probs.len() == 1
-    assert (probs.get(0) ?? "").contains("tls_insecure")
-    // Override with no TLS resolver entry is loud, not silent.
-    let mut_stray = default_client_cfg()
-    mut_stray.domain = "t.example.com"
-    mut_stray.psk = b64_encode(Vec.filled<u8>(32, 9u8))
-    mut_stray.resolvers = ["1.1.1.1"].to_vec()
-    mut_stray.tls_sni_override = "permitted.example.com"
-    assert (validate_client(mut_stray)).len() == 1
-    // Malformed override rejected even with TLS entries present.
-    let mut_bad = default_client_cfg()
-    mut_bad.domain = "t.example.com"
-    mut_bad.psk = b64_encode(Vec.filled<u8>(32, 9u8))
-    mut_bad.resolvers = ["tls://9.9.9.9"].to_vec()
-    mut_bad.tls_sni_override = " decoy.example.com"
-    let bad_probs = validate_client(mut_bad)
-    assert bad_probs.len() == 1
-    assert (bad_probs.get(0) ?? "").contains("tls_sni_override")
-    // Default config (no new keys set) validates clean — the C2 keys are inert.
-    let mut_plain = default_client_cfg()
-    mut_plain.domain = "t.example.com"
-    mut_plain.psk = b64_encode(Vec.filled<u8>(32, 9u8))
-    mut_plain.resolvers = ["1.1.1.1"].to_vec()
-    assert validate_client(mut_plain).len() == 0
-}
-
 test "bank presets fill only when empty and never override the user" {
     let b = apply_preset(default_client_cfg(), "blackout")
     assert b.mode == "roundrobin"
@@ -801,122 +642,11 @@ test "presets change the right knobs" {
     assert !fast.pad_pow2
 }
 
-/// Canonical client defaults (shared by main's flag application and tests).
+/// The defaults, as an empty config file gives them.
 pub fn default_client_cfg() -> ClientConfig {
-    ClientConfig {
-        socks_listen: "127.0.0.1:1080",
-        http_listen: "",
-        domain: "",
-        psk: "",
-        resolvers: Vec.new(),
-        mode: "failover",
-        mirror_k: 2,
-        query_payload: 0,
-        down_payload: 1100,
-        edns_size: 1232,
-        window: 32,
-        initial_window: 4,
-        rto_min_ms: 300,
-        rto_max_ms: 3000,
-        poll_ms: 100,
-        idle_poll_ms: 2000,
-        idle_backoff_max_ms: 60000,
-        timeout_ms: 900,
-        pad_pow2: true,
-        compress: false,
-        scan_interval_ms: 0,
-        socks_user: "",
-        socks_pass: "",
-        hud: false,
-        log_level: "info",
-        verbose: false,
-        tls_sni_override: "",
-        tls_insecure: false,
-    }
+    ClientConfig {}
 }
 
-/// Canonical server defaults (shared by main's flag application).
 pub fn default_server_cfg() -> ServerConfig {
-    ServerConfig {
-        listen: "0.0.0.0:53",
-        listen_tcp: LISTEN_TCP_SAME,
-        domain: "",
-        psk: "",
-        psks: Vec.new(),
-        upstream: "direct",
-        max_sessions: 256,
-        down_payload: 1100,
-        edns_size: 1232,
-        window: 64,
-        initial_window: 4,
-        rto_min_ms: 300,
-        rto_max_ms: 3000,
-        max_qps_per_src: 20,
-        pad_pow2: true,
-        compress: false,
-        allow_targets: Vec.new(),
-        blocked_targets: Vec.new(),
-        log_level: "info",
-        verbose: false,
-    }
-}
-
-test "client config validation" {
-    let mut_cfg = default_client_cfg()
-    mut_cfg.domain = "t.example.com"
-    mut_cfg.psk = b64_encode(Vec.filled<u8>(32, 9u8))
-    mut_cfg.resolvers = ["1.1.1.1"].to_vec()
-    assert validate_client(mut_cfg).len() == 0
-    let mut_bad = default_client_cfg()
-    mut_bad.domain = "t.yourdomain.com"
-    mut_bad.psk = b64_encode(Vec.filled<u8>(32, 9u8))
-    mut_bad.resolvers = ["1.1.1.1"].to_vec()
-    mut_bad.query_payload = 7
-    assert validate_client(mut_bad).len() == 1
-    // More than the domain allows is a limit that never applies, not an error.
-    mut_bad.query_payload = 500
-    assert validate_client(mut_bad).len() == 0
-    // A domain that fills the name leaves nothing for data.
-    mut_bad.query_payload = 0
-    let label = Vec.filled<u8>(60, 97u8).to_str()?
-    mut_bad.domain = "${label}.${label}.${label}.com"
-    assert validate_client(mut_bad).len() == 1
-}
-
-test "dial_timeout_ms validation bounds both configs" {
-    // Valid default: no complaint.
-    let mut_ok = default_client_cfg()
-    mut_ok.domain = "t.example.com"
-    mut_ok.psk = b64_encode(Vec.filled<u8>(32, 9u8))
-    mut_ok.resolvers = ["1.1.1.1"].to_vec()
-    assert mut_ok.dial_timeout_ms == artery.dialq.DEFAULT_TIMEOUT_MS
-    assert validate_client(mut_ok).len() == 0
-    // Client: below the floor and above the ceiling are both rejected.
-    let mut_low = default_client_cfg()
-    mut_low.domain = "t.example.com"
-    mut_low.psk = b64_encode(Vec.filled<u8>(32, 9u8))
-    mut_low.resolvers = ["1.1.1.1"].to_vec()
-    mut_low.dial_timeout_ms = 50
-    let low_probs = validate_client(mut_low)
-    assert low_probs.len() == 1
-    assert (low_probs.get(0) ?? "").contains("dial_timeout_ms")
-    let mut_high = default_client_cfg()
-    mut_high.domain = "t.example.com"
-    mut_high.psk = b64_encode(Vec.filled<u8>(32, 9u8))
-    mut_high.resolvers = ["1.1.1.1"].to_vec()
-    mut_high.dial_timeout_ms = 120000
-    assert validate_client(mut_high).len() == 1
-    // Server: same knob, same bounds.
-    let mut_srv = default_server_cfg()
-    mut_srv.domain = "t.example.com"
-    mut_srv.psk = b64_encode(Vec.filled<u8>(32, 9u8))
-    mut_srv.dial_timeout_ms = 10
-    let srv_probs = validate_server(mut_srv)
-    assert srv_probs.len() == 1
-    assert (srv_probs.get(0) ?? "").contains("dial_timeout_ms")
-    let mut_srv_ok = default_server_cfg()
-    mut_srv_ok.domain = "t.example.com"
-    mut_srv_ok.psk = b64_encode(Vec.filled<u8>(32, 9u8))
-    mut_srv_ok.dial_timeout_ms = 8000
-    assert validate_server(mut_srv_ok).len() == 0
+    ServerConfig {}
 }

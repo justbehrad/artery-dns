@@ -841,6 +841,17 @@ fn overdue(c: TlsDnsConn, now: u64) -> bool {
     (coming_up && now >= c.born_ns + TLS_TIMEOUT_MS * 1_000_000) || now >= c.used_ns + TLS_IDLE_NS
 }
 
+/// Closes every connection to resolver `idx`.
+pub fn tls_close(mut cl: artery.client.Client, idx: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    loop {
+        match take_tls(mut cl, |c: TlsDnsConn| c.idx == idx) {
+            .Some(c) => drop_conn(mut cl, move c),
+            .None => break (),
+        }
+    }
+    cl.tls_queue.retain(|w| w.idx != idx)
+}
+
 /// Closes every connection (shutdown).
 pub fn tls_drain(move conns: Vec<TlsDnsConn>) needs { std.sys.Net, tls.Tls } {
     Vec.drain_with<TlsDnsConn>(move conns, |move c: TlsDnsConn| close_conn(move c))

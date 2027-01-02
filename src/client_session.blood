@@ -286,6 +286,10 @@ pub fn handle_dns_reply(mut cl: Client, buf: [u8], from: Option<u64>) needs { st
         }
     }
     if asked is .Some(a) {
+        if a.purpose is .Scan {
+            cl.scan_replies.push(ScanReply { id: id, at_ns: now, msg: buf.to_vec() })
+            return ()
+        }
         if a.purpose is .Probe {
             settle_probe(mut cl, idx, id, ans, artery.sess.ns_since(now, a.sent_ns) / 1_000_000, now)
             return ()
@@ -367,9 +371,7 @@ fn judge_bad(mut cl: Client, idx: u64, now: u64) needs { std.sys.Stdio } {
 fn struck_out(mut cl: Client, idx: u64, why: str, now: u64) needs { std.sys.Stdio } {
     cl.stats.failovers = cl.stats.failovers + 1
     artery.hud.event(mut cl.hud_state, "failover", now)
-    if artery.log.enabled("info", cl.cfg.log_level) {
-        artery.log.info("resolver ${cl.bal.resolvers.view_of()[idx].addr}: ${why}")
-    }
+    artery.log.info("resolver ${cl.bal.resolvers.view_of()[idx].addr}: ${why}")
 }
 
 /// The answer was too big for this resolver's UDP path. TCP has no such limit;

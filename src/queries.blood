@@ -15,6 +15,8 @@ pub enum Purpose {
     Poll
     /// Tries out a resolver, independent of the session.
     Probe
+    /// A probe of the scanner (client_scan.blood).
+    Scan
 }
 
 pub struct Asked {
@@ -91,7 +93,7 @@ pub fn expire(mut l: Ledger, timeout_ns: u64, hold_ns: u64, now_ns: u64) -> Vec<
 pub fn fresh(l: Ledger, now_ns: u64, age_ns: u64) -> u64 {
     let mut_n: u64 = 0
     for a in l.open.values_view() {
-        if !(a.purpose is .Probe) && artery.sess.ns_since(now_ns, a.sent_ns) <= age_ns {
+        if !(a.purpose is .Probe) && !(a.purpose is .Scan) && artery.sess.ns_since(now_ns, a.sent_ns) <= age_ns {
             mut_n = mut_n + 1
         }
     }

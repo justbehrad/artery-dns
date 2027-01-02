@@ -1,0 +1,149 @@
+/// Command line options.
+///
+/// Every command names the options it knows; anything else is an error. An
+/// ignored typo would start artery with a default instead of what was asked
+/// for, and a tunnel that is quietly configured wrong is hard to debug.
+namespace artery.args
+
+/// What a command accepts: options with a text or a number behind them
+/// ("--mode mirror" or "--mode=mirror"), and switches that stand alone.
+pub struct Known {
+    pub texts: Vec<str>
+    pub numbers: Vec<str>
+    pub switches: Vec<str>
+    /// How many arguments without a name there may be.
+    pub free: u64
+}
+
+/// The options that were given.
+pub struct Options {
+    pub values: Map<str, str>
+    pub free: Vec<str>
+}
+
+pub fn known(texts: [str], numbers: [str], switches: [str]) -> Known {
+    Known { texts: texts.to_vec(), numbers: numbers.to_vec(), switches: switches.to_vec(), free: 0 }
+}
+
+/// `k` with the options of `more` as well.
+pub fn with(move k: Known, more: Known) -> Known {
+    for t in more.texts.view_of() {
+        k.texts.push(t.clone())
+    }
+    for n in more.numbers.view_of() {
+        k.numbers.push(n.clone())
+    }
+    for s in more.switches.view_of() {
+        k.switches.push(s.clone())
+    }
+    k
+}
+
+/// Sorts out `args`. .Err explains the first thing that is wrong. "--lang" and
+/// "--help" work with every command.
+pub fn read(args: [str], k: Known) -> Result<Options, str> {
+    let out = Options { values: Map.new(), free: Vec.new() }
+    loop (i: u64 = 0) {
+        if i >= args.len() {
+            return .Ok(out)
+        }
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            out.values.insert("--help", "")
+            continue(i + 1)
+        }
+        if !arg.starts_with("--") {
+            if out.free.len() >= k.free {
+                return .Err("unexpected argument: ${arg}")
+            }
+            out.free.push(arg.clone())
+            continue(i + 1)
+        }
+        let eq = arg.find("=") catch { std.NotFound {} => std.u64.MAX }
+        let name = if eq == std.u64.MAX { arg.clone() } else { arg[0..eq].clone() }
+        if k.switches.contains(name) {
+            if eq != std.u64.MAX {
+                return .Err("${name} takes no value")
+            }
+            out.values.insert(name, "")
+            continue(i + 1)
+        }
+        let number = k.numbers.contains(name)
+        if !number && name != "--lang" && !k.texts.contains(name) {
+            return .Err("unknown option: ${name}")
+        }
+        let value = if eq != std.u64.MAX {
+            arg[eq + 1..arg.len()].clone()
+        } else if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+            args[i + 1].clone()
+        } else {
+            return .Err("${name} needs a value")
+        }
+        if number && !is_number(value) {
+            return .Err("${name} needs a number, not \"${value}\"")
+        }
+        out.values.insert(name, value)
+        continue(i + if eq == std.u64.MAX { 2 } else { 1 })
+    }
+}
+
+fn is_number(text: str) -> bool {
+    let _ = std.num.parse_u64(text) catch { std.Malformed { .. } => return false, std.Overflow {} => return false }
+    true
+}
+
+pub fn has(o: Options, name: str) -> bool {
+    o.values.contains(name)
+}
+
+/// The text behind option `name`.
+pub fn text(o: Options, name: str) -> Option<str> {
+    match o.values.get_view(name) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+/// The number behind option `name`.
+pub fn number(o: Options, name: str) -> Option<u64> {
+    let v = text(o, name)?
+    let n = std.num.parse_u64(v) catch { std.Malformed { .. } => return .None, std.Overflow {} => return .None }
+    .Some(n)
+}
+
+/// The CLI language: `--lang`, or English.
+pub fn lang(o: Options) -> str {
+    artery.i18n.normalize_lang(text(o, "--lang") ?? "en")
+}
+
+test "texts, numbers, switches and free arguments" {
+    let k = known(["--mode", "--out"], ["--window"], ["--hud"])
+    k.free = 1
+    let assert .Ok(o) = read(["--mode", "mirror", "link", "--window=32", "--hud", "--out", "-", "--lang", "fa-IR"], k)
+    assert text(o, "--mode") == Option.Some("mirror")
+    assert number(o, "--window") == Option.Some(32)
+    assert has(o, "--hud")
+    assert text(o, "--out") == Option.Some("-") // stdout
+    assert o.free == ["link"].to_vec()
+    assert lang(o) == "fa"
+    assert text(o, "--config") is .None
+    let assert .Ok(h) = read(["-h"], k)
+    assert has(h, "--help")
+    assert lang(h) == "en"
+}
+
+test "typos are errors, never defaults" {
+    let k = known(["--mode"], ["--window"], ["--hud"])
+    for c in [
+        (["--modes", "mirror"].to_vec(), "unknown option: --modes"),
+        (["--mode"].to_vec(), "--mode needs a value"),
+        (["--mode", "--hud"].to_vec(), "--mode needs a value"),
+        (["--window", "many"].to_vec(), "--window needs a number, not \"many\""),
+        (["--window=-1"].to_vec(), "--window needs a number, not \"-1\""),
+        (["--hud=yes"].to_vec(), "--hud takes no value"),
+        (["client.json"].to_vec(), "unexpected argument: client.json"),
+    ] {
+        let assert .Err(why) = read(c.0.view_of(), k)
+        assert why == c.1
+    }
+}

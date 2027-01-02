@@ -1,0 +1,390 @@
+/// The resolver scanner.
+///
+/// Same namespace as client.blood: a scan is a client without local proxies
+/// that only sends probes. So every kind of resolver works (UDP, TCP, DoT, DoH,
+/// IPv4, IPv6), and a resolver is judged by what the tunnel would see.
+///
+/// Many resolvers are tried at the same time. For each one:
+///
+///   1. an encrypted HELLO with the probe flag, twice if need be. The server
+///      answers it without creating a session; only the right key opens the
+///      answer.
+///   2. if UDP brings nothing (or a made-up answer), the same over TCP
+///   3. if that fails as well, a question any resolver can answer, to tell a dead
+///      resolver from one that cannot reach our server
+///   4. once the tunnel works, the longest query that gets through
+namespace artery.client
+
+/// Resolvers under test at the same time, and the pause before the next one:
+/// quick enough for a list of hundreds, slow enough not to look like a flood.
+pub const SCAN_PARALLEL: u64 = 200
+pub const SCAN_GAP_NS: u64 = 4_000_000
+
+/// A made-up answer often beats the real one. This long is the real one awaited.
+pub const SCAN_GRACE_NS: u64 = 400_000_000
+
+/// Sizes closer together than this are not told apart.
+pub const SIZE_STEP: u64 = 4
+
+/// How the results are printed.
+@derive(Copy)
+pub enum ScanOutput {
+    Table
+    Csv
+    /// One object per line, as soon as a resolver is done.
+    Json
+}
+
+pub struct ScanOptions {
+    pub timeout_ms: u64
+    pub output: ScanOutput
+    /// Where to write the history file; empty = nowhere.
+    pub save: str
+    pub lang: str
+}
+
+/// An answer to one of our probes.
+pub struct ScanReply {
+    pub id: u16
+    pub at_ns: u64
+    pub msg: Vec<u8>
+}
+
+@derive(Copy)
+enum Step {
+    Hello
+    OverTcp
+    Alive
+    Size
+}
+
+/// One resolver under test, waiting for the answer to query `id`.
+struct Try {
+    idx: u64
+    step: Step
+    /// How often this step has asked.
+    asked: u64
+    id: u16
+    sent_ns: u64
+    due_ns: u64
+    cid: [u8; 5]
+    keys: artery.cryptoutil.SessionKeys
+    seq: u32
+    /// The longest plaintext known to get through, the longest that may, and the
+    /// one being tried.
+    low: u64
+    high: u64
+    size: u64
+    out: artery.scan.ScanResult
+}
+
+/// Scans the resolvers of `cfg`. 0 when at least one reaches the server.
+pub fn scan(move cfg: artery.config.ClientConfig, opt: ScanOptions) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.TlsRoots, std.os.Libc, tls.Tls } fails { std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
+    cfg.socks_listen = ""
+    cfg.http_listen = ""
+    cfg.dns_listen = ""
+    cfg.rules_file = ""
+    cfg.history_file = ""
+    let cl = match open_client(move cfg)? {
+        .Some(v) => v,
+        .None => return 1,
+    }
+    let results = scan_all(mut cl, opt)
+    close_all(move cl)
+    report_scan(results, opt)
+    if opt.save.len() > 0 {
+        let wall_ms = (std.time.wall_ns() / 1_000_000).to_u64()
+        if !artery.scan.save_history(opt.save, results, wall_ms) {
+            artery.log.warn("cannot write ${opt.save}")
+        }
+    }
+    if artery.scan.count_usable(results) > 0 { 0 } else { 1 }
+}
+
+/// Runs every resolver through its steps. Results come best first.
+fn scan_all(mut cl: Client, opt: ScanOptions) -> Vec<artery.scan.ScanResult> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, tls.Tls } {
+    let total = cl.resolver_addrs.len()
+    let show_progress = !(opt.output is .Json) && std.sys.Stdio.is_tty(2)
+    let wait_ns = std.num.max(opt.timeout_ms, 100) * 1_000_000
+    let running = Vec.new<Try>()
+    let results = Vec.new<artery.scan.ScanResult>()
+    let events = Vec.new<std.sys.PollEvent>()
+    let buf = std.bytes.Bytes.with_capacity(65535)
+    let mut_next: u64 = 0
+    let mut_next_ns: u64 = now_ns()
+    let mut_shown_ns: u64 = 0
+    while results.len() < total {
+        let now = now_ns()
+        while mut_next < total && running.len() < SCAN_PARALLEL && mut_next_ns <= now {
+            mut_next_ns = std.num.max(mut_next_ns, now - std.num.min(now, 10 * SCAN_GAP_NS)) + SCAN_GAP_NS
+            if new_try(cl, mut_next) is .Some(t) {
+                ask_hello(mut cl, mut t, wait_ns)
+                running.push(t)
+            } else {
+                results.push(artery.scan.untested(cl.bal.resolvers.view_of()[mut_next].addr))
+            }
+            mut_next = mut_next + 1
+        }
+        artery.dotransport.tls_pump(mut cl)
+        events.clear()
+        let count = std.sys.Poll.wait(mut cl.poll, mut events, Option.Some(TICK_NS)) catch { std.sys.IoError { .. } => return results }
+        for i in 0..count {
+            if events.get_view(i) is .Some(e) {
+                dispatch(mut cl, e.token.raw, e.readable, mut buf)
+            }
+        }
+        let replies = std.mem.replace(mut cl.scan_replies, Vec.new())
+        let n = running.len()
+        for k in 0..n {
+            let i = n - 1 - k
+            let t = match running.try_remove(i) {
+                .Some(v) => v,
+                .None => continue (),
+            }
+            let mut_done = false
+            for r in replies.view_of() {
+                if r.id == t.id && !mut_done {
+                    mut_done = on_scan_answer(mut cl, mut t, r, wait_ns)
+                }
+            }
+            if !mut_done && now_ns() >= t.due_ns {
+                mut_done = on_scan_silence(mut cl, mut t, wait_ns)
+            }
+            if !mut_done {
+                running.push(t)
+                continue ()
+            }
+            drop_connections(mut cl, t.idx)
+            results.push(t.out.clone())
+            if opt.output is .Json {
+                print_line(artery.scan.progress_json(t.out, results.len(), total))
+            }
+        }
+        if show_progress && now >= mut_shown_ns + 200_000_000 {
+            mut_shown_ns = now
+            std.sys.Stdio.write_err_bytes(std.bytes.of_str("\r${results.len()}/${total} tested, ${artery.scan.count_usable(results)} usable ").view_of()) catch { std.sys.IoError { .. } => () }
+        }
+    }
+    if show_progress {
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str("\r\u{1B}[2K").view_of()) catch { std.sys.IoError { .. } => () }
+    }
+    artery.scan.best_first(results)
+}
+
+fn new_try(cl: Client, idx: u64) -> Option<Try> needs { std.sys.Random } {
+    let cid = artery.cryptoutil.new_cid() catch { _ => return .None }
+    let keys = artery.cryptoutil.derive_keys(cl.psk.view_of(), cid) catch { _ => return .None }
+    let full = artery.config.uplink_budget(cl.cfg.domain)
+    .Some(Try {
+        idx: idx,
+        step: Step.Hello,
+        asked: 0,
+        id: 0,
+        sent_ns: 0,
+        due_ns: 0,
+        cid: cid,
+        keys: keys,
+        seq: 0,
+        low: artery.config.MIN_PLAINTEXT,
+        high: full,
+        size: full,
+        out: artery.scan.untested(canonical_entry(cl.bal.resolvers.view_of()[idx].addr)),
+    })
+}
+
+/// Seals `d` for this try's throwaway session and asks it. Every datagram has
+/// its own number: key and nonce never repeat.
+fn ask_sealed(mut cl: Client, mut t: Try, d: artery.wire.Datagram, wait_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } {
+    let name = artery.frame.seal_query(t.keys, cl.key_id, t.cid, d, cl.zone.view_of(), 0)
+    t.asked = t.asked + 1
+    t.sent_ns = now_ns()
+    t.due_ns = t.sent_ns + wait_ns
+    t.id = ask(mut cl, t.idx, name.view_of(), .Scan)
+}
+
+fn ask_hello(mut cl: Client, mut t: Try, wait_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } {
+    t.seq = t.seq + 1
+    let hello = artery.wire.make_hello(t.seq, server_ms(cl), artery.wire.HELLO_FLAG_PROBE, cl.down_hint.to_u16())
+    ask_sealed(mut cl, mut t, hello, wait_ns)
+}
+
+/// Asks for an echo that fills a query of `t.size` plaintext bytes.
+fn ask_size(mut cl: Client, mut t: Try, wait_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } {
+    t.seq = t.seq + 1
+    let filler = artery.cryptoutil.random_bytes(t.size - 1) catch { _ => Vec.filled<u8>(t.size - 1, 7u8) }
+    // Somewhat longer than the round trip known by now is enough.
+    let patience = std.num.min(std.num.max(4 * t.out.rtt_ms, 600) * 1_000_000, wait_ns)
+    ask_sealed(mut cl, mut t, artery.sess.make_ping(t.seq, filler), patience)
+}
+
+/// Goes on to `step`.
+fn enter(mut t: Try, step: Step) {
+    t.step = step
+    t.asked = 0
+}
+
+/// Handles an answer; true when this resolver is done.
+fn on_scan_answer(mut cl: Client, mut t: Try, r: ScanReply, wait_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } {
+    let took_ms = artery.sess.ns_since(r.at_ns, t.sent_ns) / 1_000_000
+    if t.step is .Alive {
+        t.out.reachable = true
+        t.out.rtt_ms = took_ms
+        t.out.verdict = .NoAnswer
+        return true
+    }
+    let ans = artery.dnsmsg.parse_response(r.msg.view_of()) catch { std.Malformed { .. } => return false }
+    if t.step is .Size {
+        let ok = ans.txts.any(|txt| match artery.frame.open_answer(t.keys, t.cid, txt.view_of()) {
+            .Some(d) => d.kind == artery.wire.KIND_PONG && d.payload.len() + 1 >= t.size,
+            .None => false,
+        })
+        if ok {
+            t.low = t.size
+        } else {
+            t.high = t.size - 1
+        }
+        return next_size(mut cl, mut t, wait_ns)
+    }
+    if t.out.rtt_ms == 0 {
+        t.out.rtt_ms = took_ms
+    }
+    t.out.reachable = true
+    t.out.rcode = ans.rcode
+    let ours = ans.txts.any(|txt| match artery.frame.open_answer(t.keys, t.cid, txt.view_of()) {
+        .Some(d) => d.kind == artery.wire.KIND_HELLO_ACK,
+        .None => false,
+    })
+    if ours {
+        t.out.rtt_ms = took_ms
+        t.out.tunnel_ok = true
+        t.out.verdict = .Works
+        if t.step is .OverTcp {
+            t.out.addr = "tcp://${t.out.addr}"
+        }
+        enter(mut t, .Size)
+        return next_size(mut cl, mut t, wait_ns)
+    }
+    if ans.tc {
+        return try_tcp(mut cl, mut t, wait_ns)
+    }
+    let zone: Option<str> = artery.dnsmsg.denying_zone(r.msg.view_of()) catch { std.Malformed { .. } => Option.None }
+    t.out.verdict = artery.scan.judge(ans.rcode, zone, cl.cfg.domain)
+    if t.out.verdict is .Unreachable && t.step is .Hello && t.asked < 2 {
+        // Cold caches: the resolver may be ready the second time.
+        ask_hello(mut cl, mut t, wait_ns)
+        return false
+    }
+    if t.out.verdict is .Forged && t.step is .Hello {
+        // Keep listening for the real one, then try TCP.
+        artery.queries.ask(mut cl.ledger, t.id, t.idx, .Scan, t.sent_ns)
+        t.asked = 2
+        t.due_ns = std.num.min(t.due_ns, r.at_ns + SCAN_GRACE_NS)
+        return false
+    }
+    true
+}
+
+/// The time for an answer is up; true when this resolver is done.
+fn on_scan_silence(mut cl: Client, mut t: Try, wait_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } {
+    let _ = artery.queries.answered(mut cl.ledger, t.id, t.idx)
+    match t.step {
+        .Hello => if t.asked < 2 {
+            ask_hello(mut cl, mut t, wait_ns)
+            false
+        } else {
+            try_tcp(mut cl, mut t, wait_ns)
+        },
+        .OverTcp => if t.out.reachable {
+            true // UDP brought an answer, if a useless one
+        } else {
+            let cells = cl.transports.slice_mut(t.idx, t.idx + 1)
+            cells[0].prefer_tcp = cells[0].only_tcp
+            ask_alive(mut cl, mut t, wait_ns)
+        },
+        .Alive => true,
+        .Size => if t.asked < 2 {
+            ask_size(mut cl, mut t, wait_ns)
+            false
+        } else {
+            t.high = t.size - 1
+            next_size(mut cl, mut t, wait_ns)
+        },
+    }
+}
+
+/// The HELLO again over TCP, for resolvers that are configured for plain UDP.
+fn try_tcp(mut cl: Client, mut t: Try, wait_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } {
+    let tls_on = is_tls(cl, t.idx)
+    let cells = cl.transports.slice_mut(t.idx, t.idx + 1)
+    if tls_on || cells[0].only_tcp {
+        return if t.out.reachable { true } else { ask_alive(mut cl, mut t, wait_ns) }
+    }
+    cells[0].prefer_tcp = true
+    enter(mut t, .OverTcp)
+    ask_hello(mut cl, mut t, wait_ns)
+    false
+}
+
+/// A question that needs nothing but a working resolver: the root zone.
+fn ask_alive(mut cl: Client, mut t: Try, wait_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } {
+    enter(mut t, .Alive)
+    t.asked = 1
+    t.sent_ns = now_ns()
+    t.due_ns = t.sent_ns + wait_ns
+    t.id = ask(mut cl, t.idx, [0u8], .Scan)
+    false
+}
+
+/// Narrows down the longest query that gets through: the longest possible one
+/// first, because most resolvers pass it, then halving what is left.
+fn next_size(mut cl: Client, mut t: Try, wait_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } {
+    t.out.max_ping = t.low
+    if t.high < t.low + SIZE_STEP {
+        return true
+    }
+    t.asked = 0
+    t.size = if t.size == t.high { t.high } else { (t.low + t.high + 1) / 2 }
+    ask_size(mut cl, mut t, wait_ns)
+    false
+}
+
+/// Closes what was opened for a resolver that is done.
+fn drop_connections(mut cl: Client, idx: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } {
+    loop {
+        match take_tcp(mut cl, |c: ResolverTcp| c.idx == idx) {
+            .Some(c) => tcp_close(mut cl, move c),
+            .None => break (),
+        }
+    }
+    artery.dotransport.tls_close(mut cl, idx)
+}
+
+fn print_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { .. } => () }
+}
+
+fn report_scan(results: Vec<artery.scan.ScanResult>, opt: ScanOptions) needs { std.sys.Stdio } {
+    match opt.output {
+        .Json => {
+            print_line(artery.scan.final_json(results))
+            return ()
+        },
+        .Csv => {
+            print_line(artery.scan.CSV_HEADER)
+            for r in results.view_of() {
+                print_line(artery.scan.csv_line(r))
+            }
+        },
+        .Table => {
+            print_line(artery.scan.table_header())
+            for r in results.view_of() {
+                print_line(artery.scan.table_line(r))
+            }
+        },
+    }
+    let usable = artery.scan.count_usable(results)
+    std.sys.Stdio.eprintln(artery.i18n.t(opt.lang, "scan.count").replace("{usable}", "${usable}").replace("{total}", "${results.len()}"))
+    if usable == 0 {
+        std.sys.Stdio.eprintln(artery.i18n.t(opt.lang, "scan.why.${artery.scan.code(artery.scan.summary_verdict(results))}"))
+    }
+}

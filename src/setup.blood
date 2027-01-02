@@ -1,28 +1,24 @@
-/// The `artery setup` wizard: turns a handful of answers into a ready-to-run
-/// server.json + client.json, the DNS records to create, a systemd unit and
-/// the next steps — in English and Persian.
+/// The `artery setup` wizard: turns a handful of answers into server.json and
+/// client.json, and says which DNS records to create and what to do next, in
+/// English or Persian.
 ///
-/// STRUCTURE: all generation lives in the pure `build_plan(answers) -> plan`
-/// (unit-tested, no stdin/stdout, no effects); `run` is the thin interactive
-/// shell that only prompts, reads lines and writes files. Unattended callers
-/// (`--yes` + flags) skip the prompts entirely.
+/// Everything that is generated comes out of the pure `build_plan`; `run` only
+/// prompts and writes files. With `--yes` it asks nothing.
 namespace artery.setup
 
-/// Everything the wizard collects. Flag-provided values come prefilled;
-/// the interactive shell fills the rest.
-@derive(std.Json)
+/// Everything the wizard collects.
 pub struct SetupAnswers {
     pub domain: str = ""
     pub server_ip: str = ""
+    pub ns_host: str = ""          // empty = ns-NAME in the parent zone, see build_plan
     pub psk_b64: str = ""          // empty = generate a fresh one
     pub resolvers: Vec<str> = Vec.new()
     pub lang: str = "en"
     pub listen: str = "0.0.0.0:53"
-    pub listen_tcp: str = ""       // empty = TCP transport off
+    pub listen_tcp: str = artery.config.LISTEN_TCP_SAME
 }
 
 /// All generated artifacts as strings, ready to print or save.
-@derive(std.Json)
 pub struct SetupPlan {
     pub ok: bool = false
     pub error: str = ""           // machine key: "bad_domain", "bad_ip", ...
@@ -30,139 +26,74 @@ pub struct SetupPlan {
     pub budget: u64 = 0           // uplink plaintext budget for the domain
     pub server_json: str = ""
     pub client_json: str = ""
-    pub systemd_unit: str = ""
     pub dns_records: str = ""
-    pub next_steps_en: str = ""
-    pub next_steps_fa: str = ""
+    pub next_steps: str = ""
+}
+
+fn refused(error: str, detail: str) -> SetupPlan {
+    SetupPlan { error: error.clone(), error_detail: detail.clone() }
+}
+
+fn pretty(json: str) -> str {
+    let text = std.json.format_pretty(json.clone()) catch { std.json.Bad {} => json.clone() }
+    "$text\n"
+}
+
+/// The name server's name: next to the tunnel domain in the parent zone. It
+/// cannot be below the tunnel domain, whose names are all tunnel traffic.
+fn default_ns(domain: str) -> str {
+    let labels = domain.split(".")
+    "ns-${labels[0]}.${std.text.join(labels.slice(1, labels.len()), ".")}"
 }
 
 /// Validates the answers and generates every artifact. Pure: bad input yields
 /// `ok = false` plus a stable `error` key (translated by the shell via
 /// `setup.err.<key>`), it never fails or exits.
 pub fn build_plan(answers: SetupAnswers) -> SetupPlan {
-    if !artery.config.domain_ok(answers.domain) {
-        return SetupPlan { ok: false, error: "bad_domain", error_detail: answers.domain.clone() }
+    let domain = artery.config.tidy_domain(answers.domain)
+    if !artery.config.domain_ok(domain) || domain.split(".").len() < 3 {
+        // "example.com" itself cannot be a tunnel: the NS record for it is the
+        // registrar's, and it would take the whole domain with it.
+        return refused("bad_domain", answers.domain)
     }
-    let ip_ok: Option<std.sys.IpAddr> = try {
-        Option.Some(std.sys.IpAddr.parse(answers.server_ip)?)
-    } catch {
-        std.Malformed { .. } => Option.None
-    }
-    if ip_ok is .None {
-        return SetupPlan { ok: false, error: "bad_ip", error_detail: answers.server_ip.clone() }
-    }
-    let psk_ok = try {
-        let _ = artery.config.psk_bytes(answers.psk_b64)?
-        true
-    } catch {
-        std.Malformed { .. } => false
-    }
-    if !psk_ok {
-        return SetupPlan { ok: false, error: "bad_psk", error_detail: "" }
-    }
-    let mut_bad_resolver = ""
+    let ip = std.sys.IpAddr.parse(answers.server_ip.trim()) catch { std.Malformed { .. } => return refused("bad_ip", answers.server_ip) }
+    let _ = artery.config.psk_bytes(answers.psk_b64) catch { std.Malformed { .. } => return refused("bad_psk", "") }
     for r in answers.resolvers.view_of() {
-        if !artery.config.resolver_entry_ok(r) && mut_bad_resolver.len() == 0 {
-            mut_bad_resolver = r.clone()
+        if !artery.config.resolver_entry_ok(r) {
+            return refused("bad_resolver", r)
         }
     }
-    if mut_bad_resolver.len() > 0 {
-        return SetupPlan { ok: false, error: "bad_resolver", error_detail: mut_bad_resolver }
-    }
-    let budget = artery.config.uplink_budget(answers.domain)
+    let budget = artery.config.uplink_budget(domain)
     if budget < artery.config.MIN_PLAINTEXT {
-        return SetupPlan { ok: false, error: "domain_budget_zero", error_detail: answers.domain.clone() }
+        return refused("domain_budget_zero", domain)
+    }
+    let ns = if answers.ns_host.len() > 0 { artery.config.tidy_domain(answers.ns_host) } else { default_ns(domain) }
+    if !artery.config.domain_ok(ns) || ns == domain || ns.ends_with(".${domain}") {
+        return refused("bad_ns", ns)
     }
     let server = artery.config.ServerConfig {
         listen: answers.listen.clone(),
         listen_tcp: answers.listen_tcp.clone(),
-        domain: answers.domain.clone(),
-        psk: answers.psk_b64.clone(),
+        domain: domain.clone(),
+        psk: answers.psk_b64.trim().clone(),
+        ns_host: ns.clone(),
     }
-    let server_compact = std.json.encode<artery.config.ServerConfig>(server)
-    let server_pretty = std.json.format_pretty(server_compact.clone()) catch { std.json.Bad {} => server_compact }
     let client = artery.config.ClientConfig {
-        socks_listen: "127.0.0.1:1080",
         http_listen: "127.0.0.1:8080",
-        domain: answers.domain.clone(),
-        psk: answers.psk_b64.clone(),
+        domain: domain.clone(),
+        psk: answers.psk_b64.trim().clone(),
         resolvers: answers.resolvers.clone(),
         lang: answers.lang.clone(),
     }
-    let client_compact = std.json.encode<artery.config.ClientConfig>(client)
-    let client_pretty = std.json.format_pretty(client_compact.clone()) catch { std.json.Bad {} => client_compact }
-    let parent = parent_of(answers.domain)
-    let dns = std.text.join(
-        [
-            "# DNS records to create at your DNS provider:",
-            "ns.$$PARENT.    A     $$IP",
-            "$$DOMAIN.       NS    ns.$$PARENT.",
-            "# verify from any machine before starting the server:",
-            "#   dig +short NS $$DOMAIN    -> ns.$$PARENT.",
-            "#   dig +short A ns.$$PARENT. -> $$IP",
-        ].to_vec(),
-        "\n",
-    )
-    let dns_filled = dns.replace("$$PARENT", parent).replace("$$IP", answers.server_ip).replace("$$DOMAIN", answers.domain)
-    let unit = std.text.join(
-        [
-            "[Unit]",
-            "Description=artery DNS tunnel server",
-            "After=network-online.target",
-            "Wants=network-online.target",
-            "",
-            "[Service]",
-            "ExecStart=/usr/local/bin/artery server --config /etc/artery/server.json",
-            "Restart=always",
-            "RestartSec=3",
-            "AmbientCapabilities=CAP_NET_BIND_SERVICE",
-            "NoNewPrivileges=yes",
-            "DynamicUser=yes",
-            "",
-            "[Install]",
-            "WantedBy=multi-user.target",
-        ].to_vec(),
-        "\n",
-    )
-    let steps_en = std.text.join(
-        [
-            "1) Create the DNS records above at your DNS provider.",
-            "2) On the VPS: put server.json at /etc/artery/server.json, install the systemd unit below, then: sudo systemctl enable --now artery",
-            "3) On your computer: artery scan --domain $$DOMAIN --psk <psk> --resolver-file resolvers.txt",
-            "4) Point your browser or app at the local proxies: SOCKS5 127.0.0.1:1080 or HTTP 127.0.0.1:8080 (PAC: http://127.0.0.1:8080/pac)",
-            "5) Smoke test: artery check --domain $$DOMAIN --psk <psk> --resolver-file resolvers.txt",
-        ].to_vec(),
-        "\n",
-    ).replace("$$DOMAIN", answers.domain)
-    let steps_fa = std.text.join(
-        [
-            "۱) رکوردهای DNS بالا را در پنل دامنه‌تان بسازید.",
-            "۲) روی VPS: فایل server.json را در مسیر /etc/artery/server.json بگذارید، واحد systemd زیر را نصب کنید و بعد اجرا کنید: sudo systemctl enable --now artery",
-            "۳) روی رایانه‌تان: artery scan --domain $$DOMAIN --psk <psk> --resolver-file resolvers.txt",
-            "۴) مرورگر یا برنامهٔ خود را به پراکسی محلی وصل کنید: SOCKS5 روی 127.0.0.1:1080 یا HTTP روی 127.0.0.1:8080 (فایل PAC: http://127.0.0.1:8080/pac)",
-            "۵) آزمون نهایی: artery check --domain $$DOMAIN --psk <psk> --resolver-file resolvers.txt",
-        ].to_vec(),
-        "\n",
-    ).replace("$$DOMAIN", answers.domain)
+    let record = if ip is .V4 { "A   " } else { "AAAA" }
     SetupPlan {
         ok: true,
-        error: "",
-        error_detail: "",
         budget: budget,
-        server_json: server_pretty,
-        client_json: client_pretty,
-        systemd_unit: unit,
-        dns_records: dns_filled,
-        next_steps_en: steps_en,
-        next_steps_fa: steps_fa,
+        server_json: pretty(std.json.encode<artery.config.ServerConfig>(server)),
+        client_json: pretty(std.json.encode<artery.config.ClientConfig>(client)),
+        dns_records: "  ${ns}.   ${record}  ${answers.server_ip.trim()}\n  ${domain}.   NS    ${ns}.",
+        next_steps: artery.i18n.t(answers.lang, "setup.next").replace("{domain}", domain).replace("{ns}", ns),
     }
-}
-
-/// The domain minus its first label (the parent zone to create records in).
-/// A single-label domain is its own parent.
-fn parent_of(domain: str) -> str {
-    let dot = domain.find(".") catch { std.NotFound {} => return domain.clone() }
-    domain[dot + 1..domain.len()].clone()
 }
 
 /// Prints `prompt` to stdout (flushed before reading) and reads one line from
@@ -206,246 +137,152 @@ fn ask_line(mut buf: std.bytes.Bytes, prompt: str) -> Option<str> needs { std.sy
     }
 }
 
-/// The wizard shell. `unattended` (`artery setup --yes`) uses the answers as
-/// given and errors on missing required ones; otherwise missing answers are
-/// prompted interactively, EOF fails with a message that points at the flags.
-pub fn run(move base: SetupAnswers, out_dir: str, lang: str, unattended: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno, std.Malformed } {
-    let mut_domain = base.domain.clone()
-    let mut_ip = base.server_ip.clone()
-    let mut_psk = base.psk_b64.clone()
-    let mut_resolvers = base.resolvers.clone()
+/// An answer: the option if it was given, else what the user types. .None at the
+/// end of input.
+fn answer(mut buf: std.bytes.Bytes, given: str, lang: str, prompt: str) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if given.len() > 0 {
+        return .Some(given.clone())
+    }
+    let got = ask_line(mut buf, artery.i18n.t(lang, prompt))?
+    if got is .None {
+        std.sys.Stdio.eprintln(artery.i18n.t(lang, "setup.eof"))
+    }
+    got
+}
+
+/// The wizard shell. `unattended` (`--yes`) takes the answers as they are;
+/// otherwise missing ones are asked for. Existing files are kept unless `force`.
+pub fn run(move answers: SetupAnswers, out_dir: str, lang: str, unattended: bool, force: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    let server_path = std.path.join(out_dir, "server.json")
+    let client_path = std.path.join(out_dir, "client.json")
+    for path in [server_path.clone(), client_path.clone()] {
+        // A new key in place of the old one would cut off every client.
+        if !force && std.sys.Fs.exists(path)? {
+            std.sys.Stdio.eprintln(artery.i18n.t(lang, "file.exists").replace("{path}", path))
+            return 1
+        }
+    }
     if unattended {
-        if mut_domain.len() == 0 {
-            std.sys.Stdio.eprintln(artery.i18n.t(lang, "setup.need_flag").replace("{flag}", "--domain"))
-            return 1
-        }
-        if mut_ip.len() == 0 {
-            std.sys.Stdio.eprintln(artery.i18n.t(lang, "setup.need_flag").replace("{flag}", "--server-ip"))
-            return 1
-        }
-        if mut_resolvers.len() == 0 {
-            std.sys.Stdio.eprintln(artery.i18n.t(lang, "setup.need_flag").replace("{flag}", "--resolvers/--resolver-file"))
-            return 1
+        for need in [("--domain", answers.domain.len()), ("--server-ip", answers.server_ip.len()), ("--resolvers/--resolver-file", answers.resolvers.len())] {
+            if need.1 == 0 {
+                std.sys.Stdio.eprintln(artery.i18n.t(lang, "setup.need_flag").replace("{flag}", need.0))
+                return 1
+            }
         }
     } else {
-        let welcome = artery.i18n.t(lang, "setup.welcome")
-        std.sys.Stdio.write_out("$welcome\n")?
+        std.sys.Stdio.write_out("${artery.i18n.t(lang, "setup.welcome")}\n")?
         let buf = std.bytes.Bytes.new()
-        if mut_domain.len() == 0 {
-            let ans_opt = ask_line(mut buf, artery.i18n.t(lang, "setup.prompt_domain"))?
-            if ans_opt is .None {
-                std.sys.Stdio.eprintln(artery.i18n.t(lang, "setup.eof"))
-                return 1
-            }
-            mut_domain = match ans_opt {
-                .Some(v) => v,
-                .None => "",
-            }
+        answers.domain = match answer(mut buf, answers.domain, lang, "setup.prompt_domain")? { .Some(v) => v, .None => return 1 }
+        answers.server_ip = match answer(mut buf, answers.server_ip, lang, "setup.prompt_ip")? { .Some(v) => v, .None => return 1 }
+        answers.psk_b64 = match answer(mut buf, answers.psk_b64, lang, "setup.prompt_psk")? { .Some(v) => v, .None => return 1 }
+        if answers.resolvers.len() == 0 {
+            let typed = match answer(mut buf, "", lang, "setup.prompt_resolvers")? { .Some(v) => v, .None => return 1 }
+            // A comma list, or the path of a text file with one per line.
+            let is_file = typed.len() > 0 && (std.sys.Fs.exists(typed) catch { std.sys.IoError { .. } => false })
+            answers.resolvers = if is_file { artery.load.list_lines(std.sys.Fs.read_text(typed)?) } else { artery.load.split_list(typed) }
         }
-        if mut_ip.len() == 0 {
-            let ans_opt = ask_line(mut buf, artery.i18n.t(lang, "setup.prompt_ip"))?
-            if ans_opt is .None {
-                std.sys.Stdio.eprintln(artery.i18n.t(lang, "setup.eof"))
-                return 1
-            }
-            mut_ip = match ans_opt {
-                .Some(v) => v,
-                .None => "",
-            }
-        }
-        if mut_psk.len() == 0 {
-            let ans_opt = ask_line(mut buf, artery.i18n.t(lang, "setup.prompt_psk"))?
-            if ans_opt is .None {
-                std.sys.Stdio.eprintln(artery.i18n.t(lang, "setup.eof"))
-                return 1
-            }
-            mut_psk = match ans_opt {
-                .Some(v) => v,
-                .None => "",
-            }
-        }
-        if mut_psk.len() == 0 {
-            let raw = artery.cryptoutil.new_psk()?
-            mut_psk = artery.config.b64_encode(raw.view_of())
-        }
-        if mut_resolvers.len() == 0 {
-            let ans_opt = ask_line(mut buf, artery.i18n.t(lang, "setup.prompt_resolvers"))?
-            if ans_opt is .None {
-                std.sys.Stdio.eprintln(artery.i18n.t(lang, "setup.eof"))
-                return 1
-            }
-            let ans = match ans_opt {
-                .Some(v) => v,
-                .None => "",
-            }
-            // A comma list, or a path to a text file with one resolver per line.
-            let is_file = std.sys.Fs.exists(ans) catch { std.sys.IoError { .. } => false }
-            if is_file {
-                let text = std.sys.Fs.read_text(ans)?
-                for line in text.lines() {
-                    let t = line.trim()
-                    if t.len() > 0 {
-                        mut_resolvers.push(t.clone())
-                    }
-                }
-            } else {
-                for part in ans.split(",") {
-                    let t = part.trim()
-                    if t.len() > 0 {
-                        mut_resolvers.push(t.clone())
-                    }
-                }
-            }
-        }
-        if mut_resolvers.len() == 0 {
+        if answers.resolvers.len() == 0 {
             std.sys.Stdio.eprintln(artery.i18n.t(lang, "setup.no_resolvers"))
             return 1
         }
     }
-    if mut_psk.len() == 0 {
-        // Unattended without --psk: generate a fresh key.
-        let raw = artery.cryptoutil.new_psk()?
-        mut_psk = artery.config.b64_encode(raw.view_of())
-    }
-    let answers = SetupAnswers {
-        domain: mut_domain,
-        server_ip: mut_ip,
-        psk_b64: mut_psk,
-        resolvers: mut_resolvers,
-        lang: lang.clone(),
-        listen: base.listen.clone(),
-        listen_tcp: base.listen_tcp.clone(),
+    if answers.psk_b64.len() == 0 {
+        answers.psk_b64 = artery.config.b64_encode(artery.cryptoutil.new_psk()?.view_of())
     }
     let plan = build_plan(answers)
     if !plan.ok {
-        let mut_key = "setup.err."
-        mut_key.push(plan.error)
-        std.sys.Stdio.eprintln(artery.i18n.t(lang, mut_key).replace("{value}", plan.error_detail))
+        std.sys.Stdio.eprintln(artery.i18n.t(lang, "setup.err.${plan.error}").replace("{value}", plan.error_detail))
         return 1
     }
     if out_dir != "." {
         std.sys.Fs.make_dir_all(out_dir)?
     }
-    let server_path = std.path.join(out_dir, "server.json")
-    let client_path = std.path.join(out_dir, "client.json")
+    // Fs.write creates files that only their owner can read: they hold the key.
     std.sys.Fs.write(server_path, std.bytes.of_str(plan.server_json))?
     std.sys.Fs.write(client_path, std.bytes.of_str(plan.client_json))?
-    let wrote_server = artery.i18n.t(lang, "setup.wrote").replace("{path}", server_path)
-    let wrote_client = artery.i18n.t(lang, "setup.wrote").replace("{path}", client_path)
-    std.sys.Stdio.write_out("$wrote_server\n")?
-    std.sys.Stdio.write_out("$wrote_client\n")?
-    std.sys.Stdio.write_out("\n")?
-    std.sys.Stdio.write_out(plan.dns_records)?
-    std.sys.Stdio.write_out("\n\n")?
-    std.sys.Stdio.write_out(plan.systemd_unit)?
-    std.sys.Stdio.write_out("\n\n")?
-    if artery.i18n.normalize_lang(lang) == "fa" {
-        std.sys.Stdio.write_out(plan.next_steps_fa)?
-    } else {
-        std.sys.Stdio.write_out(plan.next_steps_en)?
+    for path in [server_path, client_path] {
+        std.sys.Stdio.write_out("${artery.i18n.t(lang, "setup.wrote").replace("{path}", path)}\n")?
     }
-    std.sys.Stdio.write_out("\n")?
+    std.sys.Stdio.write_out("\n${artery.i18n.t(lang, "setup.records")}\n${plan.dns_records}\n\n${plan.next_steps}\n")?
     0
 }
 
-test "build plan generates parseable configs and artifacts" {
-    let answers = artery.setup.SetupAnswers {
-        domain: "t.example.com",
-        server_ip: "203.0.113.10",
-        psk_b64: artery.config.b64_encode(Vec.filled<u8>(32, 7u8)),
-        resolvers: ["1.1.1.1", "8.8.8.8", "tcp://9.9.9.9:53"].to_vec(),
-        lang: "en",
-    }
-    let plan = build_plan(answers)
-    assert plan.ok
-    assert !plan.dns_records.is_empty()
-    assert plan.dns_records.contains("ns.example.com")
-    assert plan.dns_records.contains("203.0.113.10")
-    assert plan.systemd_unit.contains("[Service]")
-    assert plan.systemd_unit.contains("artery server --config")
-    assert plan.next_steps_en.len() > 0
-    assert plan.next_steps_fa.len() > 0
-    assert plan.next_steps_fa != plan.next_steps_en
-    assert plan.next_steps_en.contains("t.example.com")
-    // The reported budget is the domain's; query_payload stays automatic.
-    assert plan.budget == artery.config.uplink_budget("t.example.com")
-    let server: artery.config.ServerConfig = try {
-        std.json.decode<artery.config.ServerConfig>(plan.server_json)?
-    } catch {
-        std.json.Bad {} => artery.config.default_server_cfg()
-    }
-    assert server.domain == "t.example.com"
-    assert server.listen == "0.0.0.0:53"
-    let client: artery.config.ClientConfig = try {
-        std.json.decode<artery.config.ClientConfig>(plan.client_json)?
-    } catch {
-        std.json.Bad {} => artery.config.default_client_cfg()
-    }
-    assert client.resolvers.len() == 3
-    assert client.query_payload == 0
-    assert client.lang == "en"
-    // The generated client config passes full validation.
-    assert artery.config.validate_client(client).len() == 0
-    assert artery.config.validate_server(server).len() == 0
+priv fn good_answers() -> SetupAnswers {
+    SetupAnswers { domain: "t.example.com", server_ip: "203.0.113.10", psk_b64: artery.config.b64_encode(Vec.filled<u8>(32, 7u8)), resolvers: ["1.1.1.1", "tcp://9.9.9.9:53"].to_vec() }
 }
 
-test "build plan rejects bad answers with stable keys" {
-    let good_psk = artery.config.b64_encode(Vec.filled<u8>(32, 3u8))
-    let bad_domain = build_plan(artery.setup.SetupAnswers {
-        domain: "bad_domain!.example.com",
-        server_ip: "203.0.113.10",
-        psk_b64: good_psk.clone(),
-        resolvers: ["1.1.1.1"].to_vec(),
-    })
-    assert !bad_domain.ok
-    assert bad_domain.error == "bad_domain"
-    let bad_ip = build_plan(artery.setup.SetupAnswers {
-        domain: "t.example.com",
-        server_ip: "999.1.2.3",
-        psk_b64: good_psk.clone(),
-        resolvers: ["1.1.1.1"].to_vec(),
-    })
-    assert !bad_ip.ok
-    assert bad_ip.error == "bad_ip"
-    let bad_psk = build_plan(artery.setup.SetupAnswers {
-        domain: "t.example.com",
-        server_ip: "203.0.113.10",
-        psk_b64: "not-base64!!",
-        resolvers: ["1.1.1.1"].to_vec(),
-    })
-    assert !bad_psk.ok
-    assert bad_psk.error == "bad_psk"
-    let bad_resolver = build_plan(artery.setup.SetupAnswers {
-        domain: "t.example.com",
-        server_ip: "203.0.113.10",
-        psk_b64: good_psk.clone(),
-        resolvers: ["1.1.1.1", "nonsense resolver"].to_vec(),
-    })
-    assert !bad_resolver.ok
-    assert bad_resolver.error == "bad_resolver"
-    assert bad_resolver.error_detail == "nonsense resolver"
-    // A domain long enough to leave zero uplink budget is rejected too.
-    let long_label = ""
-    loop (i: u64 = 0) {
-        if i < 6 {
-            long_label.push("aaaaaaaaaa")
-            continue(i + 1)
-        }
-        break ()
+test "both configs are complete and valid" {
+    for lang in ["en", "fa"] {
+        let a = good_answers()
+        a.lang = lang.clone()
+        let plan = build_plan(a)
+        assert plan.ok
+        assert plan.budget == artery.config.uplink_budget("t.example.com")
+        let server = std.json.decode<artery.config.ServerConfig>(plan.server_json)?
+        assert artery.config.validate_server(server).len() == 0
+        assert server.listen == "0.0.0.0:53"
+        assert server.listen_tcp == "same" // used to switch TCP off
+        assert server.ns_host == "ns-t.example.com" // used to be missing
+        let client = std.json.decode<artery.config.ClientConfig>(plan.client_json)?
+        assert artery.config.validate_client(client).len() == 0
+        assert client.resolvers.len() == 2
+        assert client.lang == lang
+        assert !plan.next_steps.contains("{")
+        assert plan.next_steps.contains("t.example.com")
     }
-    let long_domain = long_label.clone()
-    long_domain.push(".")
-    long_domain.push(long_label)
-    long_domain.push(".")
-    long_domain.push(long_label)
-    long_domain.push(".")
-    long_domain.push(long_label)
-    let zero_budget = build_plan(artery.setup.SetupAnswers {
-        domain: long_domain,
-        server_ip: "203.0.113.10",
-        psk_b64: good_psk.clone(),
-        resolvers: ["1.1.1.1"].to_vec(),
-    })
-    assert !zero_budget.ok
-    assert zero_budget.error == "domain_budget_zero"
+    assert build_plan(good_answers()).dns_records == "  ns-t.example.com.   A     203.0.113.10\n  t.example.com.   NS    ns-t.example.com."
+}
+
+test "an IPv6 server gets an AAAA record, and the name server can be chosen" {
+    let a = good_answers()
+    a.server_ip = "2001:db8::7"
+    a.ns_host = "NS1.example.com."
+    let plan = build_plan(a)
+    assert plan.dns_records == "  ns1.example.com.   AAAA  2001:db8::7\n  t.example.com.   NS    ns1.example.com."
+}
+
+test "bad answers are named" {
+    let a = good_answers()
+    a.domain = "bad_domain!.example.com"
+    assert build_plan(a).error == "bad_domain"
+    a.domain = "example.com" // would take the whole domain
+    assert build_plan(a).error == "bad_domain"
+    let a = good_answers()
+    a.server_ip = "999.1.2.3"
+    assert build_plan(a).error == "bad_ip"
+    let a = good_answers()
+    a.psk_b64 = "not-base64!!"
+    assert build_plan(a).error == "bad_psk"
+    let a = good_answers()
+    a.resolvers.push("nonsense resolver")
+    assert build_plan(a).error == "bad_resolver"
+    assert build_plan(a).error_detail == "nonsense resolver"
+    let a = good_answers()
+    a.ns_host = "ns.t.example.com" // below the tunnel domain: nobody could look it up
+    assert build_plan(a).error == "bad_ns"
+    let a = good_answers()
+    let label = Vec.filled<u8>(60, 97u8).to_str()?
+    a.domain = "${label}.${label}.${label}.com"
+    assert build_plan(a).error == "domain_budget_zero"
+}
+
+test "the wizard asks for what is missing, and keeps what is there" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("/list.txt", std.bytes.of_str("# office\n1.1.1.1\n\n9.9.9.9\n"))?
+        std.sys.Stdio.Capture.feed_text("t.example.com\n203.0.113.10\n\n/list.txt\n")
+        assert run(SetupAnswers {}, "/etc/artery", "en", false, false)? == 0
+        let first = std.sys.Fs.read_text("/etc/artery/server.json")?
+        let client = std.json.decode<artery.config.ClientConfig>(std.sys.Fs.read_text("/etc/artery/client.json")?)?
+        assert client.resolvers == ["1.1.1.1", "9.9.9.9"].to_vec() // comments used to be taken as resolvers
+        // A second run does not replace the key.
+        let again = good_answers()
+        assert run(again.clone(), "/etc/artery", "en", true, false)? == 1
+        assert std.sys.Fs.read_text("/etc/artery/server.json")? == first
+        assert run(again, "/etc/artery", "en", true, true)? == 0
+        assert std.sys.Fs.read_text("/etc/artery/server.json")? != first
+        // Input that ends early is no config.
+        std.sys.Stdio.Capture.feed_text("t.example.com\n")
+        assert run(SetupAnswers {}, "/elsewhere", "en", false, false)? == 1
+        assert !std.sys.Fs.exists("/elsewhere/server.json")?
+    }
 }

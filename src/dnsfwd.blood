@@ -242,8 +242,7 @@ test "query id extraction" {
 
 test "framing through a fake stream pipeline" {
     // A query -> framed -> (stream) -> complete_frame -> payload == original.
-    let name = std.bytes.Bytes.new()
-    artery.dnsmsg.push_name(mut name, "abcdefgh.mzxw6ytb.t.example.com")
+    let name = artery.dnsauth.zone_wire("abcdefgh.mzxw6ytb.t.example.com")
     let q = artery.dnsmsg.build_query(0x1234, name.view_of(), 1232)
     assert is_query(q.view_of())
     let framed = frame_dns_query(q.view_of())

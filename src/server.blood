@@ -437,9 +437,6 @@ pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.
         artery.log.error("artery-server: invalid domain in config")
         return 1
     }
-    // Log level is read from config at each gating decision (pre-1.0 Blood has
-    // no mutable module state for a global switch).
-    let _ = artery.log.normalize_level(cfg.log_level)
     // Multi-PSK table: entries from cfg.psks plus the legacy psk string.
     let psk_rows = Vec.new<PskRow>()
     // admin (Track D1): name -> raw-key directory backing the runtime psk ops
@@ -727,7 +724,7 @@ fn serve(mut sv: Server, desk: artery.lookup.Desk) -> u8 needs { std.sys.Net, st
             }
             for host in sv.to_look_up.view_of() {
                 if !artery.lookup.ask(desk, host) {
-                    artery.log.warn("too many name lookups at once; dropping ${host}")
+                    artery.log.warn("too many name lookups at once; dropping one")
                 }
             }
             sv.to_look_up.clear()

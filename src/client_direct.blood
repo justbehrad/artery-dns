@@ -64,7 +64,7 @@ fn open_direct(mut cl: Client, mut c: Conn, t: artery.socks5.Target) needs { std
             cl.to_look_up.push(t.host.clone())
         }
     }
-    artery.log.info("split: ${t.host} -> direct")
+    artery.log.debug("${t.host}: direct, past the tunnel")
     cl.direct_opening.push(o)
 }
 

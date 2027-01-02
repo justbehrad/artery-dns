@@ -574,11 +574,6 @@ test "a lost packet that fits no query asks for TCP, not forever" {
 // ---- making room for sessions ----
 
 /// Evicts the least recently active session.
-///
-/// N-02: the cap must be enforced UNCONDITIONALLY — v2.1 gated the whole
-/// block (including `sess_drop`) behind `log.enabled("info", ...)", so
-/// `log_level: "quiet"/"error"` silently disabled max_sessions and let
-/// unauthenticated session growth run away. Only the log line is gated now.
 fn evict_oldest(mut sv: Server) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
     let n = sv.pool.items.len()
     if n == 0 {
@@ -594,17 +589,12 @@ fn evict_oldest(mut sv: Server) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll
     // fds, so they must never be get()-copied out of the vec.
     let victim_label = items[mut_oldest].label.clone()
     if victim_label.len() > 0 {
-        if artery.log.enabled("info", sv.cfg.log_level) {
-            artery.log.info("max_sessions reached: evicting session ${victim_label}")
-        }
+        artery.log.info("max_sessions reached: dropping the session that has been idle longest")
         sess_drop(mut sv, victim_label)
     }
 }
 
-/// Pure policy core for N-02: is cap eviction due at `n_sessions` live
-/// sessions? Takes NO log level by design — the v2.1 bug nested `sess_drop`
-/// inside the info-log gate, which silently disabled max_sessions under
-/// `log_level: "quiet"/"error"`. The log line may be gated; the drop may not.
+/// Whether the cap asks for an eviction at `n_sessions` live sessions.
 fn eviction_due(n_sessions: u64, max_sessions: u64) -> bool {
     n_sessions >= max_sessions
 }
@@ -624,11 +614,7 @@ fn oldest_index(last_ns: [u64]) -> u64 {
     mut_oldest
 }
 
-test "max_sessions eviction is independent of the log level (N-02)" {
-    // log_level "error" suppresses info lines but must NOT disable the cap:
-    // the eviction decision never consults the log level.
-    assert !artery.log.enabled("info", "error")
-    assert !artery.log.enabled("info", "quiet")
+test "the session cap evicts the one that has been idle longest" {
     assert eviction_due(3, 2)
     assert eviction_due(2, 2)
     assert !eviction_due(1, 2)
@@ -756,7 +742,7 @@ fn open_target(mut sv: Server, mut sess: Sess, move o: Opening) needs { std.sys.
 }
 
 fn egress_refused(mut sess: Sess, o: Opening) needs { std.sys.Stdio } {
-    artery.log.info("egress blocked: ${o.host}")
+    artery.log.debug("${o.host}: streams may not go there")
     open_failed(mut sess, o.sid, artery.wire.REASON_EGRESS_BLOCKED)
 }
 
@@ -961,7 +947,7 @@ fn sweep_openings(mut sv: Server, now: u64) needs { std.sys.Net, std.sys.Poll, s
             continue ()
         }
         if sv.lookups.try_remove(i) is .Some(o) {
-            artery.log.info("name lookup timed out: ${o.host}")
+            artery.log.debug("${o.host}: the name lookup took too long")
             if sess_take(mut sv, o.label) is .Some(sess) {
                 open_failed(mut sess, o.sid, artery.wire.REASON_DIAL_FAIL)
                 release_held(mut sv, mut sess, false)

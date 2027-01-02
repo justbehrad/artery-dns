@@ -180,6 +180,24 @@ for r in "${RESOLVERS[@]}"; do
   ok "tunnel verified end to end through $r"
 done
 
+step "a scan says what is wrong with the setup"
+says() { # VERDICT SCAN-OPTIONS...
+  local want="$1"; shift
+  "$ARTERY" check --domain "$DOMAIN" --psk "$PSK" --timeout 1500 "$@" >"$W/check.txt" 2>"$W/check.err" && fail "check succeeded: $*"
+  grep -qE " $want\$" "$W/check.txt" || { cat "$W/check.txt" "$W/check.err"; fail "expected '$want' for $*"; }
+}
+says wrong_key --resolvers "${RESOLVERS[0]}" --psk "$("$ARTERY" keygen 2>/dev/null | sed -n 's/^psk: //p')"
+says silent --resolvers 127.0.0.1:15399
+says refused --resolvers 127.0.0.1:53530 --domain other.test
+"$ARTERY" scan --config "$W/nothing.json" 2>"$W/check.err" && fail "a missing config file was ignored"
+grep -q "cannot read" "$W/check.err" || fail "a missing config file is not named"
+printf '{"domain": "%s", "psk": "%s", "resolvers": ["%s"], "window": "x"}' "$DOMAIN" "$PSK" "${RESOLVERS[0]}" >"$W/broken.json"
+"$ARTERY" client --config "$W/broken.json" 2>"$W/check.err" && fail "a broken config file was ignored"
+grep -q "window" "$W/check.err" || fail "the broken setting is not named"
+"$ARTERY" client --resolver "${RESOLVERS[0]}" 2>"$W/check.err" && fail "an unknown option was ignored"
+grep -q -- "--resolver" "$W/check.err" || fail "the unknown option is not named"
+ok "wrong key, dead and refusing resolvers, broken files and options are named"
+
 step "start the client on all resolvers"
 python3 - "$W" "${RESOLVERS[@]}" <<'PY'
 import json, sys
@@ -273,14 +291,17 @@ kill "${PIDS[-1]}"; wait "${PIDS[-1]}" 2>/dev/null || true
 python3 - "$W" <<'PY'
 import json, sys
 p = f"{sys.argv[1]}/server.json"
-c = json.load(open(p)); del c["allow_private_targets"]; json.dump(c, open(p, "w"), indent=1)
+c = json.load(open(p)); del c["allow_private_targets"]; c["log_level"] = "debug"
+json.dump(c, open(p, "w"), indent=1)
 PY
 bg server3 "$ARTERY" server --config "$W/server.json"
 sleep 1
 for target in 127.0.0.1:19053 localhost:18080 169.254.169.254; do
   curl -sS --max-time 15 "${SOCKS[@]}" "http://$target/" >/dev/null 2>&1 && fail "a client reached $target on the server"
 done
-grep -q "egress blocked" "$W/server3.log" || fail "the server does not say that it blocked a target"
-ok "clients cannot reach the server's own services"
+grep -q "blocked by the server" "$W/client.log" || fail "the client does not say why"
+grep -q "169.254.169.254" "$W/server3.log" || fail "the server does not name the target at level debug"
+grep -qE "no-such-host|18080" "$W/server.log" "$W/server2.log" "$W/client.log" && fail "the logs tell where people went"
+ok "clients cannot reach the server's own services, and the logs tell nobody where they went"
 
 printf '\nALL %d REAL-RESOLVER CHECKS PASSED\n' "$PASS"

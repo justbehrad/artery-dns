@@ -1,68 +1,80 @@
-/// Logging helpers shared by every subcommand.
+/// Log lines, on standard error.
 ///
-/// Pre-1.0 Blood has no mutable module-level state (verified: `priv mut` at module
-/// scope is rejected), so there is no process-global level switch. The design is:
+///   error  always printed: something does not work
+///   warn   something the user should know
+///   info   one line per event worth knowing about
+///   debug  detail, including the names of the hosts that are visited; those
+///          never appear at any other level
 ///
-///   - `error` / `warn` always print (they signal real failures).
-///   - `info` prints operational one-liners (resolver switches, re-HELLOs, periodic
-///     stats) — callers that have config in scope SHOULD gate them through
-///     `enabled("info", cfg.log_level)` so `quiet` is truly quiet.
-///   - `debug` is compiled out entirely (no-op) until the language gains module
-///     state; `--verbose`-grade detail lives in `info` and the HUD/status output.
-///
-/// `config.log_level` ("quiet" | "error" | "info" | "debug") is the source of truth
-/// for gating decisions; `normalize_level` validates it once at startup.
+/// `log_level` in the config ("quiet" | "error" | "info" | "debug") decides what
+/// is shown. Blood has no mutable globals, so the level sits in a layer
+/// (`Filter`) that client and server run under, and no call has to know it.
 namespace artery.log
 
-pub fn normalize_level(level: str) -> str {
-    if level == "quiet" || level == "error" || level == "info" || level == "debug" {
-        level.clone()
-    } else {
-        "info"
-    }
-}
+pub const LEVELS: [str; 4] = ["quiet", "error", "info", "debug"]
 
-/// True when a message of `msg_level` should be printed under `cfg_level`.
-pub fn enabled(msg_level: str, cfg_level: str) -> bool {
-    // quiet: only errors. error: errors. info: errors + info. debug: same as info.
-    if msg_level == "error" {
-        return cfg_level != "quiet" || true
-    }
-    if cfg_level == "quiet" {
-        return false
-    }
-    if msg_level == "info" {
-        return cfg_level == "info" || cfg_level == "debug"
-    }
-    if msg_level == "warn" {
-        return true
-    }
-    // debug messages are compiled out; keep the ordering sane anyway.
-    false
-}
+const ERROR_MARK: str = "artery: error: "
+const WARN_MARK: str = "artery: warn: "
+const DEBUG_MARK: str = "artery: debug: "
 
 pub fn error(msg: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("artery: error: $msg")
+    std.sys.Stdio.eprintln("$ERROR_MARK$msg")
 }
 
 pub fn warn(msg: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("artery: warn: $msg")
+    std.sys.Stdio.eprintln("$WARN_MARK$msg")
 }
 
 pub fn info(msg: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("artery: $msg")
 }
 
-pub fn debug(_msg: str) {
-    // Compiled out: no mutable module state in pre-1.0 Blood to gate it with.
-    // Runtime detail is served by `info` (gated via `enabled`) and the HUD.
+pub fn debug(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$DEBUG_MARK$msg")
 }
 
-test "level gating" {
-    assert enabled("error", "quiet")
-    assert !enabled("info", "quiet")
-    assert enabled("info", "info")
-    assert enabled("info", "debug")
-    assert normalize_level("nonsense") == "info"
-    assert normalize_level("quiet") == "quiet"
+/// Whether `line` is printed at `level`.
+fn shown(line: str, level: str) -> bool {
+    if line.starts_with(ERROR_MARK) {
+        return true
+    }
+    match level {
+        "quiet" => false,
+        "error" => line.starts_with(WARN_MARK),
+        "debug" => true,
+        _ => !line.starts_with(DEBUG_MARK),
+    }
+}
+
+/// Drops the lines that `level` does not ask for.
+pub layer Filter(move level: str): std.sys.Stdio needs { std.sys.Stdio } {
+    fn eprintln(s: str) {
+        if shown(s, level) {
+            std.sys.Stdio.eprintln(s)
+        }
+    }
+    ..
+}
+
+priv fn say_all() needs { std.sys.Stdio } {
+    error("E")
+    warn("W")
+    info("I")
+    debug("D")
+}
+
+test "each level shows what it promises" {
+    for c in [
+        ("quiet", "artery: error: E\n"),
+        ("error", "artery: error: E\nartery: warn: W\n"),
+        ("info", "artery: error: E\nartery: warn: W\nartery: I\n"),
+        ("debug", "artery: error: E\nartery: warn: W\nartery: I\nartery: debug: D\n"),
+    ] {
+        provide { std.sys.Stdio.Capture } {
+            provide { Filter(c.0.clone()) } {
+                say_all()
+            }
+            assert std.sys.Stdio.Capture.stderr_text()? == c.1
+        }
+    }
 }

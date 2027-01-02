@@ -4,11 +4,13 @@
 /// a trap. The server side (reading queries, building replies) is `dnsauth.blood`.
 namespace artery.dnsmsg
 
+pub const RT_SOA: u16 = 6
 pub const RT_TXT: u16 = 16
 pub const RT_OPT: u16 = 41
 pub const CLASS_IN: u16 = 1
 
 pub const RCODE_NOERROR: u8 = 0
+pub const RCODE_SERVFAIL: u8 = 2
 pub const RCODE_NXDOMAIN: u8 = 3
 pub const RCODE_REFUSED: u8 = 5
 
@@ -24,21 +26,8 @@ pub struct DnsAnswer {
     pub txts: Vec<Vec<u8>>
 }
 
-/// Appends a name given as dotted text in wire format. Labels over 63 bytes are
-/// cut: this is for names we make up ourselves, not for user input.
-pub fn push_name(mut out: std.bytes.Bytes, dotted: str) {
-    for label in dotted.split(".") {
-        let n = std.num.min(label.len(), 63)
-        if n > 0 {
-            out.push_byte(n.to_u8())
-            out.push_str(label[0..n])
-        }
-    }
-    out.push_byte(0)
-}
-
 /// Builds a DNS query message: one TXT question plus an EDNS0 OPT record advertising
-/// `edns_size` bytes. `qname_wire` is a full QNAME (see frame.seal_query, `push_name`).
+/// `edns_size` bytes. `qname_wire` is a full QNAME (see frame.seal_query).
 pub fn build_query(id: u16, qname_wire: [u8], edns_size: u16) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.with_capacity(12 + qname_wire.len() + 18)
     b.push_u16_be(id)
@@ -175,9 +164,98 @@ pub fn parse_response(buf: [u8]) -> DnsAnswer fails { std.Malformed } {
     DnsAnswer { id: id, rcode: rcode, tc: tc, answer_count: an, txt: txt, txts: txts }
 }
 
+/// Reads the (possibly compressed) NAME at `at` as lower-case dotted text; the
+/// root is "". Pointers must lead backwards, so the walk always ends.
+fn read_name(buf: [u8], at: u64) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    loop (pos: u64 = at, before: u64 = at) {
+        if pos >= buf.len() {
+            fail std.Malformed { at: pos }
+        }
+        let len = buf[pos].to_u64()
+        if len & 0xC0 == 0xC0 {
+            let to = read_u16(buf, pos)? & 0x3FFF
+            if to >= before {
+                fail std.Malformed { at: pos }
+            }
+            continue(to, to)
+        }
+        if len == 0 {
+            return std.text.ascii_lower_str(std.text.from_utf8_lossy(out.view_of()))
+        }
+        if pos + 1 + len > buf.len() {
+            fail std.Malformed { at: pos }
+        }
+        if out.len() > 0 {
+            out.push_str(".")
+        }
+        out.push_bytes(buf[pos + 1..pos + 1 + len])
+        continue(pos + 1 + len, before)
+    }
+}
+
+/// Which zone denied the name: the owner of the SOA record that comes with a
+/// real "no such name" (RFC 2308). Made-up answers usually have none.
+pub fn denying_zone(buf: [u8]) -> Option<str> fails { std.Malformed } {
+    let qd = read_u16(buf, 4)?
+    let an = read_u16(buf, 6)?
+    let ns = read_u16(buf, 8)?
+    let at: u64 = 12
+    for _ in 0..qd {
+        at = skip_name(buf, at)? + 4
+    }
+    for i in 0..an + ns {
+        let owner = at
+        at = skip_name(buf, at)?
+        let rtype = read_u16(buf, at)?
+        if i >= an && rtype == RT_SOA.to_u64() {
+            return .Some(read_name(buf, owner)?)
+        }
+        at = at + 10 + read_u16(buf, at + 8)?
+    }
+    .None
+}
+
+test "the zone that says no is found, compressed or not" {
+    let name = artery.dnsauth.zone_wire("abcdefgh.t.Example.com")
+    let asked = artery.dnsauth.parse_query(build_query(7, name.view_of(), 1232).view_of())?
+    let at = artery.dnsauth.zone_offset(asked, artery.dnsauth.zone_wire("t.example.com").view_of()) ?? 0
+    let no = artery.dnsauth.build_negative(asked, RCODE_NXDOMAIN, at, [], 1232)
+    assert parse_response(no.view_of())?.rcode == RCODE_NXDOMAIN
+    assert denying_zone(no.view_of())? == Option.Some("t.example.com")
+    // The same with the owner as a pointer into the question ("com").
+    let b = std.bytes.Bytes.new()
+    for v in [7u16, 0x8183, 1, 0, 1, 0] {
+        b.push_u16_be(v)
+    }
+    b.push_bytes(name.view_of())
+    b.push_u16_be(16)
+    b.push_u16_be(1)
+    b.push_u16_be(0xC000u16 + 31) // -> "com"
+    b.push_u16_be(RT_SOA)
+    b.push_u16_be(1)
+    b.push_u32_be(60)
+    b.push_u16_be(0)
+    assert denying_zone(b.view_of())? == Option.Some("com")
+    // No SOA; a pointer to itself; cut off.
+    assert denying_zone(artery.dnsauth.build_txt(asked, [1u8], 1232).view_of())? is .None
+    let whole = b.view_of().to_vec()
+    for k in 0..whole.len() {
+        let _: Option<str> = denying_zone(whole.view_of()[0..k]) catch { std.Malformed { .. } => Option.None }
+    }
+    let at = 12 + name.len() + 4
+    whole[at + 1] = at.to_u8()
+    let looped = try {
+        let _ = denying_zone(whole.view_of())?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    assert !looped
+}
+
 test "query roundtrip and response parse" {
-    let name = std.bytes.Bytes.new()
-    push_name(mut name, "abcdefgh.mzxw6ytb.t.example.com")
+    let name = artery.dnsauth.zone_wire("abcdefgh.mzxw6ytb.t.example.com")
     let q = build_query(0x1234, name.view_of(), 1232)
     assert q.len() == 12 + name.len() + 4 + 11
     // Server side: parse the query and craft a TXT response to it.
@@ -269,8 +347,7 @@ priv fn test_reply(qname_wire: [u8], payload: [u8]) -> std.bytes.Bytes fails { s
 }
 
 test "a TC reply is reported as truncated, with no payload" {
-    let name = std.bytes.Bytes.new()
-    push_name(mut name, "abcdefgh.mzxw6ytb.t.example.com")
+    let name = artery.dnsauth.zone_wire("abcdefgh.mzxw6ytb.t.example.com")
     let q = artery.dnsauth.parse_query(build_query(7, name.view_of(), 1232).view_of())?
     let ans = parse_response(artery.dnsauth.build_truncated(q, 1232).view_of())?
     assert ans.tc
@@ -279,8 +356,7 @@ test "a TC reply is reported as truncated, with no payload" {
 }
 
 test "fuzz: every truncation of a query parses or fails cleanly" {
-    let name = std.bytes.Bytes.new()
-    push_name(mut name, "abcdefgh.mzxw6ytboi.t.example.com")
+    let name = artery.dnsauth.zone_wire("abcdefgh.mzxw6ytboi.t.example.com")
     let q = build_query(0x1234, name.view_of(), 1232)
     let full = q.view_of()
     // A query cut off mid-flight (UDP truncation is a real network event) must
@@ -320,8 +396,7 @@ test "fuzz: every truncation of a query parses or fails cleanly" {
 }
 
 test "fuzz: bit-flipped queries never trap parse_response" {
-    let name = std.bytes.Bytes.new()
-    push_name(mut name, "abcdefgh.mzxw6ytboi.t.example.com")
+    let name = artery.dnsauth.zone_wire("abcdefgh.mzxw6ytboi.t.example.com")
     let q = build_query(0x1234, name.view_of(), 1232)
     let full = q.view_of()
     let r = std.rand.seeded(99)
@@ -420,8 +495,7 @@ pub fn build_query_padded(id: u16, qname_wire: [u8], edns_size: u16, pad_block: 
 }
 
 test "padded query: alignment, passthrough, rdlen, and server compat" {
-    let name = std.bytes.Bytes.new()
-    push_name(mut name, "abcdefgh.mzxw6ytb.t.example.com")
+    let name = artery.dnsauth.zone_wire("abcdefgh.mzxw6ytb.t.example.com")
     // Alignment: total lands on the block boundary for several block sizes.
     for block in [8u64, 64, 100, 468] {
         let q = build_query_padded(0x1234, name.view_of(), 1232, block)
