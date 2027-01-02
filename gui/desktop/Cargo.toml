@@ -1,0 +1,18 @@
+[package]
+name = "artery-gui"
+version = "2.1.0"
+edition = "2021"
+description = "Easy desktop GUI for artery (and optional MasterDnsVPN sidecar): profiles, one-click connect, live status. Std-only, loopback-only."
+license = "MIT"
+
+# Deliberately dependency-free, like installer/windows: builds offline,
+# auditable in one sitting, no supply-chain surface for a tool that holds
+# tunnel keys. JSON and HTTP are implemented in src/ and unit-tested.
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
