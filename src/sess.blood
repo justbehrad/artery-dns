@@ -46,8 +46,11 @@ pub const STREAM_BYTE_LIMIT: u64 = 4_000_000_000
 /// with a fresh send epoch long before any wrap could occur.
 pub const SEQ_REHELLO_GUARD: u32 = 2139095040 // 0x7F000000
 
-/// One unacknowledged packet in flight. `data` is the plaintext datagram body
-/// (already encoded); retransmission re-encrypts it with the same seq/nonce.
+/// One unacknowledged packet in flight. `data` holds the raw stream bytes;
+/// `wire_data` / `wire_flags` are what was really sealed (after compression and
+/// padding). A retransmission reuses the packet's nonce, so it must seal the
+/// very same bytes: AES-GCM with one nonce for two different plaintexts reveals
+/// their XOR and lets an observer recover the authentication key.
 pub struct OutPacket {
     pub seq: u32
     pub kind: u8
@@ -55,6 +58,8 @@ pub struct OutPacket {
     pub offset: u32
     pub flags: u8
     pub data: Vec<u8>
+    pub wire_flags: u8
+    pub wire_data: Vec<u8>
     pub first_ns: u64
     pub last_ns: u64
     pub tries: u64
@@ -97,6 +102,9 @@ pub struct SendState {
     pub last_ack_base: u32
     pub same_acks: u64
     pub loss_events: u64
+    /// Traffic shaping applied when a DATA packet is built (never afterwards).
+    pub pad: bool
+    pub compress: bool
 }
 
 pub struct RecvState {
@@ -182,7 +190,16 @@ pub fn new_send_cfg(window: u64, initial_cwnd: u64, rto_min_ms: u64, rto_max_ms:
         last_ack_base: 0,
         same_acks: 0,
         loss_events: 0,
+        pad: false,
+        compress: false,
     }
+}
+
+/// Turns on power-of-two padding and/or compression for new DATA packets.
+pub fn with_shape(move ss: SendState, pad: bool, compress: bool) -> SendState {
+    ss.pad = pad
+    ss.compress = compress
+    ss
 }
 
 pub fn new_recv() -> RecvState {
@@ -315,6 +332,22 @@ pub fn pacing_gap_ns(srtt_ms: u64, cwnd: u64) -> u64 {
         }
     }
     clamped * 1_000_000
+}
+
+fn copy_packet(p: OutPacket) -> OutPacket {
+    OutPacket {
+        seq: p.seq,
+        kind: p.kind,
+        stream: p.stream,
+        offset: p.offset,
+        flags: p.flags,
+        data: copy_bytes(p.data.view_of()),
+        wire_flags: p.wire_flags,
+        wire_data: copy_bytes(p.wire_data.view_of()),
+        first_ns: p.first_ns,
+        last_ns: p.last_ns,
+        tries: p.tries,
+    }
 }
 
 fn copy_bytes(data: [u8]) -> Vec<u8> {
@@ -465,6 +498,8 @@ pub fn next_data_packet(mut ss: SendState, mut st: StreamSend, mtu: u64, now_ns:
                 offset: st.base_off,
                 flags: artery.wire.DATA_FLAG_EOF,
                 data: Vec.new(),
+                wire_flags: artery.wire.DATA_FLAG_EOF,
+                wire_data: Vec.new(),
                 first_ns: now_ns,
                 last_ns: now_ns,
                 tries: 1,
@@ -487,16 +522,21 @@ pub fn next_data_packet(mut ss: SendState, mut st: StreamSend, mtu: u64, now_ns:
         st.eof_sent = true
     }
     st.total_bytes = st.total_bytes + take
-    let flight_data = copy_bytes(data.view_of())
     let orig_off = st.base_off
     let this_seq = ss.next_seq
+    let flags = if eof { artery.wire.DATA_FLAG_EOF } else { 0 }
+    let raw = artery.wire.Datagram { kind: artery.wire.KIND_DATA, seq: this_seq, stream: st.id, offset: orig_off, flags: flags, payload: copy_bytes(data.view_of()) }
+    let packed = maybe_compress(move raw, ss.compress)
+    let shaped = if ss.pad { maybe_pad(move packed, mtu) } else { packed }
     let pkt = OutPacket {
         seq: this_seq,
         kind: artery.wire.KIND_DATA,
         stream: st.id,
         offset: orig_off,
-        flags: if eof { artery.wire.DATA_FLAG_EOF } else { 0 },
-        data: flight_data,
+        flags: flags,
+        data: data,
+        wire_flags: shaped.flags,
+        wire_data: copy_bytes(shaped.payload.view_of()),
         first_ns: now_ns,
         last_ns: now_ns,
         tries: 1,
@@ -504,7 +544,7 @@ pub fn next_data_packet(mut ss: SendState, mut st: StreamSend, mtu: u64, now_ns:
     st.base_off = st.base_off + take.to_u32()
     ss.next_seq = seq_inc(ss.next_seq)
     ss.in_flight.push(pkt)
-    .Some(artery.wire.Datagram { kind: artery.wire.KIND_DATA, seq: this_seq, stream: st.id, offset: orig_off, flags: if eof { artery.wire.DATA_FLAG_EOF } else { 0 }, payload: data })
+    .Some(shaped)
 }
 
 /// Queues a PING (keepalive / MTU probe) with an echo payload. DATA-band:
@@ -520,7 +560,9 @@ pub fn make_ping(mut ss: SendState, move echo: Vec<u8>, now_ns: u64) -> artery.w
         stream: 0,
         offset: echo.len().to_u32(),
         flags: 0,
-        data: flight_data,
+        data: copy_bytes(flight_data.view_of()),
+        wire_flags: 0,
+        wire_data: flight_data,
         first_ns: now_ns,
         last_ns: now_ns,
         tries: 1,
@@ -834,17 +876,7 @@ pub fn dup_ack_retransmit(mut ss: SendState, ack_base: u32, now_ns: u64) -> Opti
             let mut_p = p
             mut_p.tries = mut_p.tries + 1
             mut_p.last_ns = now_ns
-            let ret = OutPacket {
-                seq: mut_p.seq,
-                kind: mut_p.kind,
-                stream: mut_p.stream,
-                offset: mut_p.offset,
-                flags: mut_p.flags,
-                data: copy_bytes(mut_p.data.view_of()),
-                first_ns: mut_p.first_ns,
-                last_ns: mut_p.last_ns,
-                tries: mut_p.tries,
-            }
+            let ret = copy_packet(mut_p)
             ss.in_flight.push(mut_p)
             .Some(ret)
         },
@@ -895,17 +927,7 @@ pub fn timed_out(mut ss: SendState, now_ns: u64) -> Vec<OutPacket> {
                 let mut_p = p
                 mut_p.tries = mut_p.tries + 1
                 mut_p.last_ns = now_ns
-                let ret = OutPacket {
-                    seq: mut_p.seq,
-                    kind: mut_p.kind,
-                    stream: mut_p.stream,
-                    offset: mut_p.offset,
-                    flags: mut_p.flags,
-                    data: copy_bytes(mut_p.data.view_of()),
-                    first_ns: mut_p.first_ns,
-                    last_ns: mut_p.last_ns,
-                    tries: mut_p.tries,
-                }
+                let ret = copy_packet(mut_p)
                 ss.in_flight.push(mut_p)
                 due.push(ret)
             }
@@ -932,17 +954,7 @@ pub fn requeue_inflight_data(mut ss: SendState, mut streams: Map<u16, StreamSend
         let v = ss.in_flight.get_view(i)
         if v is .Some(pv) {
             if pv.kind == artery.wire.KIND_DATA {
-                let p = OutPacket {
-                    seq: pv.seq,
-                    kind: pv.kind,
-                    stream: pv.stream,
-                    offset: pv.offset,
-                    flags: pv.flags,
-                    data: copy_bytes(pv.data.view_of()),
-                    first_ns: pv.first_ns,
-                    last_ns: pv.last_ns,
-                    tries: pv.tries,
-                }
+                let p = copy_packet(pv)
                 let sid_p = p.stream
                 let g = mut_groups.remove(sid_p) ?? Vec.new()
                 let mut_g = g
@@ -1030,12 +1042,41 @@ fn find_seq_index(ss: SendState, want: u32) -> Option<u64> {
     .None
 }
 
-/// Encodes an in-flight packet for (re)transmission: the datagram body to encrypt.
+/// The datagram to seal when an in-flight packet is sent again: byte for byte
+/// what was sealed under this sequence number the first time.
 pub fn encode_packet(p: OutPacket) -> artery.wire.Datagram {
-    artery.wire.Datagram { kind: p.kind, seq: p.seq, stream: p.stream, offset: p.offset, flags: p.flags, payload: copy_bytes(p.data.view_of()) }
+    artery.wire.Datagram { kind: p.kind, seq: p.seq, stream: p.stream, offset: p.offset, flags: p.wire_flags, payload: copy_bytes(p.wire_data.view_of()) }
 }
 
 // ---- tests ----
+
+test "a retransmission seals exactly the bytes of the first transmission" {
+    // Padding and compression used to be applied to the first transmission
+    // only. The retransmission then sealed DIFFERENT bytes under the SAME
+    // nonce, which breaks AES-GCM. Cover every shaping combination.
+    for shape in [(false, false), (true, false), (false, true), (true, true)] {
+        let ss = with_shape(new_send(8), shape.0, shape.1)
+        let st = StreamSend { id: 9, buf: Vec.filled<u8>(300, 65u8), base_off: 0, acked_to: 0, eof_pending: true, eof_sent: false, total_bytes: 0 }
+        loop {
+            let first = match next_data_packet(mut ss, mut st, 100, 0) {
+                .Some(d) => d,
+                .None => break (),
+            }
+            let again = timed_out(mut ss, 3_600_000_000_000)
+            let sent = artery.wire.encode(first)
+            let mut_seen: u64 = 0
+            for p in again.view_of() {
+                if p.seq == first.seq {
+                    mut_seen = mut_seen + 1
+                    assert artery.wire.encode(encode_packet(p)).view_of() == sent.view_of()
+                }
+            }
+            assert mut_seen == 1
+            ss.in_flight = Vec.new()
+        }
+        assert st.eof_sent
+    }
+}
 
 test "packetize respects mtu and window" {
     let ss = new_send(2)
@@ -1178,7 +1219,7 @@ test "downlink loss: exactly one retransmission, stream completes" {
     assert r2 is .None // second duplicate ACK
     let r3 = dup_ack_retransmit(mut ss, 7, 300)
     assert r3 is .Some // third -> retransmit seq 7 exactly once
-    let r3v = r3 ?? OutPacket { seq: 0, kind: 0, stream: 0, offset: 0, flags: 0, data: Vec.new(), first_ns: 0, last_ns: 0, tries: 0 }
+    let r3v = r3 ?? OutPacket { seq: 0, kind: 0, stream: 0, offset: 0, flags: 0, data: Vec.new(), wire_flags: 0, wire_data: Vec.new(), first_ns: 0, last_ns: 0, tries: 0 }
     assert r3v.seq == 7u32
     let r4 = dup_ack_retransmit(mut ss, 7, 400)
     assert r4 is .None // counter reset, no second retransmission
@@ -1253,10 +1294,10 @@ test "eof zero-payload packet after drain, both directions" {
 test "sack serial arithmetic across the u32 wrap" {
     let ss = new_send(8)
     // Hand-build in-flight packets near the wrap point.
-    let p1 = OutPacket { seq: 4294967294, kind: artery.wire.KIND_DATA, stream: 1, offset: 0, flags: 0, data: Vec.filled<u8>(1, 1u8), first_ns: 0, last_ns: 0, tries: 1 }
-    let p2 = OutPacket { seq: 4294967295, kind: artery.wire.KIND_DATA, stream: 1, offset: 0, flags: 0, data: Vec.filled<u8>(1, 1u8), first_ns: 0, last_ns: 0, tries: 1 }
-    let p3 = OutPacket { seq: 0, kind: artery.wire.KIND_DATA, stream: 1, offset: 0, flags: 0, data: Vec.filled<u8>(1, 1u8), first_ns: 0, last_ns: 0, tries: 1 }
-    let p4 = OutPacket { seq: 1, kind: artery.wire.KIND_DATA, stream: 1, offset: 0, flags: 0, data: Vec.filled<u8>(1, 1u8), first_ns: 0, last_ns: 0, tries: 1 }
+    let p1 = OutPacket { seq: 4294967294, kind: artery.wire.KIND_DATA, stream: 1, offset: 0, flags: 0, data: Vec.filled<u8>(1, 1u8), wire_flags: 0, wire_data: Vec.filled<u8>(1, 1u8), first_ns: 0, last_ns: 0, tries: 1 }
+    let p2 = OutPacket { seq: 4294967295, kind: artery.wire.KIND_DATA, stream: 1, offset: 0, flags: 0, data: Vec.filled<u8>(1, 1u8), wire_flags: 0, wire_data: Vec.filled<u8>(1, 1u8), first_ns: 0, last_ns: 0, tries: 1 }
+    let p3 = OutPacket { seq: 0, kind: artery.wire.KIND_DATA, stream: 1, offset: 0, flags: 0, data: Vec.filled<u8>(1, 1u8), wire_flags: 0, wire_data: Vec.filled<u8>(1, 1u8), first_ns: 0, last_ns: 0, tries: 1 }
+    let p4 = OutPacket { seq: 1, kind: artery.wire.KIND_DATA, stream: 1, offset: 0, flags: 0, data: Vec.filled<u8>(1, 1u8), wire_flags: 0, wire_data: Vec.filled<u8>(1, 1u8), first_ns: 0, last_ns: 0, tries: 1 }
     ss.in_flight.push(p1)
     ss.in_flight.push(p2)
     ss.in_flight.push(p3)

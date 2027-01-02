@@ -432,10 +432,8 @@ pub fn pump(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, st
                 }
                 let made = artery.sess.next_data_packet(mut cl.send, mut mut_st, cl.mtu, now)
                 if made is .Some(d) {
-                    let packed = artery.sess.maybe_compress(move d, cl.cfg.compress)
-                    let padded = if cl.cfg.pad_pow2 { artery.sess.maybe_pad(move packed, cl.mtu) } else { packed }
                     cl.next_send_ns = now + artery.sess.pacing_gap_ns(cl.send.srtt_ms, artery.sess.cwnd_of(cl.send))
-                    transmit(mut cl, padded)
+                    transmit(mut cl, d)
                 } else {
                     break ()
                 }
@@ -1098,7 +1096,7 @@ fn start_client(
         cid_label: artery.b32.encode(cid),
         mtu: mtu,
         down_hint: cl_down_hint(cfg),
-        send: artery.sess.new_send_cfg(cfg.window, cfg.initial_window, cfg.rto_min_ms, cfg.rto_max_ms),
+        send: artery.sess.with_shape(artery.sess.new_send_cfg(cfg.window, cfg.initial_window, cfg.rto_min_ms, cfg.rto_max_ms), cfg.pad_pow2, cfg.compress),
         recv: artery.sess.new_recv(),
         streams: Map.new(),
         ids: artery.sess.new_ids(),

@@ -246,6 +246,11 @@ fn die_poller(msg: str) -> std.sys.Poller needs { std.sys.Stdio, std.os.Libc } {
     never
 }
 
+/// A fresh downlink send window with the configured limits and shaping.
+fn new_downlink(cfg: artery.config.ServerConfig) -> artery.sess.SendState {
+    artery.sess.with_shape(artery.sess.new_send_cfg(cfg.window, cfg.initial_window, cfg.rto_min_ms, cfg.rto_max_ms), cfg.pad_pow2, cfg.compress)
+}
+
 fn stub_keys() -> artery.cryptoutil.SessionKeys {
     artery.cryptoutil.derive_keys([0u8; 32], [0u8; 5]) catch { _ => stub_keys() }
 }
@@ -1505,7 +1510,7 @@ fn session_turn(mut sv: Server, label: str, cid: [u8; 5], move keys: artery.cryp
                 label: label.clone(),
                 keys: keys,
                 recv: artery.sess.new_recv(),
-                send: artery.sess.new_send_cfg(sv.cfg.window, sv.cfg.initial_window, sv.cfg.rto_min_ms, sv.cfg.rto_max_ms),
+                send: new_downlink(sv.cfg),
                 streams: Map.new(),
                 pending: Map.new(),
                 start_ms: now_ms,
@@ -1614,7 +1619,7 @@ fn ensure_session(mut sv: Server, label: str, move keys: artery.cryptoutil.Sessi
                 label: label.clone(),
                 keys: keys,
                 recv: artery.sess.new_recv_after(hello_seq),
-                send: artery.sess.new_send_cfg(sv.cfg.window, sv.cfg.initial_window, sv.cfg.rto_min_ms, sv.cfg.rto_max_ms),
+                send: new_downlink(sv.cfg),
                 streams: Map.new(),
                 pending: Map.new(),
                 start_ms: start_ms,
@@ -2568,12 +2573,10 @@ fn reply_with_downlink(mut sv: Server, label: str, cid: [u8; 5], move via: Reply
     }
     match chosen {
         .Some(d) => {
-            let packed = artery.sess.maybe_compress(move d, sv.cfg.compress)
-            let dg = if sv.cfg.pad_pow2 { artery.sess.maybe_pad(move packed, budget) } else { packed }
             maybe_unblock_upstream(mut sv, mut mut_sess, mut_chosen_sid)
             let sk = mut_sess.keys
             sess_put(mut sv, mut_sess)
-            send_downlink(mut sv, mut via, cid, sk, dg)
+            send_downlink(mut sv, mut via, cid, sk, d)
             return via
         },
         .None => (),
