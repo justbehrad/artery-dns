@@ -120,9 +120,23 @@ pub fn domain_suffix_match(host: str, suffix: str) -> bool {
         return true
     }
     if h.len() > s.len() + 1 {
-        let tail = h[h.len() - s.len()..h.len()].clone()
-        let dot = h[h.len() - s.len() - 1..h.len() - s.len()].clone()
-        return tail == s && dot == "."
+        // Byte-wise compare (audit N-13): slicing at h.len()-s.len() traps
+        // utf8_boundary when a multibyte char straddles that offset, and the
+        // host is attacker-controlled via CONNECT. Never slice here.
+        let start = h.len() - s.len()
+        if h.byte(start - 1) != 46u8 {
+            return false
+        }
+        loop (i: u64 = 0) {
+            if i >= s.len() {
+                break ()
+            }
+            if h.byte(start + i) != s.byte(i) {
+                return false
+            }
+            continue(i + 1)
+        }
+        return true
     }
     false
 }
@@ -471,6 +485,10 @@ test "suffix match on label boundaries" {
     assert !domain_suffix_match("example.com", "")
     assert !domain_suffix_match("", "example.com")
     assert domain_suffix_match("com", "com")
+    // Audit N-13 regression: multibyte char straddling the old slice offset
+    // must be a plain false, never a utf8_boundary trap.
+    assert !domain_suffix_match("x\u{FFFD}x.com", "x.com")
+    assert domain_suffix_match("\u{1F600}.example.com", "example.com")
 }
 
 test "decide matrix" {

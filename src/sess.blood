@@ -746,7 +746,9 @@ pub fn on_ack(mut ss: SendState, ack_base: u32, mask: u64, now_ns: u64) {
                 let tries = pv.tries
                 let first = pv.first_ns
                 if pseq == sample_seq && tries == 1 {
-                    let sample_ms = (now_ns - first) / 1_000_000
+                    // Saturating (audit N-16): a backwards wall-clock step
+                    // must not trap the client on this subtraction.
+                    let sample_ms = ns_since(now_ns, first) / 1_000_000
                     update_rtt(mut ss, sample_ms)
                     break true
                 }

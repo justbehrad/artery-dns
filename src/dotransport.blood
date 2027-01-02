@@ -361,6 +361,13 @@ pub fn parse_doh_response_head(buf: [u8]) -> Option<(u64, u64, bool)> {
         }
         if mut_end > val_at {
             let n = std.num.parse_u64(lower[val_at..mut_end].trim()) catch { std.Malformed { .. } => 0, std.Overflow {} => 0 }
+            // Audit N-23a: a DNS message can never exceed 65535 bytes. A
+            // larger Content-Length (up to u64 MAX) would overflow
+            // head_len + body_len in reply_state and trap the client, so
+            // the whole exchange fails here instead.
+            if n > 65535 {
+                return .None
+            }
             if n > 0 {
                 have_len = true
                 body_len = n
@@ -1145,6 +1152,14 @@ test "doh head parsing" {
     let mut_junk = std.bytes.Bytes.new()
     mut_junk.push_str("not http at all\r\n\r\n")
     assert parse_doh_response_head(mut_junk.view_of()) is .None
+    // Audit N-23a regression: an absurd Content-Length fails the exchange
+    // instead of overflowing head_len + body_len downstream.
+    let mut_huge = std.bytes.Bytes.new()
+    mut_huge.push_str("HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n")
+    assert parse_doh_response_head(mut_huge.view_of()) is .None
+    let mut_big = std.bytes.Bytes.new()
+    mut_big.push_str("HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n")
+    assert parse_doh_response_head(mut_big.view_of()) is .None
     // Body extraction after the head: a real DNS message, not HTTP bytes.
     let body = v[39..v.len()]
     let dns = extract_dns_message(body) ?? Vec.new()

@@ -73,12 +73,24 @@ pub fn header_value(buf: [u8], name: str) -> Option<str> {
     let want = name.clone()
     for line in text.split("\r\n") {
         if line.len() > want.len() + 1 {
-            let head = line[0..want.len()]
-            if std.text.eq_ignore_ascii_case(head, want) {
-                let colon = line[name.len()..name.len() + 1].clone()
-                if colon == ":" {
-                    return .Some(line[name.len() + 1..line.len()].trim().clone())
+            // Byte-wise name compare (audit N-11): slicing line[0..want.len()]
+            // traps utf8_boundary when a multibyte char straddles the offset,
+            // and this runs pre-auth on attacker-supplied bytes. The value
+            // slice below starts right after an ASCII ':', a safe boundary.
+            let name_matches = for i in 0..want.len() {
+                let a = line.byte(i)
+                let b = want.byte(i)
+                let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+                let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+                if la != lb {
+                    break false
                 }
+                true
+            } else {
+                true
+            }
+            if name_matches && line.byte(want.len()) == 58u8 {
+                return .Some(line[want.len() + 1..line.len()].trim().clone())
             }
         }
     }
@@ -95,8 +107,23 @@ pub fn proxy_auth_ok(buf: [u8], user: str, pass: str) -> bool {
         .Some(v) => v,
         .None => return false,
     }
-    let prefix = v[0..if v.len() >= 6 { 6 } else { v.len() }].clone()
-    if !std.text.eq_ignore_ascii_case(prefix, "basic ") {
+    // Byte-wise "basic " check (audit N-11): v[0..6] traps when byte 6 lands
+    // inside a multibyte char in the attacker-supplied value.
+    if v.len() < 6 {
+        return false
+    }
+    let want_prefix = "basic "
+    let prefix_matches = for i in 0..6 {
+        let a = v.byte(i)
+        let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        if la != want_prefix.byte(i) {
+            break false
+        }
+        true
+    } else {
+        true
+    }
+    if !prefix_matches {
         return false
     }
     let b64 = v[6..v.len()].trim().clone()
@@ -158,9 +185,20 @@ pub fn forward_rewrite(method: str, url: str, rest_of_head: str) -> Option<(Http
         if line.len() == 0 {
             continue ()
         }
-        let take = if line.len() < 6 { line.len() } else { 6 }
-        let head6 = line[0..take].clone()
-        if std.text.eq_ignore_ascii_case(head6, "proxy-") {
+        // Byte-wise "proxy-" check: line[0..6] traps on a multibyte char
+        // straddling byte 6 (same family as audit N-11).
+        let proxy_prefix = "proxy-"
+        let is_proxy_header = line.len() >= 6 && for i in 0..6 {
+            let a = line.byte(i)
+            let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+            if la != proxy_prefix.byte(i) {
+                break false
+            }
+            true
+        } else {
+            true
+        }
+        if is_proxy_header {
             continue ()
         }
         mut_head.push(line)
@@ -214,6 +252,12 @@ pub fn parse_request(buf: [u8]) -> Option<HttpReq> {
 
 /// Parses "host:port", "[v6]:port", "v6" (default port applied when absent).
 pub fn parse_host_port_pair(s: str) -> Option<HttpTarget> {
+    // Audit N-19: a domain target is length-prefixed with ONE byte on the
+    // wire, so a host over 255 bytes would wrap the length and desync the
+    // stream. 261 = 255 host + "[...]:65535" framing slack.
+    if s.len() == 0 || s.len() > 261 {
+        return .None
+    }
     if s.starts_with("[") {
         let close = s.find("]") catch { std.NotFound {} => return .None }
         let host = s[1..close].clone()
@@ -244,7 +288,13 @@ pub fn parse_host_port_pair(s: str) -> Option<HttpTarget> {
         if port == 0 || port > 65535 {
             return .None
         }
+        if parts[0].len() == 0 || parts[0].len() > 255 {
+            return .None
+        }
         return .Some(HttpTarget { host: parts[0].clone(), port: port.to_u16() })
+    }
+    if s.len() > 255 {
+        return .None
     }
     .Some(HttpTarget { host: s.clone(), port: 443 })
 }
@@ -373,6 +423,23 @@ test "host port pair variants" {
     }
     let bare = parse_host_port_pair("example.com")
     assert bare is .Some
+    // Audit N-19 regression: >255-byte hosts are refused, never wrapped.
+    let mut_long = ""
+    loop (i: u64 = 0) {
+        if i >= 256 {
+            break ()
+        }
+        mut_long.push("a")
+        continue(i + 1)
+    }
+    assert parse_host_port_pair(mut_long) is .None
+    assert parse_host_port_pair("${mut_long}:443") is .None
+    // Audit N-11 regression: multibyte bytes straddling the old slice
+    // offsets are a plain miss/false, never a utf8_boundary trap.
+    let evil = "CONNECT a.com:443 HTTP/1.1\r\nProxy-Authorization: \u{FFFD}\u{FFFD}\u{FFFD}Basic dTpw\r\n\r\n"
+    assert !proxy_auth_ok(std.bytes.of_str(evil).view_of(), "u", "p")
+    let evil2 = "CONNECT a.com:443 HTTP/1.1\r\n\u{1F600}\u{1F600}\u{1F600}\u{1F600}: x\r\n\r\n"
+    assert header_value(std.bytes.of_str(evil2).view_of(), "proxy-authorization") is .None
 }
 
 test "reply shapes" {
