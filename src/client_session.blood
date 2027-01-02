@@ -76,15 +76,11 @@ fn ask(mut cl: Client, idx: u64, name: [u8], purpose: artery.queries.Purpose) ->
     artery.queries.ask(mut cl.ledger, id, idx, purpose, now)
     artery.balancer.on_send(mut cl.bal, idx)
     cl.stats.queries_sent = cl.stats.queries_sent + 1
-    let tls_on = match cl.tls_slots.get_view(idx) {
-        .Some(slot) => slot.active,
-        .None => false,
-    }
     let tcp_on = match cl.transports.get_view(idx) {
         .Some(t) => t.prefer_tcp,
         .None => false,
     }
-    if tls_on {
+    if is_tls(cl, idx) {
         artery.dotransport.tls_send(mut cl, idx, q.view_of())
     } else if tcp_on {
         tcp_send(mut cl, idx, q.view_of())
@@ -98,6 +94,14 @@ fn ask(mut cl: Client, idx: u64, name: [u8], purpose: artery.queries.Purpose) ->
         }
     }
     id
+}
+
+/// Whether resolver `idx` is reached over TLS (and then over nothing else).
+fn is_tls(cl: Client, idx: u64) -> bool {
+    match cl.tls_slots.get_view(idx) {
+        .Some(slot) => slot.active,
+        .None => false,
+    }
 }
 
 /// Sends a session datagram to each of `targets`; `repeat` counts how often it
@@ -371,8 +375,9 @@ fn struck_out(mut cl: Client, idx: u64, why: str, now: u64) needs { std.sys.Stdi
 /// The answer was too big for this resolver's UDP path. TCP has no such limit;
 /// if TCP does not work there, smaller answers will.
 fn on_truncated(mut cl: Client, idx: u64, now: u64) needs { std.sys.Stdio } {
+    let plain = !is_tls(cl, idx)
     let cells = cl.transports.slice_mut(idx, idx + 1)
-    if !cells[0].prefer_tcp && cells[0].tcp_fails == 0 {
+    if plain && !cells[0].prefer_tcp && cells[0].tcp_fails == 0 {
         cells[0].prefer_tcp = true
         artery.log.info("resolver ${cl.bal.resolvers.view_of()[idx].addr} truncates answers; using TCP")
         return ()
@@ -507,9 +512,11 @@ fn expire_queries(mut cl: Client, now: u64) needs { std.sys.Stdio } {
         // Silence, as opposed to one lost packet among answered ones.
         let silent = cl.bal.resolvers.view_of()[o.resolver].last_reply_ns < o.sent_ns
         let out = artery.balancer.on_lost(mut cl.bal, o.resolver, o.sent_ns, now)
-        if silent {
+        if silent && !is_tls(cl, o.resolver) {
             let cells = cl.transports.slice_mut(o.resolver, o.resolver + 1)
-            if !cells[0].prefer_tcp && artery.dnstransport.note_udp_timeout(mut cells[0]) {
+            if cells[0].prefer_tcp {
+                tcp_failed(mut cl, o.resolver)
+            } else if artery.dnstransport.note_udp_timeout(mut cells[0]) {
                 artery.log.info("resolver ${cl.bal.resolvers.view_of()[o.resolver].addr}: no answer over UDP, trying TCP")
             }
         }

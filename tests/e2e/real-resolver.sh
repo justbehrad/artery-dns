@@ -9,7 +9,7 @@
 # answers, TCP. No root and no network needed; everything runs on loopback.
 #
 # Usage:    tests/e2e/real-resolver.sh [PATH_TO_ARTERY_BINARY]
-# Requires: python3, curl, dig, and unbound and/or named
+# Requires: python3, curl, dig, openssl, and unbound and/or named
 #           (Debian/Ubuntu: apt install unbound bind9 bind9-dnsutils)
 set -euo pipefail
 
@@ -42,10 +42,33 @@ bg() { # LOGNAME CMD...
   PIDS+=("$!")
 }
 
+
+# The checksum of what origin.py sends for /r/N.
+want() { python3 -c "import hashlib,random,sys; print(hashlib.sha256(random.Random($1).randbytes($1)).hexdigest())"; }
+
+# One client with these resolvers: a page, then 60 kB, byte for byte.
+try_resolvers() { # MODE RESOLVER...
+  local mode="$1" got pid; shift
+  python3 - "$W" "$mode" "$@" <<'PY'
+import json, sys
+w, mode = sys.argv[1:3]
+c = json.load(open(f"{w}/client.json"))
+c.update(socks_listen="127.0.0.1:11095", http_listen="", mode=mode, resolvers=sys.argv[3:])
+json.dump(c, open(f"{w}/try.json", "w"), indent=1)
+PY
+  "$ARTERY" client --config "$W/try.json" >"$W/try.log" 2>&1 &
+  pid=$!; PIDS+=("$pid")
+  got=$(curl -fsS --retry 20 --retry-connrefused --retry-delay 0 --retry-max-time 5 --max-time 20 --socks5-hostname 127.0.0.1:11095 http://127.0.0.1:18080/) || fail "$mode, $*: no answer"
+  [[ "$got" == "hello from origin" ]] || fail "$mode, $*: $got"
+  got=$(curl -fsS --max-time 40 --socks5-hostname 127.0.0.1:11095 http://127.0.0.1:18080/r/60000 | sha256sum | cut -d' ' -f1)
+  [[ "$got" == "$(want 60000)" ]] || fail "$mode, $*: 60 kB damaged or incomplete"
+  kill "$pid"; wait "$pid" 2>/dev/null || true
+}
+
 step "preflight"
 [[ -x "$ARTERY" ]] || fail "no binary at $ARTERY (build with: blood build -o artery)"
 "$ARTERY" version
-for c in python3 curl dig; do command -v "$c" >/dev/null || fail "$c required"; done
+for c in python3 curl dig openssl; do command -v "$c" >/dev/null || fail "$c required"; done
 PATH="$PATH:/usr/sbin:/usr/local/sbin"
 RESOLVERS=()
 
@@ -174,7 +197,6 @@ GOT=$(curl -fsS --max-time 30 "${SOCKS[@]}" http://127.0.0.1:18080/) || fail "no
 ok "HTTP over SOCKS5 through a real resolver"
 
 step "transfers in both directions, byte for byte"
-want() { python3 -c "import hashlib,random,sys; print(hashlib.sha256(random.Random($1).randbytes($1)).hexdigest())"; }
 GOT=$(curl -fsS --max-time 60 "${SOCKS[@]}" http://127.0.0.1:18080/r/300000 | sha256sum | cut -d' ' -f1)
 [[ "$GOT" == "$(want 300000)" ]] || fail "300 kB download damaged or incomplete"
 ok "300 kB download intact"
@@ -199,6 +221,27 @@ for i in 1 2 3; do
   done
 done
 ok "two clients share the server without disturbing each other"
+
+step "a good resolver among useless ones"
+bg liar python3 tests/e2e/liar.py 127.0.0.1 15311:txt 15312:nx 15313:refused 15314:silent
+for mode in failover roundrobin mirror aggregate; do
+  try_resolvers "$mode" 127.0.0.1:15311 127.0.0.1:15312 127.0.0.1:15313 127.0.0.1:15314 "${RESOLVERS[0]}"
+done
+ok "forged answers, NXDOMAIN, REFUSED and silence do not stop the tunnel, in any mode"
+
+step "resolvers over TCP, TLS and HTTPS"
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout "$W/ca.key" -out "$W/ca.pem" -subj "/CN=artery e2e CA" 2>/dev/null
+openssl req -newkey rsa:2048 -nodes -keyout "$W/tls.key" -out "$W/tls.csr" -subj "/CN=localhost" 2>/dev/null
+printf 'subjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=CA:FALSE\n' >"$W/tls.ext"
+openssl x509 -req -in "$W/tls.csr" -CA "$W/ca.pem" -CAkey "$W/ca.key" -CAcreateserial -days 2 -extfile "$W/tls.ext" -out "$W/tls.pem" 2>/dev/null
+bg tls python3 tests/e2e/tls-front.py 127.0.0.1 15853 15443 127.0.0.1 "${RESOLVERS[0]##*:}" "$W/tls.pem" "$W/tls.key"
+sleep 1
+try_resolvers failover "tcp://${RESOLVERS[0]}"
+SSL_CERT_FILE="$W/ca.pem" try_resolvers failover "tls://127.0.0.1:15853"
+SSL_CERT_FILE="$W/ca.pem" try_resolvers failover "https://localhost:15443/dns-query"
+[[ $(grep -c dot "$W/tls.log") -le 4 ]] || fail "DoT opens a connection per query"
+[[ $(grep -c doh "$W/tls.log") -le 20 ]] || fail "DoH opens a connection per query"
+ok "tcp://, tls:// and https:// resolvers, with connections reused"
 
 step "plain HTTP through the HTTP proxy"
 GOT=$(curl -fsS --max-time 15 -x http://127.0.0.1:11081 http://127.0.0.1:18080/host) || fail "HTTP proxy"

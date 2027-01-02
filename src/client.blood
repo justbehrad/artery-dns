@@ -190,7 +190,7 @@ fn load_resolvers(entries: Vec<str>) -> Resolvers needs { std.sys.Dns, std.sys.S
             }
             out.addrs.push(std.sys.SocketAddr.from_ip(ip, ep.port))
             out.transports.push(artery.dnstransport.new_transport(false))
-            out.tls.push(artery.dotransport.TlsSlot { active: true, ep: ep })
+            out.tls.push(artery.dotransport.slot_for(move ep))
         } else {
             let p = match artery.dnstransport.parse_resolver(r, 53) {
                 .Some(v) => v,

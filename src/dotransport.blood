@@ -49,13 +49,16 @@ pub const TLS_IDLE_NS: u64 = 25_000_000_000
 
 /// Connections per resolver. DoT opens another one only when every one it has
 /// carries DOT_SHARE queries.
-pub const DOH_CONNS: u64 = 8
+pub const DOH_CONNS: u64 = 16
 pub const DOT_CONNS: u64 = 2
 pub const DOT_SHARE: u64 = 24
 
 /// A query that could not get a connection in this time is dropped.
 pub const QUEUE_NS: u64 = 2_000_000_000
 pub const QUEUE_MAX: u64 = 128
+
+/// The same TLS problem is reported this often.
+pub const TROUBLE_NS: u64 = 300_000_000_000
 
 /// A reply buffer that grows past this without a complete answer is garbage.
 pub const INBOX_LIMIT: u64 = 262144
@@ -219,14 +222,20 @@ pub fn load_trust() -> Option<tls.TrustStore> needs { std.sys.Fs, std.sys.Env, s
 }
 
 /// What the client keeps per resolver, aligned by index with its addresses.
-/// `active` = the entry was https:// or tls://.
+/// `active` = the entry was https:// or tls://. `trouble_ns` is when a TLS
+/// problem with it was last reported.
 pub struct TlsSlot {
     pub active: bool
     pub ep: DohEndpoint
+    pub trouble_ns: u64
+}
+
+pub fn slot_for(move ep: DohEndpoint) -> TlsSlot {
+    TlsSlot { active: true, ep: ep, trouble_ns: 0 }
 }
 
 pub fn no_slot() -> TlsSlot {
-    TlsSlot { active: false, ep: DohEndpoint { host: "", port: 0, path: "", dot: true } }
+    TlsSlot { active: false, trouble_ns: 0, ep: DohEndpoint { host: "", port: 0, path: "", dot: true } }
 }
 
 /// A connection's life. The descriptor is owned by exactly one variant.
@@ -533,7 +542,7 @@ fn close_conn(move c: TlsDnsConn) needs { std.sys.Net, tls.Tls } {
 /// Takes a connection as far as it goes without waiting: the handshake, then
 /// writing what is queued, then reading what has arrived. False when it is over
 /// (what was read before the end is still in the inbox).
-fn advance(mut cl: artery.client.Client, move c: TlsDnsConn) -> (TlsDnsConn, bool) needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+fn advance(mut cl: artery.client.Client, move c: TlsDnsConn) -> (TlsDnsConn, bool) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, tls.Tls } {
     let now_ms = artery.client.now_ns() / 1_000_000
     let TlsDnsConn { idx, raw, dot, state, outbox, inbox, waiting, born_ns, used_ns } = c
     let mut_over = false
@@ -556,11 +565,15 @@ fn advance(mut cl: artery.client.Client, move c: TlsDnsConn) -> (TlsDnsConn, boo
                 }
             },
             .Handshaking { hs } => {
-                let driven: Option<tls.io.Drive> = try { Option.Some(tls.io.Handshake.drive(move hs, now_ms)?) } catch { _ => Option.None }
-                match driven {
-                    .Some(.Open { stream }) => continue(TlsState.Open { stream: stream }),
-                    .Some(.Waiting { hs: again }) => break TlsState.Handshaking { hs: again },
-                    .None => break TlsState.Dead,
+                // Time limits are `overdue`'s job; `advance` keeps the reason.
+                let driven: Result<tls.io.Drive, tls.Error> = try tls.io.Handshake.advance(move hs)
+                match move driven {
+                    .Ok(.Open { stream }) => continue(TlsState.Open { stream: stream }),
+                    .Ok(.Waiting { hs: again }) => break TlsState.Handshaking { hs: again },
+                    .Err(why) => {
+                        report(mut cl, idx, why)
+                        break TlsState.Dead
+                    },
                 }
             },
             .Open { stream } => {
@@ -597,6 +610,27 @@ fn advance(mut cl: artery.client.Client, move c: TlsDnsConn) -> (TlsDnsConn, boo
     }
     let alive = !mut_over && !(end is .Dead)
     (TlsDnsConn { idx: idx, raw: raw, dot: dot, state: end, outbox: outbox, inbox: inbox, waiting: waiting, born_ns: born_ns, used_ns: used_ns }, alive)
+}
+
+/// Says why TLS with a resolver fails, but not for every connection. A dropped
+/// connection is nothing special on the networks this is for; a certificate that
+/// does not fit means a wrong name in the config, a missing root certificate, or
+/// somebody in the middle.
+fn report(mut cl: artery.client.Client, idx: u64, why: tls.Error) needs { std.sys.Clock, std.sys.Stdio } {
+    let text = match why {
+        .Cert { fault: f, .. } => "its certificate is not accepted (${f}); wrong name, missing root certificates, a wrong clock, or somebody in the middle",
+        .Alert { code: c, .. } => "it refused the TLS handshake (alert ${c})",
+        .Protocol { rule: r, .. } => "it does not speak TLS 1.3 as it should (${r})",
+        .Truncated { .. } => return (),
+        .Io { .. } => return (),
+        .Disabled => "TLS is not available",
+    }
+    let now = artery.client.now_ns()
+    let cells = cl.tls_slots.slice_mut(idx, idx + 1)
+    if cells[0].trouble_ns == 0 || now >= cells[0].trouble_ns + TROUBLE_NS {
+        cells[0].trouble_ns = now
+        artery.log.warn("resolver ${cl.bal.resolvers.view_of()[idx].addr}: ${text}")
+    }
 }
 
 /// Starts the TLS handshake on a connected socket.
