@@ -1,0 +1,94 @@
+namespace pulse
+
+fn item_y(i: u64) -> i32 { 224 + i.to_i32() * 86 }
+
+fn caption(tab: u64) -> str {
+    match tab {
+        1 => "Select a primary DNS resolver. Latency values are simulated.",
+        2 => "Choose which destinations use the tunnel. The first matching rule wins.",
+        3 => "Recent preview events, newest first. Times are relative to each session.",
+        _ => "Choose how this preview uses multiple resolvers. Changes last until you close the window.",
+    }
+}
+
+fn option(c: Canvas, x: i32, y: i32, selected: bool) needs { Win } {
+    dot(c, x, y, 11, if selected { RED } else { 0xff51515a })
+    dot(c, x, y, 9, PANEL)
+    if selected { dot(c, x, y, 6, RED) }
+}
+
+fn resolver_row(c: Canvas, s: State, i: u64, y: i32) needs { Win } {
+    let n = resolver(i)
+    let selected = i == s.selected
+    icon(c, 79, y+25, "", if selected { RED } else { MUTED }, 23)
+    label(c, 123, y+22, n.name, 19, WHITE, 1)
+    label(c, 399, y+26, n.addr, 18, LIGHT, 2)
+    label(c, 655, y+23, n.protocol, 17, LIGHT)
+    bars(c, 811, y+43, if selected { RED } else { LIGHT })
+    label(c, 846, y+23, "${n.latency} ms", 17, WHITE)
+    option(c, 982, y+35, selected)
+}
+
+fn rule_row(c: Canvas, s: State, i: u64, y: i32) needs { Win } {
+    let target = match i { 0 => "192.168.0.0/16", 1 => "localhost", 2 => "example.org", _ => "All other traffic" }
+    let kind = match i { 0 => "IP range", 1 => "Domain", 2 => "Domain suffix", _ => "Default" }
+    label(c, 78, y+23, two(i+1), 17, MUTED, 2)
+    label(c, 143, y+22, target, 19, WHITE, 1)
+    label(c, 470, y+23, kind, 17, LIGHT)
+    let direct = s.direct[i]
+    box(c, 782, y+14, 224, 42, 0xff09090c, 10)
+    box(c, if direct { 785 } else { 894 }, y+17, 109, 36, if direct { BORDER } else { 0xff5e1220 }, 8)
+    label(c, 815, y+23, "Direct", 16, if direct { WHITE } else { MUTED }, 1)
+    label(c, 921, y+23, "Tunnel", 16, if direct { MUTED } else { WHITE }, 1)
+}
+
+fn settings_row(c: Canvas, s: State, i: u64, y: i32) needs { Win } {
+    let desc = match i {
+        0 => "Switch only when the current resolver stops responding.",
+        1 => "Rotate queries through available resolvers.",
+        2 => "Send the same query to several resolvers.",
+        3 => "Spread traffic across the resolver pool.",
+        _ => "Animate the connection indicator and heart.",
+    }
+    label(c, 78, y+22, if i == 4 { "Heartbeat" } else { mode(i) }, 19, WHITE, 1)
+    label(c, 321, y+23, desc, 17, LIGHT)
+    if i == 4 {
+        box(c, 946, y+22, 51, 27, if s.motion { 0xffdf142b } else { BORDER }, 13)
+        dot(c, if s.motion { 983 } else { 960 }, y+35, 10, WHITE)
+    } else {
+        option(c, 982, y+35, s.mode == i)
+    }
+}
+
+fn activity(c: Canvas, s: State) needs { Win } {
+    box(c, 883, 134, 153, 44, if hot(s, 10) { 0xff3c2229 } else { HOT }, 10)
+    icon(c, 900, 148, "", LIGHT, 16)
+    label(c, 928, 143, "Clear events", 15, WHITE, 1)
+    panel(c, 44, 224, 992, 428)
+    if s.log.is_empty() { label(c, 78, 262, "No events yet", 20, MUTED) }
+    for i in 0..s.log.len() {
+        let e = s.log[s.log.len()-i-1]
+        let y = 244 + i.to_i32() * 56
+        if i > 0 { line(c, 82, y-10, 998, y-10, BORDER) }
+        dot(c, 85, y+16, 4, if i == 0 { RED } else { MUTED })
+        label(c, 109, y+5, e.time, 17, LIGHT, 2)
+        label(c, 267, y+2, e.detail, 18, WHITE)
+    }
+}
+
+fn page(c: Canvas, s: State) needs { Win } {
+    label(c, 40, 110, nav_name(s.tab), 40, WHITE, 1)
+    label(c, 46, 169, caption(s.tab), 17, LIGHT)
+    if s.tab == 3 {
+        activity(c, s)
+        return ()
+    }
+    for i in 0..controls(s.tab) {
+        let y = item_y(i)
+        let chosen = (s.tab == 1 && i == s.selected) || (s.tab == 4 && i == s.mode)
+        panel(c, 44, y, 992, 71, hot(s, 10+i) || chosen)
+        if s.tab == 1 { resolver_row(c, s, i, y) }
+        if s.tab == 2 { rule_row(c, s, i, y) }
+        if s.tab == 4 { settings_row(c, s, i, y) }
+    }
+}

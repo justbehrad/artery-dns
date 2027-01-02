@@ -1,0 +1,189 @@
+namespace pulse
+
+// Everything in this package is a local preview. No engine, configuration,
+// sockets or credentials. Values are deliberately deterministic for tests.
+
+struct Node {
+    name: str
+    addr: str
+    protocol: str
+    latency: u64
+}
+
+fn resolver(i: u64) -> Node {
+    match i {
+        0 => Node { name: "Cloudflare", addr: "1.1.1.1", protocol: "DoH", latency: 24 },
+        1 => Node { name: "Google Public DNS", addr: "8.8.8.8", protocol: "UDP", latency: 38 },
+        2 => Node { name: "Quad9", addr: "9.9.9.9", protocol: "DoT", latency: 42 },
+        3 => Node { name: "OpenDNS", addr: "208.67.222.222", protocol: "TCP", latency: 57 },
+        _ => Node { name: "AdGuard DNS", addr: "94.140.14.14", protocol: "DoH", latency: 72 },
+    }
+}
+
+struct Entry {
+    time: str
+    detail: str
+}
+
+fn routes() -> Vec<bool> { [true, true, false, false].to_vec() }
+
+struct State {
+    tab: u64 = 0
+    selected: u64 = 0
+    mode: u64 = 0
+    direct: Vec<bool> = routes()
+    online: bool = true
+    pending: bool = false
+    since: u64 = 0
+    elapsed: u64 = 1488
+    range: u64 = 60
+    motion: bool = true
+    hover: u64 = 0
+    focus: u64 = 0
+    log: Vec<Entry> = Vec.new()
+}
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+fn clock(n: u64) -> str { "${two(n / 3600)}:${two(n / 60 % 60)}:${two(n % 60)}" }
+
+fn mode(i: u64) -> str {
+    match i { 0 => "Failover", 1 => "Round robin", 2 => "Mirror", _ => "Aggregate" }
+}
+
+fn status(s: State) -> str {
+    if s.pending { return "Connecting" }
+    if s.online { "Connected" } else { "Disconnected" }
+}
+
+fn record(mut s: State, move detail: str) {
+    if s.log.len() >= 7 { s.log = s.log.slice(1, 7) }
+    s.log.push(Entry { time: clock(s.elapsed), detail: move detail })
+}
+
+fn initial() -> State {
+    let s = State { elapsed: 0 }
+    record(mut s, "Local proxy ready on 127.0.0.1:1080")
+    record(mut s, "Cloudflare selected as primary resolver")
+    record(mut s, "Tunnel established")
+    s.elapsed = 1488
+    s
+}
+
+fn tick(mut s: State, now: u64) {
+    if s.pending && now >= s.since + 1300 {
+        s.pending = false
+        s.online = true
+        s.since = now
+        record(mut s, "Tunnel established")
+    }
+    if s.online && now >= s.since + 1000 {
+        let secs = (now - s.since) / 1000
+        s.elapsed = s.elapsed + secs
+        s.since = s.since + secs * 1000
+    }
+}
+
+// 1..5 navigation. Each page has its own contiguous block of control IDs.
+fn controls(tab: u64) -> u64 {
+    match tab { 0 => 3, 1 => 5, 2 => 4, 3 => 1, _ => 5 }
+}
+
+fn activate(mut s: State, id: u64, now: u64) {
+    s.focus = 0
+    if id >= 1 && id <= 5 {
+        s.tab = id - 1
+        return ()
+    }
+    if id < 10 || id >= 10 + controls(s.tab) { return () }
+    let index = id - 10
+    match s.tab {
+        0 => {
+            if index == 0 {
+                if s.online || s.pending {
+                    record(mut s, if s.pending { "Connection cancelled" } else { "Tunnel disconnected" })
+                    s.online = false
+                    s.pending = false
+                    s.elapsed = 0
+                } else {
+                    s.pending = true
+                    s.since = now
+                    record(mut s, "Opening tunnel")
+                }
+            } else if index == 1 {
+                s.tab = 1
+            } else {
+                s.range = if s.range == 60 { 120 } else { 60 }
+            }
+        },
+        1 => {
+            s.selected = index
+            let node = resolver(index)
+            record(mut s, "Primary resolver changed to ${node.name}")
+            s.tab = 0
+        },
+        2 => {
+            let direct = !s.direct[index]
+            s.direct[index] = direct
+            record(mut s, "Routing rule ${index + 1} updated")
+        },
+        3 => s.log = Vec.new(),
+        _ => {
+            if index == 4 {
+                s.motion = !s.motion
+            } else {
+                s.mode = index
+                record(mut s, "Resolver strategy changed to ${mode(index)}")
+            }
+        },
+    }
+}
+
+fn sample(at: u64, up: bool) -> u64 {
+    let t = (at % 600) + if up { 17 } else { 0 }
+    let p = t % 19
+    let ridge = if p < 10 { p } else { 19 - p }
+    let wave = (t * 137 + t * t * 13) % 163
+    let peak = if t % 13 == 0 { 160 } else { 0 }
+    let n = 69 + ridge * 19 + wave + peak
+    if up { n / 3 } else { n }
+}
+
+fn rate(t: u64, up: bool) -> str {
+    let n = if t == 0 { 0 } else { sample(t, up) }
+    "${n / 10}.${n % 10}"
+}
+
+test "preview can disconnect, cancel and reconnect without counting pending time" {
+    let s = initial()
+    activate(mut s, 10, 1)
+    assert !s.online && s.elapsed == 0
+    activate(mut s, 10, 2)
+    tick(mut s, 300)
+    assert s.pending
+    activate(mut s, 10, 400)
+    tick(mut s, 2500)
+    assert !s.online && !s.pending
+    activate(mut s, 10, 2600)
+    tick(mut s, 3900)
+    tick(mut s, 6900)
+    assert s.online && s.elapsed == 3
+}
+
+test "preview controls share a single model" {
+    let s = initial()
+    activate(mut s, 11, 0)
+    activate(mut s, 12, 0)
+    assert s.tab == 0 && s.selected == 2
+    activate(mut s, 12, 0)
+    assert s.range == 120
+    activate(mut s, 3, 0)
+    activate(mut s, 10, 0)
+    assert !s.direct[0]
+    activate(mut s, 5, 0)
+    activate(mut s, 13, 0)
+    assert s.mode == 3
+    activate(mut s, 4, 0)
+    activate(mut s, 10, 0)
+    assert s.log.is_empty()
+}
+

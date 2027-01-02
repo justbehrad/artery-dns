@@ -1,0 +1,113 @@
+namespace pulse
+
+fn power(c: Canvas, s: State) needs { Win } {
+    let color = if hot(s, 10) { 0xfffb3340 } else { 0xffdb1326 }
+    box(c, 62, 352, 250, 58, 0xff820917, 14)
+    box(c, 62, 350, 250, 58, color, 14)
+    line(c, 77, 351, 297, 351, 0x45ffffff)
+    let text = if s.pending { "Cancel" } else if s.online { "Disconnect" } else { "Connect" }
+    let x: i32 = if s.online { 130 } else { 145 }
+    let p: u64 = 0
+    let _ = Win.pen(WHITE, 2.4, 2, mut p)
+    let _ = Win.arc(c.g, p, x-11, 369, 20, 20, -54.0, 288.0)
+    let _ = Win.drop_pen(p)
+    line(c, x-1, 366, x-1, 378, WHITE, 2.4)
+    label(c, x+19, 364, text, 20, WHITE, 1)
+}
+
+fn hero(c: Canvas, s: State, now: u64) needs { Win } {
+    let phase = now % 920
+    let beat = s.motion && (s.online || s.pending) && (phase < 150 || (phase >= 320 && phase < 450))
+    if c.heart != 0 {
+        heart(c, s, phase)
+        if !s.online { box(c, 489, 102, 537, 358, if s.pending { 0x54000000 } else { 0x99000000 }) }
+    }
+    let color = if s.online || s.pending { RED } else { MUTED }
+    dot(c, 74, 174, if beat { 14 } else { 11 }, 0xff361019)
+    dot(c, 74, 174, 6, color)
+    label(c, 93, 162, "Tunnel status", 17, LIGHT, 1)
+    label(c, 50, 183, status(s), 57, WHITE, 1)
+    icon(c, 60, 273, "", MUTED, 21)
+    label(c, 94, 266, clock(s.elapsed), 27, LIGHT, 2)
+    power(c, s)
+}
+
+fn graph(c: Canvas, s: State, up: bool) needs { Win } {
+    let color = if up { 0xffa2a4b5 } else { RED }
+    let x: i32 = 74
+    let y: i32 = 663
+    for i in 0..s.range {
+        let age = s.range - i - 1
+        let a = x + (i * 529 / s.range).to_i32()
+        let b = x + ((i+1) * 529 / s.range).to_i32()
+        let start = if s.elapsed <= age + 1 { 0 } else { sample(s.elapsed-age-1, up) }
+        let end = if s.elapsed <= age { 0 } else { sample(s.elapsed-age, up) }
+        let h1 = (start / 10).to_i32()
+        let h2 = (end / 10).to_i32()
+        if !up && s.elapsed > age {
+            for j in 0..(b-a).to_u64() {
+                let k = j.to_i32()
+                let h = h1 + (h2-h1) * k / (b-a)
+                line(c, a+k, y, a+k, y-h, 0x42e11833)
+            }
+        }
+        line(c, a, y-h1, b, y-h2, color, if up { 1.5 } else { 2.3 })
+        if i + 1 == s.range { dot(c, b, y-h2, 4, color) }
+    }
+}
+
+fn traffic(c: Canvas, s: State) needs { Win } {
+    panel(c, 44, 485, 590, 206)
+    label(c, 69, 503, "Traffic", 20, WHITE, 1)
+    box(c, 519, 503, 89, 30, if hot(s, 12) { 0xff38383e } else { HOT }, 8)
+    label(c, 530, 508, if s.range == 60 { "60 sec" } else { "120 sec" }, 14, LIGHT)
+    icon(c, 582, 513, "", LIGHT, 11)
+    for i in 0..2 {
+        let x = 70 + 241 * i.to_i32()
+        let up = i == 1
+        let color = if up { LIGHT } else { RED }
+        icon(c, x, 548, if up { "" } else { "" }, color, 15)
+        label(c, x+23, 544, if up { "Upload" } else { "Download" }, 15, color)
+        let text = rate(s.elapsed, up)
+        label(c, x-2, 562, text, 27, WHITE, 1)
+        label(c, x + if text.len() == 4 { 65 } else { 49 }, 575, "KB/s", 14, MUTED)
+    }
+    for i in 0..3 {
+        let y = 607 + 28 * i.to_i32()
+        line(c, 74, y, 603, y, 0xff26262c)
+    }
+    graph(c, s, false)
+    graph(c, s, true)
+}
+
+fn bars(c: Canvas, x: i32, y: i32, color: u32) needs { Win } {
+    for i in 0..4 {
+        let h = 4 + 4 * i.to_i32()
+        box(c, x+i.to_i32()*5, y-h, 3, h, color, 1)
+    }
+}
+
+fn details(c: Canvas, s: State) needs { Win } {
+    let node = resolver(s.selected)
+    panel(c, 654, 485, 382, 206, hot(s, 11))
+    label(c, 677, 503, "Primary resolver", 20, WHITE, 1)
+    icon(c, 985, 511, "", LIGHT, 16)
+    box(c, 680, 547, 46, 46, 0xff32161d, 12)
+    icon(c, 689, 558, "", RED, 24)
+    label(c, 738, 544, node.name, 17, WHITE, 1)
+    label(c, 739, 569, node.addr, 15, MUTED, 2)
+    bars(c, 932, 577, if s.online { RED } else { MUTED })
+    label(c, 958, 558, if s.online { "${node.latency} ms" } else { "—" }, 15, LIGHT)
+    line(c, 680, 610, 1008, 610, BORDER)
+    label(c, 678, 623, "Strategy", 14, MUTED)
+    label(c, 678, 645, mode(s.mode), 16, WHITE, 1)
+    label(c, 861, 623, "Protocol", 14, MUTED)
+    label(c, 861, 645, node.protocol, 16, WHITE, 1)
+}
+
+fn dashboard(c: Canvas, s: State, now: u64) needs { Win } {
+    hero(c, s, now)
+    traffic(c, s)
+    details(c, s)
+}
+

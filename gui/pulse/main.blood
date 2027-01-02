@@ -1,0 +1,65 @@
+namespace pulse
+
+fn render(c: Canvas, s: State, now: u64) needs { Win } {
+    let _ = Win.clear(c.g, 0xff000000)
+    header(c, s)
+    if s.tab == 0 { dashboard(c, s, now) } else { page(c, s) }
+}
+
+fn preview(c: Canvas, img: u64, logo: u64) -> u8 needs { Win } {
+    // image/png CLSID {557cf406-1a04-11d3-9a73-0000f81ef32e}
+    let png: Vec<u32> = [0x557cf406u32, 0x11d31a04, 0x0000739a, 0x2ef31ef8].to_vec()
+    if Win.save(logo, wide("artery.png"), png, 0) != 0 { return 3 }
+    let s = initial()
+    for i in 0..6 {
+        if i < 5 { s.tab = i } else { s.tab = 0
+            activate(mut s, 10, 0) }
+        render(c, s, 84)
+        if Win.save(img, wide("preview-$i.png"), png, 0) != 0 { return 3 }
+    }
+    0
+}
+
+fn run(snapshot: bool) -> u8 needs { Win } {
+    let token: u64 = 0
+    if Win.start(mut token, Startup {}, 0) != 0 { return 1 }
+    defer Win.stop(token)
+    let img: u64 = 0
+    if Win.bitmap(1080, 726, 0, 0x26200a, 0, mut img) != 0 { return 2 }
+    defer { let _ = Win.dispose(img) }
+    let g: u64 = 0
+    if Win.context(img, mut g) != 0 { return 2 }
+    defer { let _ = Win.drop_graphics(g) }
+    let _ = Win.smooth(g, 4)
+    let _ = Win.hint(g, 4)
+    let _ = Win.scale_mode(g, 7)
+    let c = Canvas { g: g, sans: family("Segoe UI"), mono: family("Consolas"), icons: family("Segoe MDL2 Assets"), heart: load_heart() }
+    defer {
+        let _ = Win.drop_family(c.sans)
+        let _ = Win.drop_family(c.mono)
+        let _ = Win.drop_family(c.icons)
+        if c.heart != 0 { let _ = Win.dispose(c.heart) }
+    }
+    if c.heart == 0 { return 4 }
+    let logo: u64 = 0
+    if Win.bitmap(240, 240, 0, 0x26200a, 0, mut logo) != 0 { return 2 }
+    defer { let _ = Win.dispose(logo) }
+    let layer: u64 = 0
+    if Win.context(logo, mut layer) != 0 { return 2 }
+    let _ = Win.smooth(layer, 4)
+    mark(Canvas { g: layer, ..c }, 0, 0, 5)
+    let _ = Win.drop_graphics(layer)
+    if snapshot { return preview(c, img, logo) }
+    window(c, img, logo)
+}
+
+
+
+pub fn main() -> u8 {
+    provide { Win, std.sys.Host } {
+        run(std.os.args().contains("--snapshot"))
+    }
+}
+
+
+

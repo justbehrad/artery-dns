@@ -1,0 +1,118 @@
+namespace pulse
+
+const WHITE: u32 = 0xfff7f6f8
+const LIGHT: u32 = 0xffc0bfc6
+const MUTED: u32 = 0xff93939e
+const RED: u32 = 0xffff3949
+const BORDER: u32 = 0xff29292e
+const PANEL: u32 = 0xff121216
+const HOT: u32 = 0xff202025
+
+@derive(Copy)
+struct Canvas {
+    g: u64
+    heart: u64
+    sans: u64
+    mono: u64
+    icons: u64
+}
+
+fn family(name: str) -> u64 needs { Win } {
+    let f: u64 = 0
+    let _ = Win.family(wide(name), 0, mut f)
+    f
+}
+
+fn ink(color: u32) -> u64 needs { Win } {
+    let b: u64 = 0
+    let _ = Win.brush(color, mut b)
+    b
+}
+
+fn box(c: Canvas, x: i32, y: i32, w: i32, h: i32, color: u32, r: i32 = 0) needs { Win } {
+    let b = ink(color)
+    let d = 2 * r
+    if r == 0 {
+        let _ = Win.fill(c.g, b, x, y, w, h)
+    } else {
+        let _ = Win.oval(c.g, b, x, y, d, d)
+        let _ = Win.oval(c.g, b, x+w-d, y, d, d)
+        let _ = Win.oval(c.g, b, x, y+h-d, d, d)
+        let _ = Win.oval(c.g, b, x+w-d, y+h-d, d, d)
+        let _ = Win.fill(c.g, b, x+r, y, w-d, h)
+        let _ = Win.fill(c.g, b, x, y+r, w, h-d)
+    }
+    let _ = Win.drop_brush(b)
+}
+
+fn dot(c: Canvas, x: i32, y: i32, r: i32, color: u32) needs { Win } {
+    let b = ink(color)
+    let _ = Win.oval(c.g, b, x-r, y-r, r*2, r*2)
+    let _ = Win.drop_brush(b)
+}
+
+fn line(c: Canvas, x: i32, y: i32, a: i32, b: i32, color: u32, width: f32 = 1.0) needs { Win } {
+    let p: u64 = 0
+    let _ = Win.pen(color, width, 2, mut p)
+    let _ = Win.line(c.g, p, x, y, a, b)
+    let _ = Win.drop_pen(p)
+}
+
+fn label(c: Canvas, x: i32, y: i32, s: str, size: i32, color: u32, style: i32 = 0) needs { Win } {
+    let font: u64 = 0
+    let face = if style == 2 { c.mono } else if style == 3 { c.icons } else { c.sans }
+    let weight: i32 = if style == 1 { 1 } else { 0 }
+    let _ = Win.font(face, size.to_f32(), weight, 2, mut font)
+    let b = ink(color)
+    let area = Layout { x: x.to_f32(), y: y.to_f32(), w: 0.0, h: 0.0 }
+    let _ = Win.text(c.g, wide(s), -1, font, area, 0, b)
+    let _ = Win.drop_brush(b)
+    let _ = Win.drop_font(font)
+}
+
+fn icon(c: Canvas, x: i32, y: i32, s: str, color: u32, size: i32 = 19) needs { Win } {
+    label(c, x, y, s, size, color, 3)
+}
+
+fn hot(s: State, id: u64) -> bool { s.hover == id || s.focus == id }
+
+fn panel(c: Canvas, x: i32, y: i32, w: i32, h: i32, active: bool = false) needs { Win } {
+    box(c, x, y, w, h, if active { 0xff834048 } else { BORDER }, 17)
+    box(c, x+1, y+1, w-2, h-2, if active { 0xff1d161b } else { PANEL }, 16)
+}
+
+fn nav_name(i: u64) -> str {
+    match i { 0 => "Dashboard", 1 => "Resolvers", 2 => "Rules", 3 => "Activity", _ => "Settings" }
+}
+
+fn nav_x(i: u64) -> i32 {
+    match i { 0 => 270, 1 => 430, 2 => 575, 3 => 685, _ => 989 }
+}
+
+fn nav_symbol(i: u64) -> str {
+    match i { 0 => "", 1 => "", 2 => "", 3 => "", _ => "" }
+}
+
+fn header(c: Canvas, s: State) needs { Win } {
+    box(c, 0, 0, 1080, 80, 0xff0d0d10)
+    brand(c)
+    line(c, 0, 79, 1079, 79, BORDER)
+    for i in 0..5 {
+        let x = nav_x(i)
+        let selected = s.tab == i
+        let color = if selected || hot(s, i+1) { WHITE } else { MUTED }
+        if hot(s, i+1) { box(c, x-9, 18, if i == 4 { 44 } else { nav_width(i) }, 44, HOT, 9) }
+        icon(c, x, 30, nav_symbol(i), if selected { RED } else { color }, 18)
+        if i < 4 { label(c, x+27, 27, nav_name(i), 16, color, 1) }
+        if selected { box(c, x-2, 77, nav_width(i)-13, 3, RED, 1) }
+    }
+    box(c, 868, 25, 92, 30, 0xff261519, 15)
+    dot(c, 884, 40, 3, RED)
+    label(c, 894, 30, "Preview", 13, 0xffff9098, 1)
+}
+
+fn nav_width(i: u64) -> i32 {
+    match i { 0 => 135, 1 => 122, 2 => 88, 3 => 106, _ => 44 }
+}
+
+

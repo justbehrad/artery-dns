@@ -1,0 +1,9 @@
+Package {
+    name: "pulse",
+    entry: "pulse.main",
+    ffi: Ffi {
+        symbols: ["*"],
+        windows: Link { libs: ["user32", "gdi32", "gdiplus", "kernel32", "dwmapi"] },
+    },
+}
+

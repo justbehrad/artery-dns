@@ -1,0 +1,153 @@
+namespace pulse
+
+fn inside(x: i32, y: i32, left: i32, top: i32, width: i32, height: i32) -> bool {
+    x >= left && x < left+width && y >= top && y < top+height
+}
+
+fn hit(tab: u64, x: i32, y: i32) -> u64 {
+    for i in 0..5 {
+        if inside(x, y, nav_x(i)-9, 15, nav_width(i), 50) { return i+1 }
+    }
+    if tab == 0 {
+        if inside(x, y, 62, 350, 250, 60) { return 10 }
+        if inside(x, y, 654, 485, 382, 206) { return 11 }
+        if inside(x, y, 519, 503, 89, 30) { return 12 }
+    } else if tab == 3 {
+        if inside(x, y, 883, 134, 153, 44) { return 10 }
+    } else {
+        for i in 0..controls(tab) {
+            if inside(x, y, 44, item_y(i), 992, 71) { return 10+i }
+        }
+    }
+    0
+}
+
+fn keypress(mut s: State, key: u64, back: bool, now: u64) {
+    if key == 9 {
+        let last = 9 + controls(s.tab)
+        if back {
+            s.focus = if s.focus <= 1 { last } else if s.focus == 10 { 5 } else { s.focus-1 }
+        } else {
+            s.focus = if s.focus == last { 1 } else if s.focus == 5 { 10 } else { s.focus+1 }
+        }
+    } else if key >= 49 && key <= 53 {
+        activate(mut s, key-48, now)
+    } else if key == 27 {
+        activate(mut s, 1, now)
+    } else if key == 13 || key == 32 {
+        let id = if s.focus == 0 && s.tab == 0 { 10 } else { s.focus }
+        activate(mut s, id, now)
+    }
+}
+
+fn place(w: u64) -> Rect needs { Win } {
+    let r = Rect {}
+    let _ = Win.rect(w, mut r)
+    let a = std.num.min(r.w, r.h*1080/726)
+    let b = a*726/1080
+    Rect { x: (r.w-a)/2, y: (r.h-b)/2, w: a, h: b }
+}
+
+fn present(w: u64, img: u64, r: Rect) needs { Win } {
+    let dc = Win.dc(w)
+    let g: u64 = 0
+    if Win.screen(dc, mut g) == 0 {
+        if r.x > 0 || r.y > 0 { let _ = Win.clear(g, 0xff000000) }
+        let _ = Win.image(g, img, r.x, r.y, r.w, r.h)
+        let _ = Win.drop_graphics(g)
+    }
+    let _ = Win.release(w, dc)
+}
+
+fn mouse(mut s: State, msg: Message, r: Rect, now: u64) needs { Win } {
+    if r.w == 0 || r.h == 0 { return () }
+    let x = ((msg.data & 65535).to_i32()-r.x)*1080/r.w
+    let y = (((msg.data >> 16) & 65535).to_i32()-r.y)*726/r.h
+    let id = hit(s.tab, x, y)
+    s.hover = id
+    let _ = Win.set_cursor(Win.cursor(0, if id == 0 { 32512 } else { 32649 }))
+    if msg.id == 513 && id != 0 {
+        // Selecting the already active segment is a no-op.
+        if s.tab == 2 && id >= 10 && x >= 782 && s.direct[id-10] == (x < 894) { return () }
+        activate(mut s, id, now)
+        s.hover = hit(s.tab, x, y)
+    }
+}
+
+fn event_loop(c: Canvas, img: u64, w: u64) needs { Win } {
+    let s = initial()
+    s.since = Win.millis()
+    let dirty = true
+    let last: u64 = 0
+    loop {
+        let now = Win.millis()
+        let msg = Message {}
+        for _i in 0..64 {
+            if Win.peek(mut msg, 0, 0, 0, 1) == 0 { break }
+            if msg.id == 18 || (msg.hwnd == w && msg.id == 16) { return () }
+            if msg.hwnd == w && msg.id == 15 {
+                let _ = Win.validate(w, 0)
+                dirty = true
+            } else if msg.hwnd == w && (msg.id == 512 || msg.id == 513) {
+                let old = s.hover
+                mouse(mut s, msg, place(w), now)
+                if old != s.hover || msg.id == 513 { dirty = true }
+            } else if msg.hwnd == w && msg.id == 256 {
+                if msg.data & 0x40000000 == 0 {
+                    keypress(mut s, msg.key, Win.pressed(16) < 0, now)
+                    dirty = true
+                }
+            } else {
+                let _ = Win.dispatch(msg)
+            }
+        }
+        if Win.visible(w) == 0 { return () }
+        let old = s.elapsed
+        let pending = s.pending
+        tick(mut s, now)
+        let motion = s.tab == 0 && s.motion && (s.online || s.pending)
+        let r = place(w)
+        if r.w > 0 && r.h > 0 && (dirty || old != s.elapsed || pending != s.pending || (motion && now >= last+32)) {
+            render(c, s, now)
+            present(w, img, r)
+            last = now
+            dirty = false
+        }
+        let _ = Win.wait(0, 0, 0, if motion && r.w > 0 { 18 } else { 150 }, 0x04ff)
+    }
+}
+
+fn window(c: Canvas, img: u64, logo: u64) -> u8 needs { Win } {
+    let style: u32 = 0x00cf0100
+    let sw = Win.metric(0)
+    let sh = Win.metric(1)
+    let width = std.num.min(1080, std.num.min(sw-50, (sh-115)*1080/726))
+    let r = Rect { w: width, h: width*726/1080 }
+    let _ = Win.adjust(mut r, style, 0)
+    let w = Win.create(0, c"STATIC", c"Artery   /   UI preview   -   simulated data only", style,
+        (sw-r.w+r.x)/2, (sh-r.h+r.y)/2, r.w-r.x, r.h-r.y, 0, 0, 0, 0)
+    if w == 0 { return 5 }
+    let dark: i32 = 1
+    let _ = Win.dark(w, 20, mut dark, 4)
+    let h: u64 = 0
+    let _ = Win.app_icon(logo, mut h)
+    let _ = Win.send(w, 128, 0, h)
+    let _ = Win.send(w, 128, 1, h)
+    let _ = Win.show(w, 5)
+    event_loop(c, img, w)
+    let _ = Win.destroy(w)
+    let _ = Win.drop_icon(h)
+    0
+}
+
+test "mouse and keyboard route to the same preview actions" {
+    assert hit(0, 95, 370) == 10
+    assert hit(1, 235, 250) == 10
+    assert hit(0, 550, 510) == 12
+    assert hit(4, 143, 603) == 14
+    let s = initial()
+    keypress(mut s, 9, true, 0)
+    assert s.focus == 12
+    keypress(mut s, 13, false, 0)
+    assert s.range == 120
+}

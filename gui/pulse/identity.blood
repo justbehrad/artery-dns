@@ -1,0 +1,91 @@
+namespace pulse
+
+// Shared vector mark for the header, native window and documentation.
+// A single continuous pulse cuts an A through the silhouette of a drop.
+fn mark(c: Canvas, x: i32, y: i32, k: i32) needs { Win } {
+    let p: u64 = 0
+    let _ = Win.new_path(0, mut p)
+    let _ = Win.curve(p, x+24*k, y+k, x+20*k, y+10*k, x+5*k, y+20*k, x+5*k, y+29*k)
+    let _ = Win.curve(p, x+5*k, y+29*k, x+5*k, y+53*k, x+43*k, y+53*k, x+43*k, y+29*k)
+    let _ = Win.curve(p, x+43*k, y+29*k, x+43*k, y+20*k, x+28*k, y+10*k, x+24*k, y+k)
+    let b = ink(0xffed142b)
+    let _ = Win.paint_path(c.g, b, p)
+    let _ = Win.drop_path(p)
+    let _ = Win.drop_brush(b)
+    let w = k.to_f32() * 3.2
+    let r = (k*8+2)/5
+    dot(c, x+16*k, y+30*k, r, WHITE)
+    dot(c, x+22*k, y+16*k, r, WHITE)
+    dot(c, x+28*k, y+37*k, r, WHITE)
+    dot(c, x+33*k, y+27*k, r, WHITE)
+    line(c, x+5*k, y+30*k, x+16*k, y+30*k, WHITE, w)
+    line(c, x+16*k, y+30*k, x+22*k, y+16*k, WHITE, w)
+    line(c, x+22*k, y+16*k, x+28*k, y+37*k, WHITE, w)
+    line(c, x+28*k, y+37*k, x+33*k, y+27*k, WHITE, w)
+    line(c, x+33*k, y+27*k, x+43*k, y+27*k, WHITE, w)
+}
+
+fn brand(c: Canvas) needs { Win } {
+    mark(c, 40, 15, 1)
+    label(c, 92, 18, "Artery", 30, WHITE, 1)
+}
+
+fn impulse(t: u64, rise: u64, fall: u64) -> u64 {
+    if t >= rise+fall { return 0 }
+    if t < rise { return t*100/rise }
+    let left = rise + fall - t
+    left*left*100/(fall*fall)
+}
+
+fn beat_strength(t: u64) -> u64 {
+    let first = impulse(t, 82, 290)
+    let second = if t > 260 { impulse(t-260, 64, 245)*59/100 } else { 0 }
+    first + second
+}
+
+// Follow the traced coronary branches with a pressure pulse. The vessel
+// core, halo and traveling highlights expand separately as the wave passes.
+fn vessel(c: Canvas, xs: [i32], ys: [i32], t: u64, delay: u64) needs { Win } {
+    for i in 1..xs.len() {
+        let strength = beat_strength((t+920-delay-i*18) % 920)
+        if strength > 0 {
+            let x = xs[i-1]
+            let y = ys[i-1]
+            let a = xs[i]
+            let b = ys[i]
+            let v = strength.to_f32() / 100.0
+            line(c, x, y, a, b, (strength.to_u32() << 24) | 0xff0018, 1.0+v*14.0)
+            line(c, x, y, a, b, ((strength*2).to_u32() << 24) | 0xff9576, 0.6+v*2.0)
+        }
+    }
+}
+
+fn heart(c: Canvas, s: State, t: u64) needs { Win } {
+    let live = s.motion && (s.online || s.pending)
+    let power = if live { beat_strength(t) } else { 75 }
+    let _ = Win.image(c.g, c.heart, 489, 102, 537, 358)
+    if live {
+        box(c, 489, 102, 537, 358, (((100-power)*3/4).to_u32() << 24))
+        vessel(c, [783, 780, 773, 777, 791, 799, 800, 807, 811, 809, 806],
+            [242, 255, 269, 282, 299, 318, 334, 355, 375, 388, 400], t, 0)
+        vessel(c, [773, 744, 724, 697, 677, 659, 638, 608, 580, 548, 510],
+            [268, 281, 286, 284, 276, 267, 261, 270, 275, 278, 276], t, 45)
+        vessel(c, [783, 809, 831, 851, 868, 890, 919, 955, 990],
+            [242, 250, 266, 277, 289, 292, 283, 272, 266], t, 80)
+    }
+    // Feather the two outer ends of the capillary bed into the canvas.
+    for i in 0..78 {
+        let alpha = ((78-i)*255/78).to_u32() << 24
+        line(c, 489+i.to_i32(), 102, 489+i.to_i32(), 460, alpha)
+        line(c, 1025-i.to_i32(), 102, 1025-i.to_i32(), 460, alpha)
+    }
+}
+
+test "cardiac cycle has two distinct peaks followed by rest" {
+    assert beat_strength(82) == 100
+    assert beat_strength(250) < 20
+    assert beat_strength(324) >= 59
+    assert beat_strength(740) == 0
+    for i in 0..920 { assert beat_strength(i) <= 100 }
+}
+
