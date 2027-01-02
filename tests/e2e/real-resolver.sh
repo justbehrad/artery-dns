@@ -171,4 +171,21 @@ GOT=$(curl -fsS --max-time 30 "${SOCKS[@]}" http://127.0.0.1:18080/) || fail "no
 [[ "$GOT" == "hello from origin" ]] || fail "wrong body: $GOT"
 ok "HTTP over SOCKS5 through a real resolver"
 
+step "a second client at the same time"
+python3 - "$W" <<'PY'
+import json, sys
+c = json.load(open(f"{sys.argv[1]}/client.json"))
+c["socks_listen"], c["http_listen"] = "127.0.0.1:11090", ""
+json.dump(c, open(f"{sys.argv[1]}/client2.json", "w"), indent=1)
+PY
+bg client2 "$ARTERY" client --config "$W/client2.json"
+sleep 3
+for i in 1 2 3; do
+  for port in 11080 11090; do
+    GOT=$(curl -fsS --max-time 15 --socks5-hostname 127.0.0.1:$port http://127.0.0.1:18080/) || fail "client on port $port got no answer (round $i)"
+    [[ "$GOT" == "hello from origin" ]] || fail "client on port $port: wrong body: $GOT"
+  done
+done
+ok "two clients share the server without disturbing each other"
+
 printf '\nALL %d REAL-RESOLVER CHECKS PASSED\n' "$PASS"

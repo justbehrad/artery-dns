@@ -33,7 +33,7 @@ pub struct ServerConfig {
     pub initial_window: u64 = 4    // AIMD slow-start floor
     pub rto_min_ms: u64 = 300
     pub rto_max_ms: u64 = 3000
-    pub max_qps_per_src: u64 = 20  // per-source token bucket; 0 = off
+    pub max_qps_per_src: u64 = 20  // answers/s per source to queries that are NOT tunnel traffic; 0 = no limit
     pub pad_pow2: bool = true      // pad plaintexts to power-of-two sizes
     pub compress: bool = false     // deflate DATA payloads when it saves bytes
     pub allow_targets: Vec<str> = Vec.new()      // egress filter (domain suffixes); empty = all

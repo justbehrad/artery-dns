@@ -1,0 +1,164 @@
+/// Rationing answers to strangers.
+///
+/// A name server on the open internet gets scanned, and its UDP answers can be
+/// aimed at a victim with a forged source address. So answers to queries that
+/// are not tunnel traffic are limited per source.
+///
+/// Tunnel traffic itself is never limited here: it proves who it is (the AEAD
+/// opens), and everything a user sends arrives from the address of their
+/// RESOLVER. Counting it against that address would make every user behind a
+/// big resolver share one small budget.
+///
+/// The two are linked. A resolver that minimises query names asks one plain
+/// question ("does this label exist?") for each tunnel query it forwards, and it
+/// waits for the answer. So every authenticated query earns its source some
+/// extra answers.
+namespace artery.ratelimit
+
+/// One query costs this much credit; `rate` credit arrives per nanosecond.
+const COST: u64 = 1_000_000_000
+
+/// Answers one authenticated query earns, and how many can be saved up.
+pub const EARN: u64 = 8
+pub const EARN_CAP: u64 = 2000
+
+/// Tracked sources. Past this the oldest ones are dropped in small batches, so
+/// a flood of forged addresses cannot wipe everyone's budget at once.
+pub const TRACK_CAP: u64 = 65536
+pub const EVICT_BATCH: u64 = 256
+
+@derive(Copy)
+pub struct Bucket {
+    pub credit: u64
+    pub last_ns: u64
+}
+
+pub struct Limiter {
+    /// Answers per second and source; 0 = unlimited.
+    pub rate: u64
+    pub sources: Map<str, Bucket>
+}
+
+pub fn new(rate: u64) -> Limiter {
+    Limiter { rate: rate, sources: Map.new() }
+}
+
+/// Adds what accrued since the last look: one second's worth at most, and
+/// nothing on top of saved-up earnings.
+fn refilled(b: Bucket, rate: u64, now_ns: u64) -> Bucket {
+    let waited = std.num.min(artery.sess.ns_since(now_ns, b.last_ns), 1_000_000_000)
+    let full = rate * COST
+    let credit = if b.credit >= full { b.credit } else { std.num.min(b.credit + waited * rate, full) }
+    Bucket { credit: credit, last_ns: now_ns }
+}
+
+fn look_up(mut l: Limiter, source: str, now_ns: u64) -> Bucket {
+    match l.sources.lookup(source) {
+        .Some(b) => refilled(b, l.rate, now_ns),
+        .None => {
+            if l.sources.len() >= TRACK_CAP {
+                let old = Vec.new<str>()
+                for k in l.sources.keys_view()[0..EVICT_BATCH] {
+                    old.push(k.clone())
+                }
+                for k in old.view_of() {
+                    let _ = l.sources.remove(k)
+                }
+            }
+            Bucket { credit: l.rate * COST, last_ns: now_ns }
+        },
+    }
+}
+
+/// Spends one answer. False = this source is over its limit, stay silent.
+pub fn allow(mut l: Limiter, source: str, now_ns: u64) -> bool {
+    if l.rate == 0 {
+        return true
+    }
+    let mut_b = look_up(mut l, source, now_ns)
+    let ok = mut_b.credit >= COST
+    if ok {
+        mut_b.credit = mut_b.credit - COST
+    }
+    l.sources.insert(source.clone(), mut_b)
+    ok
+}
+
+/// An authenticated tunnel query arrived through this source.
+pub fn earn(mut l: Limiter, source: str, now_ns: u64) {
+    if l.rate == 0 {
+        return ()
+    }
+    let mut_b = look_up(mut l, source, now_ns)
+    let cap = std.num.max(EARN_CAP, l.rate) * COST
+    mut_b.credit = std.num.min(mut_b.credit + EARN * COST, cap)
+    l.sources.insert(source.clone(), mut_b)
+}
+
+/// A connection is gone; its budget goes with it.
+pub fn forget(mut l: Limiter, source: str) {
+    let _ = l.sources.remove(source)
+}
+
+test "a steady stream gets its rate, not zero" {
+    // The refill used to be rounded down on every query: at 20 per second, a
+    // source asking every 40 ms earned 0 tokens each time, and after the first
+    // second of burst it was never answered again.
+    let l = new(20)
+    let mut_ok: u64 = 0
+    for i in 0..1000 {
+        if allow(mut l, "192.0.2.1", 1_000_000_000 + i * 10_000_000) {
+            mut_ok = mut_ok + 1
+        }
+    }
+    // 10 seconds at 20/s plus the one-second burst.
+    assert mut_ok >= 215
+    assert mut_ok <= 221
+}
+
+test "sources are independent and a burst is one second's worth" {
+    let l = new(3)
+    for _ in 0..3 {
+        assert allow(mut l, "a", 5)
+    }
+    assert !allow(mut l, "a", 5)
+    assert allow(mut l, "b", 5)
+    assert allow(mut l, "a", 5 + 334_000_000)
+    assert !allow(mut l, "a", 5 + 334_000_000)
+    // A long pause still refills only one second's worth.
+    for _ in 0..3 {
+        assert allow(mut l, "a", 900_000_000_000)
+    }
+    assert !allow(mut l, "a", 900_000_000_000)
+    forget(mut l, "a")
+    assert allow(mut l, "a", 900_000_000_000)
+    // 0 = unlimited, and nothing is tracked.
+    let off = new(0)
+    for _ in 0..500 {
+        assert allow(mut off, "x", 1)
+    }
+    assert off.sources.len() == 0
+}
+
+test "tunnel traffic pays for the questions that come with it" {
+    // A name-minimising resolver sends one plain query per tunnel query.
+    let l = new(20)
+    for i in 0..5000 {
+        earn(mut l, "resolver", 1_000 + i)
+        assert allow(mut l, "resolver", 1_000 + i)
+        assert allow(mut l, "resolver", 1_000 + i)
+    }
+    // The savings are bounded, and idle time does not take them away.
+    let b = l.sources.lookup("resolver") ?? Bucket { credit: 0, last_ns: 0 }
+    assert b.credit <= EARN_CAP * COST
+    assert refilled(b, 20, 1_000_000_000_000).credit == b.credit
+}
+
+test "a flood of new sources evicts the oldest, not everyone" {
+    let l = new(5)
+    for i in 0..TRACK_CAP {
+        l.sources.insert("s${i}", Bucket { credit: 0, last_ns: 0 })
+    }
+    assert allow(mut l, "new", 1)
+    assert l.sources.len() == TRACK_CAP - EVICT_BATCH + 1
+}

@@ -29,7 +29,7 @@
 ///   - egress filtering via allow_targets/blocked_targets domain suffixes
 ///   - upstream reads stop while the downlink buffer exceeds its cap
 ///     (backpressure) and past the 4 GiB per-stream limit
-///   - per-source-IP token-bucket rate limiting (max_qps_per_src)
+///   - answers to non-tunnel queries are rationed per source (max_qps_per_src)
 ///   - an fd->session index replaces the O(sessions) scans per upstream event
 ///   - downlink budget honors the client's HELLO down_hint
 namespace artery.server
@@ -77,9 +77,6 @@ pub struct UpConn {
 }
 
 /// A pending TCP client connection serving framed DNS queries (listen_tcp).
-/// `bucket` is the connection's OWN rate bucket (N-07): all TCP clients used
-/// to share one bucket keyed on zero_addr(), letting one abusive client drain
-/// the quota of everyone.
 pub struct TcpClientConn {
     pub fd: std.os.Fd
     pub raw: u64
@@ -87,7 +84,6 @@ pub struct TcpClientConn {
     pub outbox: std.bytes.Bytes
     pub last_ns: u64
     pub err_streak: u64
-    pub bucket: QpsBucket
 }
 
 /// One configured PSK: its derived key_id and raw bytes.
@@ -125,13 +121,6 @@ pub struct WmRec {
 pub struct WmLru {
     pub map: Map<str, WmRec>
     pub order: Vec<str>
-}
-
-/// Per-source token bucket (refill rate = max_qps_per_src per second).
-@derive(Copy)
-pub struct QpsBucket {
-    pub tokens: u64
-    pub last_ns: u64
 }
 
 /// One in-flight upstream dial (C4, audit O-01). The socket was created with
@@ -197,7 +186,7 @@ pub struct Server {
     pub wm: WmLru
     pub pong: Map<str, u64>
     pub pong_order: Vec<str>
-    pub qps: Map<str, QpsBucket>
+    pub strangers: artery.ratelimit.Limiter
     pub tcp_listener: std.os.Fd
     pub tcp_on: bool
     pub tcp_conns: Vec<TcpClientConn>
@@ -622,6 +611,7 @@ pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.
     let wm = WmLru { map: Map.new(), order: Vec.new() }
     let zone = artery.dnsauth.zone_wire(cfg.domain)
     let ns_wire = if cfg.ns_host.len() > 0 { artery.dnsauth.zone_wire(cfg.ns_host) } else { std.bytes.Bytes.new() }
+    let strangers_rate = cfg.max_qps_per_src
     let sv = Server {
         cfg: cfg,
         psks: psk_rows,
@@ -634,7 +624,7 @@ pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.
         wm: wm,
         pong: Map.new(),
         pong_order: Vec.new(),
-        qps: Map.new(),
+        strangers: artery.ratelimit.new(strangers_rate),
         tcp_listener: tcp_fd,
         tcp_on: tcp_on,
         tcp_conns: Vec.new(),
@@ -664,7 +654,7 @@ pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.
     let code = serve(mut sv)
     // Unreachable in practice (serve loops forever); cleanup satisfies the
     // ownership checker.
-    let Server { cfg: _cfg, psks: _psks, domain_tag: _tag, zone: _zone, ns_wire: _nsw, udp: udp2, poll: poll2, pool: pool, wm: _wm, pong: _pong, pong_order: _po, qps: _qps, tcp_listener: tcp_listener, tcp_on: _ton, tcp_conns: tcp_conns, tcp_raws: _traws, up_idx: _uidx, last_gc_ns: _l, stats_up: _su, stats_down: _sd, queries_seen: _q, foreign_seen: _f, dials: dials, started_ns: _sns, psk_up: _pu, psk_down: _pd, psk_dir: _pdir, admin_listener: admin_listener, admin_on: _aon, admin_raw: _araw, admin_client: admin_client, admin_client_on: _acon, admin_client_raw: _acraw, admin_inbox: _ainbox, admin_outbox: _aoutbox, admin_err_streak: _aes } = sv
+    let Server { cfg: _cfg, psks: _psks, domain_tag: _tag, zone: _zone, ns_wire: _nsw, udp: udp2, poll: poll2, pool: pool, wm: _wm, pong: _pong, pong_order: _po, strangers: _lim, tcp_listener: tcp_listener, tcp_on: _ton, tcp_conns: tcp_conns, tcp_raws: _traws, up_idx: _uidx, last_gc_ns: _l, stats_up: _su, stats_down: _sd, queries_seen: _q, foreign_seen: _f, dials: dials, started_ns: _sns, psk_up: _pu, psk_down: _pd, psk_dir: _pdir, admin_listener: admin_listener, admin_on: _aon, admin_raw: _araw, admin_client: admin_client, admin_client_on: _acon, admin_client_raw: _acraw, admin_inbox: _ainbox, admin_outbox: _aoutbox, admin_err_streak: _aes } = sv
     std.sys.Net.close_quiet(move udp2)
     std.sys.Net.close_quiet(move tcp_listener)
     std.sys.Net.close_quiet(move admin_listener)
@@ -825,8 +815,7 @@ fn drain_dns(mut sv: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std
             break ()
         }
         if info is .Some(di) {
-            let via = new_via(false, 0, di.addr)
-            let _ = handle_query(mut sv, buf.view_of(), di.addr, di.len, move via)
+            let _ = handle_query(mut sv, buf.view_of(), new_via(false, 0, di.addr))
         }
     }
 }
@@ -852,7 +841,7 @@ fn tcp_accept(mut sv: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
         let raw = fd.borrow().raw_fd().to_u64()
         watch_fd(mut sv.poll, raw, raw + 16, false) catch { std.sys.IoError { .. } => () }
         sv.tcp_raws.insert(raw, true)
-        sv.tcp_conns.push(TcpClientConn { fd: fd, raw: raw, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), last_ns: now_ns(), err_streak: 0, bucket: QpsBucket { tokens: sv.cfg.max_qps_per_src, last_ns: now_ns() } })
+        sv.tcp_conns.push(TcpClientConn { fd: fd, raw: raw, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), last_ns: now_ns(), err_streak: 0 })
     }
 }
 
@@ -869,24 +858,6 @@ test "tcp inbox cap decision (N-04)" {
     assert !tcp_inbox_overflow(2 + MAX_DGRAM)
     assert tcp_inbox_overflow(2 + MAX_DGRAM + 1)
     assert tcp_inbox_overflow(MAX_DGRAM * 4)
-}
-
-test "tcp rate buckets are per connection, not a shared key (N-07)" {
-    // One abusive client drains ITS OWN bucket...
-    let rate = 2
-    let t0 = 5_000_000_000_000
-    let mut_a = QpsBucket { tokens: rate, last_ns: t0 }
-    let s1 = bucket_step(mut_a, rate, t0)
-    assert s1.0
-    let s2 = bucket_step(s1.1, rate, t0)
-    assert s2.0
-    let s3 = bucket_step(s2.1, rate, t0)
-    assert !s3.0
-    // ...while every other connection's bucket is its own value, never a
-    // shared zero_addr key: an unaffected client is still admitted.
-    let fresh_b = QpsBucket { tokens: rate, last_ns: t0 }
-    let sb = bucket_step(fresh_b, rate, t0)
-    assert sb.0
 }
 
 /// Readable on a TCP client: read, peel framed DNS messages, run each through
@@ -968,26 +939,8 @@ fn tcp_readable(mut sv: Server, raw: u64) needs { std.sys.Net, std.sys.Poll, std
         }
         let msg = artery.dnstransport.frame_payload(view, total)
         mut_c.inbox.consume(total)
-        // N-07: this connection's own rate bucket decides admission. An
-        // over-quota frame is dropped silently (the UDP path's behavior) and
-        // still consumed; the connection stays open.
-        let rate = sv.cfg.max_qps_per_src
-        let mut_admit = true
-        if rate > 0 {
-            let step = bucket_step(mut_c.bucket, rate, now)
-            mut_c.bucket = step.1
-            mut_admit = step.0
-        }
-        if mut_admit {
-            let via = new_via(true, raw, zero_addr())
-            let via2 = handle_query_admitted(mut sv, msg.view_of(), total - 2, move via)
-            mut_c.outbox.push_bytes(via2.outbox.view_of())
-        }
-        // NOTE (H-1 regression guard): the pre-N-07 shared-bucket
-        // handle_query call used to run here TOO, so every TCP frame was
-        // processed twice (double downlink, double stats, the shared
-        // zero-addr bucket still drained). Only the per-conn admitted path
-        // runs now — do not re-add a second dispatch.
+        let via = handle_query(mut sv, msg.view_of(), new_via(true, raw, zero_addr()))
+        mut_c.outbox.push_bytes(via.outbox.view_of())
     }
     flush_tcp_conn(mut mut_c)
     let want_write = mut_c.outbox.len() > 0
@@ -1000,6 +953,7 @@ fn tcp_close_conn(mut sv: Server, move c: TcpClientConn) needs { std.sys.Net, st
     std.sys.Net.close_quiet(move c.fd)
     drop_poll(mut sv, raw)
     let _ = sv.tcp_raws.remove(raw)
+    artery.ratelimit.forget(mut sv.strangers, tcp_source(raw))
 }
 
 fn flush_tcp_conn(mut c: TcpClientConn) needs { std.sys.Net } {
@@ -1020,107 +974,17 @@ fn flush_tcp_conn(mut c: TcpClientConn) needs { std.sys.Net } {
     }
 }
 
-/// Cap on tracked per-source token buckets (audit O-07). Past this, a small
-/// fixed batch of the OLDEST tracked sources is evicted per query turn —
-/// previously-seen sources keep their budgets; one spoofed flood can no longer
-/// reset everyone at once.
-pub const QPS_TRACK_CAP: u64 = 65536
-pub const QPS_EVICTION_BATCH: u64 = 256
-
-/// O-07 eviction policy, pure: given the tracked-source keys in Map insertion
-/// order (oldest first), returns the oldest `batch` keys to evict.
-fn qps_evict_list(keys: [str], batch: u64) -> Vec<str> {
-    let out = Vec.new<str>()
-    let n = if batch < keys.len() { batch } else { keys.len() }
-    for i in 0..n {
-        let k: str = (keys.get(i) ?? "").to_owned()
-        out.push(k)
-    }
-    out
+/// The rate-limit key of a requester: its IP without the port (N-01: a port in
+/// the key would give every new source port a fresh budget), or the TCP
+/// connection itself (N-07: accept does not tell us the peer).
+fn source_of(via: ReplyPath) -> str {
+    if via.via_tcp { tcp_source(via.tcp_raw) } else { addr_key(via.addr) }
 }
 
-test "qps overflow evicts a small oldest batch; most budgets survive (regression: O-07)" {
-    let keys = Vec.new<str>()
-    for i in 0..64 {
-        keys.push("src-${i}")
-    }
-    let evict = qps_evict_list(keys.view_of(), 8)
-    assert evict.len() == 8
-    assert (evict.get(0) ?? "") == "src-0"
-    assert (evict.get(7) ?? "") == "src-7"
-    // 56 of 64 previously-seen sources keep their budget after the flood.
-    assert 64 - evict.len() == 56
-    // A batch larger than the map still terminates (bounded floor).
-    let all = qps_evict_list(keys.view_of(), 999)
-    assert all.len() == 64
+fn tcp_source(raw: u64) -> str {
+    "tcp#${raw}"
 }
 
-/// Per-source-IP token bucket; refills at max_qps_per_src per second with a
-/// one-second burst. 0 disables limiting. Returns false when the source is
-/// over quota (the query is dropped silently).
-///
-/// The bucket is keyed per SOURCE IP (N-01): keying on ip:port gave every
-/// source port a fresh bucket, so max_qps_per_src never constrained a host.
-/// TCP (listen_tcp) frames skip this map entirely — each connection carries
-/// its own bucket (N-07), decided by the caller via `bucket_step`.
-fn qps_allow(mut sv: Server, peer: std.sys.SocketAddr, now: u64) -> bool {
-    let rate = sv.cfg.max_qps_per_src
-    if rate == 0 {
-        return true
-    }
-    if sv.qps.len() > QPS_TRACK_CAP {
-        // O-07 safety valve: a spoofed flood must NOT wipe every source's
-        // budget. Evict a small fixed batch of the OLDEST tracked sources
-        // (std.Map keeps insertion order) instead of clearing the whole map.
-        let mut_keys = Vec.new<str>()
-        for k in sv.qps.keys_view() {
-            mut_keys.push(k.clone())
-        }
-        let evict = qps_evict_list(mut_keys.view_of(), QPS_EVICTION_BATCH)
-        for k in evict.view_of() {
-            sv.qps.remove(k.clone())
-        }
-    }
-    let key = addr_key(peer)
-    let got = sv.qps.get(key.clone()) ?? QpsBucket { tokens: rate, last_ns: now }
-    let step = bucket_step(got, rate, now)
-    sv.qps.insert(key, step.1)
-    step.0
-}
-
-/// Pure token-bucket step (VM-testable core of the rate limiter): refill the
-/// bucket for time `now`, spend one token, return (admitted, updated bucket).
-fn bucket_step(got: QpsBucket, rate: u64, now: u64) -> (bool, QpsBucket) {
-    let mut_b = got
-    let elapsed_ms = artery.sess.ns_since(now, mut_b.last_ns) / 1_000_000
-    let refill = elapsed_ms * rate / 1000
-    let grown = mut_b.tokens + refill
-    mut_b.tokens = if grown > rate { rate } else { grown }
-    mut_b.last_ns = now
-    let allowed = mut_b.tokens >= 1
-    if allowed {
-        mut_b.tokens = mut_b.tokens - 1
-    }
-    (allowed, mut_b)
-}
-
-test "token bucket admits one then throttles until refill (N-01)" {
-    let rate = 1
-    let t0 = 1_000_000_000_000
-    let s1 = bucket_step(QpsBucket { tokens: rate, last_ns: t0 }, rate, t0)
-    assert s1.0
-    // Same instant, no refill: the second query is throttled.
-    let s2 = bucket_step(s1.1, rate, t0)
-    assert !s2.0
-    // After a second the bucket refilled to the rate: allowed again.
-    let s3 = bucket_step(s2.1, rate, t0 + 1_100_000_000)
-    assert s3.0
-}
-
-/// Stable per-source rate-limit key: the peer IP's TEXT ONLY (N-01). The port
-/// must not be part of the key, or every new source port mints a fresh bucket
-/// and max_qps_per_src never constrains a host. The stdlib exposes
-/// SocketAddr.ip()/IpAddr.text(); the old show(SocketAddr) included the port.
 fn addr_key(addr: std.sys.SocketAddr) -> str {
     std.sys.IpAddr.text(std.sys.SocketAddr.ip(addr))
 }
@@ -1129,13 +993,13 @@ test "rate-limit key is the IP, not ip:port (N-01)" {
     let ip = std.sys.Ipv4Addr.from_octets([198u8, 51, 100, 7])
     let p1000 = std.sys.SocketAddr.V4 { ip: ip, port: 1000 }
     let p2000 = std.sys.SocketAddr.V4 { ip: ip, port: 2000 }
-    // Same IP, different source ports: ONE bucket, so the second query from a
-    // fresh port is throttled exactly like a repeat from the same port.
     assert addr_key(p1000) == addr_key(p2000)
     let other = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([198u8, 51, 100, 8]), port: 1000 }
     assert addr_key(p1000) != addr_key(other)
     let v6 = std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.from_octets([0x20u8, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]), port: 1, scope_id: 0 }
     assert addr_key(v6) == "2001:db8::1"
+    // TCP connections are limited one by one.
+    assert source_of(new_via(true, 7, zero_addr())) != source_of(new_via(true, 8, zero_addr()))
 }
 
 /// N-05 pure core: open an uplink blob, trying the live session's keys first
@@ -1228,39 +1092,11 @@ test "key_id collision falls back to the second PSK row (N-05)" {
     }
 }
 
-/// Handles one DNS query: parse -> decrypt -> session turn -> reply.
-/// Every post-decrypt rejection is a SILENT drop (never a NXDOMAIN), so forged
-/// or replayed tunnel traffic is indistinguishable from packet loss; only
-/// non-tunnel traffic gets NXDOMAIN.
-///
-/// UDP entry: the per-IP token map decides admission (N-01). Sub-17-byte
-/// datagrams spend no token (they cannot carry a query). TCP frames enter
-/// through `handle_query_admitted` with their connection's own bucket (N-07).
-fn handle_query(mut sv: Server, buf: [u8], peer: std.sys.SocketAddr, dlen: u64, move via: ReplyPath) -> ReplyPath needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Stdio } {
-    if dlen < 17 {
-        return via
-    }
+/// Handles one DNS query: parse -> decrypt -> session turn -> reply. Queries
+/// that are not tunnel traffic get an ordinary name server's answer, rationed
+/// per source (`answer_stranger`); tunnel traffic is never rationed.
+fn handle_query(mut sv: Server, buf: [u8], move via: ReplyPath) -> ReplyPath needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Stdio } {
     sv.queries_seen = sv.queries_seen + 1
-    let now = now_ns()
-    if !qps_allow(mut sv, peer, now) {
-        return via
-    }
-    handle_admitted(mut sv, buf, dlen, move via)
-}
-
-/// TCP (listen_tcp) entry: admission was already decided by the connection's
-/// OWN rate bucket (N-07) — the old path keyed every TCP client on the shared
-/// zero_addr bucket, so one abusive client drained the quota of everyone.
-fn handle_query_admitted(mut sv: Server, buf: [u8], dlen: u64, move via: ReplyPath) -> ReplyPath needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Stdio } {
-    if dlen < 17 {
-        return via
-    }
-    sv.queries_seen = sv.queries_seen + 1
-    handle_admitted(mut sv, buf, dlen, move via)
-}
-
-/// Shared query body after rate admission.
-fn handle_admitted(mut sv: Server, buf: [u8], dlen: u64, move via: ReplyPath) -> ReplyPath needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Stdio } {
     // Anything that is not one well-formed query (replies, garbage) is dropped.
     let q = artery.dnsauth.parse_query(buf) catch { std.Malformed { .. } => return via }
     via.limit = if via.via_tcp { MAX_DGRAM } else { artery.dnsauth.udp_limit(q, sv.cfg.edns_size.to_u64()) }
@@ -1270,8 +1106,7 @@ fn handle_admitted(mut sv: Server, buf: [u8], dlen: u64, move via: ReplyPath) ->
     }
     if via.q.edns_version > 0 {
         let resp = artery.dnsauth.build_badvers(via.q, sv.cfg.edns_size)
-        ship_reply(mut sv, mut via, resp.view_of())
-        return via
+        return answer_stranger(mut sv, move via, resp.view_of())
     }
     let zone_at = match artery.dnsauth.zone_offset(via.q, sv.zone.view_of()) {
         .Some(v) => v,
@@ -1331,6 +1166,7 @@ fn handle_admitted(mut sv: Server, buf: [u8], dlen: u64, move via: ReplyPath) ->
         .Some(v) => v,
         .None => return answer_foreign(mut sv, move via),
     }
+    artery.ratelimit.earn(mut sv.strangers, source_of(via), now_ns())
     let keys = res.1
     if res.2 > 1 {
         artery.log.info("key_id ${key_id} collision: query opened via fallback PSK row (candidate ${res.2})")
@@ -1354,30 +1190,35 @@ fn handle_admitted(mut sv: Server, buf: [u8], dlen: u64, move via: ReplyPath) ->
     session_turn(mut sv, label, cid, move keys, d, move via)
 }
 
-/// NXDOMAIN for a name in our zone that is not a valid tunnel datagram. It is
-/// also what a resolver gets when it minimises the name ("does the last label
-/// exist?"); every resolver in its default mode then asks for the full name.
-fn answer_foreign(mut sv: Server, move via: ReplyPath) -> ReplyPath needs { std.sys.Net } {
+/// Ships an answer to a query that is not tunnel traffic, if its source is
+/// within the limit.
+fn answer_stranger(mut sv: Server, move via: ReplyPath, resp: [u8]) -> ReplyPath needs { std.sys.Net, std.sys.Clock } {
     sv.foreign_seen = sv.foreign_seen + 1
-    let zone_at = artery.dnsauth.zone_offset(via.q, sv.zone.view_of()) ?? 0
-    let resp = artery.dnsauth.build_negative(via.q, artery.dnsmsg.RCODE_NXDOMAIN, zone_at, sv.ns_wire.view_of(), sv.cfg.edns_size)
-    ship_reply(mut sv, mut via, resp.view_of())
+    if artery.ratelimit.allow(mut sv.strangers, source_of(via), now_ns()) {
+        ship_reply(mut sv, mut via, resp)
+    }
     via
 }
 
+/// NXDOMAIN for a name in our zone that is not a valid tunnel datagram. It is
+/// also what a resolver gets when it minimises the name ("does the last label
+/// exist?"); every resolver in its default mode then asks for the full name.
+fn answer_foreign(mut sv: Server, move via: ReplyPath) -> ReplyPath needs { std.sys.Net, std.sys.Clock } {
+    let zone_at = artery.dnsauth.zone_offset(via.q, sv.zone.view_of()) ?? 0
+    let resp = artery.dnsauth.build_negative(via.q, artery.dnsmsg.RCODE_NXDOMAIN, zone_at, sv.ns_wire.view_of(), sv.cfg.edns_size)
+    answer_stranger(mut sv, move via, resp.view_of())
+}
+
 /// REFUSED (not our zone) or NOTIMP (not a QUERY).
-fn answer_status(mut sv: Server, move via: ReplyPath, rcode: u8) -> ReplyPath needs { std.sys.Net } {
-    sv.foreign_seen = sv.foreign_seen + 1
+fn answer_status(mut sv: Server, move via: ReplyPath, rcode: u8) -> ReplyPath needs { std.sys.Net, std.sys.Clock } {
     let resp = artery.dnsauth.build_status(via.q, rcode, sv.cfg.edns_size)
-    ship_reply(mut sv, mut via, resp.view_of())
-    via
+    answer_stranger(mut sv, move via, resp.view_of())
 }
 
 /// Queries for the zone name itself. They must never get NXDOMAIN: that says
 /// "nothing exists at or below this name", and a resolver that believes it
 /// (RFC 8020) stops asking about the tunnel names underneath.
-fn answer_apex(mut sv: Server, move via: ReplyPath) -> ReplyPath needs { std.sys.Net } {
-    sv.foreign_seen = sv.foreign_seen + 1
+fn answer_apex(mut sv: Server, move via: ReplyPath) -> ReplyPath needs { std.sys.Net, std.sys.Clock } {
     let ours = sv.cfg.edns_size
     let resp = if via.q.qtype == artery.dnsauth.RT_NS && sv.ns_wire.len() > 0 {
         artery.dnsauth.build_ns(via.q, 0, sv.ns_wire.view_of(), ours)
@@ -1386,8 +1227,7 @@ fn answer_apex(mut sv: Server, move via: ReplyPath) -> ReplyPath needs { std.sys
     } else {
         artery.dnsauth.build_negative(via.q, artery.dnsmsg.RCODE_NOERROR, 0, sv.ns_wire.view_of(), ours)
     }
-    ship_reply(mut sv, mut via, resp.view_of())
-    via
+    answer_stranger(mut sv, move via, resp.view_of())
 }
 
 /// Ships one TXT answer. `reply_budget` keeps every datagram within the
