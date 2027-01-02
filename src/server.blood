@@ -176,6 +176,14 @@ fn new_via(via_tcp: bool, tcp_raw: u64, addr: std.sys.SocketAddr) -> ReplyPath {
     ReplyPath { via_tcp: via_tcp, tcp_raw: tcp_raw, addr: addr, outbox: std.bytes.Bytes.new(), key_id: 0, q: artery.dnsauth.no_query(), limit: artery.dnsauth.UDP_MIN }
 }
 
+/// The live sessions. They hold sockets, so the code that works on one takes
+/// it OUT of the pool (`pool_take`) and puts it back afterwards (`pool_put`).
+/// `idx` maps every label to its current position in `items`.
+pub struct SessPool {
+    pub items: Vec<Sess>
+    pub idx: Map<str, u64>
+}
+
 pub struct Server {
     pub cfg: artery.config.ServerConfig
     pub psks: Vec<PskRow>
@@ -185,8 +193,7 @@ pub struct Server {
     pub ns_wire: std.bytes.Bytes
     pub udp: std.os.Fd
     pub poll: std.sys.Poller
-    pub sessions: Vec<Sess>
-    pub session_idx: Map<str, u64>
+    pub pool: SessPool
     pub wm: WmLru
     pub pong: Map<str, u64>
     pub pong_order: Vec<str>
@@ -259,34 +266,79 @@ fn zero_addr() -> std.sys.SocketAddr {
     std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([0u8, 0, 0, 0]), port: 0 }
 }
 
-/// Takes a session out of the pool (ownership moves to the caller; the index
-/// map is repaired for the element swap_remove pulled from the tail).
-fn sess_take(mut sv: Server, label: str) -> Option<Sess> {
-    let idx = sv.session_idx.get(label) catch { std.NotFound {} => return .None }
-    let removed: Option<Sess> = try {
-        Option.Some(sv.sessions.swap_remove(idx)?)
-    } catch {
-        std.NotFound {} => Option.None
-    }
-    let sess = match removed {
+/// Takes a session out of the pool; ownership moves to the caller.
+fn pool_take(mut pool: SessPool, label: str) -> Option<Sess> {
+    let at = match pool.idx.remove(label) {
         .Some(v) => v,
         .None => return .None,
     }
-    let moved_label = sess.label.clone()
-    if moved_label != label {
-        sv.session_idx.insert(moved_label, idx)
-    } else {
-        let _ = sv.session_idx.remove(label)
+    let removed: Option<Sess> = try {
+        Option.Some(pool.items.swap_remove(at)?)
+    } catch {
+        std.NotFound {} => Option.None
     }
-    .Some(sess)
+    // swap_remove moved the LAST session into the hole: its entry must follow.
+    let items = pool.items.view_linear()
+    if at < items.len() {
+        pool.idx.insert(items[at].label.clone(), at)
+    }
+    removed
 }
 
 /// Returns a session to the pool.
+fn pool_put(mut pool: SessPool, move sess: Sess) {
+    pool.idx.insert(sess.label.clone(), pool.items.len())
+    pool.items.push(move sess)
+}
+
+test "every client keeps its own session, whatever the others do" {
+    // The entry of the session that swap_remove moves used to go stale. With
+    // two clients connected, one client's packets were handled with the other
+    // one's session and the tunnel stopped for both.
+    let pool = SessPool { items: Vec.new(), idx: Map.new() }
+    for i in 0..5 {
+        let mut_s = test_sess()
+        mut_s.label = "client-${i}"
+        mut_s.start_ms = 100 + i
+        pool_put(mut pool, mut_s)
+    }
+    let r = std.rand.seeded(7)
+    let mut_wrong: u64 = 0
+    for _ in 0..500 {
+        let i = r.below(5)
+        match pool_take(mut pool, "client-${i}") {
+            .Some(s) => {
+                if s.start_ms != 100 + i {
+                    mut_wrong = mut_wrong + 1
+                }
+                pool_put(mut pool, s)
+            },
+            .None => mut_wrong = mut_wrong + 1,
+        }
+    }
+    assert mut_wrong == 0
+    let absent = match pool_take(mut pool, "client-9") {
+        .Some(s) => {
+            pool_put(mut pool, s)
+            false
+        },
+        .None => true,
+    }
+    assert absent
+    assert pool.items.view_linear().len() == 5
+    provide { std.sys.Net.Live } {
+        Vec.drain_with<Sess>(move pool.items, |move s: Sess| {
+            drain_sess_conns(s)
+        })
+    }
+}
+
+fn sess_take(mut sv: Server, label: str) -> Option<Sess> {
+    pool_take(mut sv.pool, label)
+}
+
 fn sess_put(mut sv: Server, move sess: Sess) {
-    let label = sess.label.clone()
-    let idx = sv.sessions.len()
-    sv.sessions.push(move sess)
-    sv.session_idx.insert(label, idx)
+    pool_put(mut sv.pool, move sess)
 }
 
 /// Forgets the upstream fd index entries of every conn in a session about to
@@ -578,8 +630,7 @@ pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.
         ns_wire: ns_wire,
         udp: udp,
         poll: poll,
-        sessions: Vec.new(),
-        session_idx: Map.new(),
+        pool: SessPool { items: Vec.new(), idx: Map.new() },
         wm: wm,
         pong: Map.new(),
         pong_order: Vec.new(),
@@ -613,13 +664,13 @@ pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.
     let code = serve(mut sv)
     // Unreachable in practice (serve loops forever); cleanup satisfies the
     // ownership checker.
-    let Server { cfg: _cfg, psks: _psks, domain_tag: _tag, zone: _zone, ns_wire: _nsw, udp: udp2, poll: poll2, sessions: sessions, session_idx: _sidx, wm: _wm, pong: _pong, pong_order: _po, qps: _qps, tcp_listener: tcp_listener, tcp_on: _ton, tcp_conns: tcp_conns, tcp_raws: _traws, up_idx: _uidx, last_gc_ns: _l, stats_up: _su, stats_down: _sd, queries_seen: _q, foreign_seen: _f, dials: dials, started_ns: _sns, psk_up: _pu, psk_down: _pd, psk_dir: _pdir, admin_listener: admin_listener, admin_on: _aon, admin_raw: _araw, admin_client: admin_client, admin_client_on: _acon, admin_client_raw: _acraw, admin_inbox: _ainbox, admin_outbox: _aoutbox, admin_err_streak: _aes } = sv
+    let Server { cfg: _cfg, psks: _psks, domain_tag: _tag, zone: _zone, ns_wire: _nsw, udp: udp2, poll: poll2, pool: pool, wm: _wm, pong: _pong, pong_order: _po, qps: _qps, tcp_listener: tcp_listener, tcp_on: _ton, tcp_conns: tcp_conns, tcp_raws: _traws, up_idx: _uidx, last_gc_ns: _l, stats_up: _su, stats_down: _sd, queries_seen: _q, foreign_seen: _f, dials: dials, started_ns: _sns, psk_up: _pu, psk_down: _pd, psk_dir: _pdir, admin_listener: admin_listener, admin_on: _aon, admin_raw: _araw, admin_client: admin_client, admin_client_on: _acon, admin_client_raw: _acraw, admin_inbox: _ainbox, admin_outbox: _aoutbox, admin_err_streak: _aes } = sv
     std.sys.Net.close_quiet(move udp2)
     std.sys.Net.close_quiet(move tcp_listener)
     std.sys.Net.close_quiet(move admin_listener)
     std.sys.Net.close_quiet(move admin_client)
     std.sys.Poll.close(mut poll2) catch { std.sys.IoError { .. } => () }
-    Vec.drain_with<Sess>(move sessions, |move s: Sess| {
+    Vec.drain_with<Sess>(move pool.items, |move s: Sess| {
         drain_sess_conns(s)
     })
     Vec.drain_with<TcpClientConn>(move tcp_conns, |move c: TcpClientConn| {
@@ -1612,7 +1663,7 @@ fn ensure_session(mut sv: Server, label: str, move keys: artery.cryptoutil.Sessi
             // Cap enforcement: evict the least recently active (N-02: the
             // decision is unconditional — the log line inside evict_oldest is
             // what gets gated by the log level, never the drop itself).
-            if eviction_due(sv.sessions.len(), sv.cfg.max_sessions) {
+            if eviction_due(sv.pool.items.len(), sv.cfg.max_sessions) {
                 evict_oldest(mut sv)
             }
             let fresh = Sess {
@@ -1648,12 +1699,12 @@ fn ensure_session(mut sv: Server, label: str, move keys: artery.cryptoutil.Sessi
 /// `log_level: "quiet"/"error"` silently disabled max_sessions and let
 /// unauthenticated session growth run away. Only the log line is gated now.
 fn evict_oldest(mut sv: Server) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
-    let n = sv.sessions.len()
+    let n = sv.pool.items.len()
     if n == 0 {
         return ()
     }
     let stamps = Vec.with_capacity<u64>(n)
-    let items = sv.sessions.view_linear()
+    let items = sv.pool.items.view_linear()
     for i in 0..n {
         stamps.push(items[i].last_ns)
     }
@@ -2607,7 +2658,7 @@ fn gc_sessions(mut sv: Server) needs { std.sys.Net, std.sys.Clock, std.sys.Poll 
     }
     sv.last_gc_ns = now
     let labels = Vec.new<str>()
-    for label in sv.session_idx.keys_view() {
+    for label in sv.pool.idx.keys_view() {
         labels.push(label.clone())
     }
     for label in labels.view_of() {
@@ -2814,7 +2865,7 @@ fn admin_handle_line(mut sv: Server, line: str) -> (Option<str>, bool) needs { s
     match artery.admin.route(req) {
         .Stats => {
             let sess_ids = Vec.new<u8>()
-            for s in sv.sessions.view_linear() {
+            for s in sv.pool.items.view_linear() {
                 sess_ids.push(key_id_from_label(s.label))
             }
             let bytes = Vec.new<artery.admin.PskBytes>()
