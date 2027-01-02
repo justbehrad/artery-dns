@@ -101,7 +101,7 @@ nav { flex: 1; display: flex; justify-content: center; }
 .tab[aria-current]::after { content: ""; position: absolute; inset: auto 0 -1px; height: 3px; border-radius: 3px 3px 0 0; background: var(--red); }
 .tab[aria-current] .icon { color: var(--red); }
 .only-sign { padding: 0 10px; font-size: 17px; }
-#top select { align-self: center; max-width: 180px; min-height: 34px; padding-block: 3px; background: var(--raised); }
+#top select { direction: ltr; align-self: center; max-width: 180px; min-height: 34px; padding-block: 3px; background: var(--raised); }
 
 #view { width: 100%; max-width: 1120px; margin: 0 auto; padding: 26px clamp(14px, 3.5vw, 40px) 40px; flex: 1; display: flex; flex-direction: column; gap: 18px; }
 .notice { display: flex; align-items: center; gap: 12px; padding: 9px 15px; border: 1px solid #5b4416; border-radius: 12px; background: #1d1709; }
@@ -116,6 +116,7 @@ nav { flex: 1; display: flex; justify-content: center; }
 .heading p { color: var(--soft); margin-top: 4px; }
 .line { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .line > span:first-child { display: grid; min-width: 0; }
+.line > button { flex: none; }
 .fact { display: flex; align-items: center; gap: 4px; color: var(--soft); min-width: 0; overflow-wrap: anywhere; text-align: end; }
 
 /* ---- dashboard ---- */
@@ -260,11 +261,13 @@ td .sign { vertical-align: middle; min-height: 28px; width: 28px; }
   .cards { grid-template-columns: 1fr 1fr; }
   .cards .traffic, .hello .cards > :first-child { grid-column: 1 / -1; }
   .tab { padding-inline: 13px; }
+  #top:has(select) nav .tab span { display: none; }
+  #top:has(select) nav .tab { font-size: 17px; }
 }
 @media (max-width: 760px) {
   nav .tab span, .brand span { display: none; }
   #top { gap: 2px; }
-  #top select { max-width: 130px; }
+  #top select { max-width: 130px; min-width: 0; }
   nav .tab { font-size: 17px; }
   .hello-head, .cards { grid-template-columns: 1fr; }
   .hero { flex-direction: column; align-items: stretch; }
@@ -273,4 +276,9 @@ td .sign { vertical-align: middle; min-height: 28px; width: 28px; }
   .hello .heart { display: none; }
   .rows li { flex-wrap: wrap; gap: 8px 12px; padding-inline: 14px; }
   .who-text { flex-basis: 60%; }
+  .rows li > .sign:last-child { margin-inline-start: auto; }
+}
+@media (max-width: 480px) {
+  .tab { padding-inline: 9px; }
+  #top select { max-width: 100px; padding-inline: 6px; }
 }
