@@ -207,7 +207,9 @@ impl App {
                 None => return refuse(stream, "401 Unauthorized"),
             },
             ("POST", "/api/open") if same_secret(body.str_at("secret").unwrap_or(""), &self.secret) => {
-                self.open_window();
+                if body.bool_at("window") == Some(true) {
+                    self.open_window();
+                }
                 done()
             }
             (method, path) => {
@@ -438,12 +440,13 @@ impl App {
     }
 }
 
-/// Asks the copy of this program that is already running to show its window.
-pub fn poke(data: &Path) -> bool {
+/// Whether a copy of this program runs already. Asks it to show its window, if
+/// `window`.
+pub fn poke(data: &Path, window: bool) -> bool {
     use std::io::{Read, Write};
     let Some(v) = files::read_json(&data.join("instance.json")) else { return false };
     let (Some(port), Some(secret)) = (v.u64_at("port"), v.str_at("secret")) else { return false };
-    let body = obj([("secret", secret.into())]).to_string();
+    let body = obj([("secret", secret.into()), ("window", window.into())]).to_string();
     let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port as u16)) else { return false };
     #[cfg(windows)]
     crate::win::let_others_come_to_the_front();
@@ -555,18 +558,21 @@ mod tests {
     #[test]
     fn a_second_start_reaches_the_first() {
         let s = site("poke");
-        let file = s.app.data.join("instance.json");
-        assert!(!poke(&s.app.data));
-        files::write_private(&file, format!(r#"{{"port":{},"secret":"wrong"}}"#, s.app.port).as_bytes()).unwrap();
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let (mut stream, _) = s.listener.accept().unwrap();
-                let request = crate::http::read(&mut stream).unwrap();
-                assert_eq!((request.path.as_str(), request.header("x-artery")), ("/api/open", Some("1")));
-                s.app.serve(&request, &mut stream);
+        assert!(!poke(&s.app.data, false)); // nobody there
+        for (secret, found) in [("wrong", false), ("s3cret", true)] {
+            let card = format!(r#"{{"port":{},"secret":"{secret}"}}"#, s.app.port);
+            files::write_private(&s.app.data.join("instance.json"), card.as_bytes()).unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let (mut stream, _) = s.listener.accept().unwrap();
+                    let request = crate::http::read(&mut stream).unwrap();
+                    assert_eq!((request.path.as_str(), request.header("x-artery")), ("/api/open", Some("1")));
+                    s.app.serve(&request, &mut stream);
+                });
+                assert_eq!(poke(&s.app.data, false), found);
             });
-            assert!(!poke(&s.app.data)); // refused, and no window was opened
-        });
+        }
+        assert!(s.app.codes.lock().unwrap().is_empty()); // no window was opened
         std::fs::remove_dir_all(&s.app.data).unwrap();
     }
 }

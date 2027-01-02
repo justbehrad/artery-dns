@@ -64,8 +64,12 @@ fn main() {
     if let Err(why) = files::private_dir(&options.data) {
         fail(&why);
     }
-    if options.open && !options.background && app::poke(&options.data) {
-        return; // it is running already and shows its window now
+    // Two copies would fight over one engine and one system proxy.
+    if app::poke(&options.data, options.open && !options.background) {
+        if options.open {
+            return; // the one that runs shows its window now, if that was asked for
+        }
+        fail("Artery runs already with this data directory");
     }
     if let Err(why) = run(options) {
         fail(&why);
@@ -167,11 +171,14 @@ fn run(options: Options) -> Result<(), String> {
     } else if !options.background {
         app.open_window();
     }
+    // Started with the computer, the icon next to the clock is there to stay.
+    // Other systems have no icon: a program nobody can see has to end.
+    let stays = options.background && cfg!(windows);
     #[cfg(unix)]
     signals::watch();
     while !keeper.is_finished() {
         std::thread::sleep(Duration::from_millis(300));
-        if app.is_idle() {
+        if !stays && app.is_idle() {
             break;
         }
         #[cfg(unix)]

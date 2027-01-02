@@ -406,6 +406,7 @@ impl Engine {
 
 /// A log line of the engine: when, how important, what.
 fn read_line(line: &str) -> (Option<u64>, &'static str, String) {
+    let line = line.trim_end_matches('\r');
     let stamped = line.split_once(' ').and_then(|(t, rest)| Some((unix_ms(t)?, rest)));
     let (at, rest) = stamped.map_or((None, line), |(t, rest)| (Some(t), rest));
     let rest = rest.strip_prefix("artery: ").unwrap_or(rest);
@@ -481,7 +482,7 @@ mod tests {
         let (at, level, text) = read_line("2027-01-02T14:31:05Z artery: error: cannot listen");
         assert_eq!((at, level, text.as_str()), (Some(1_798_900_265_000), "error", "cannot listen"));
         assert_eq!(read_line("artery: connected through 1.1.1.1").1, "info");
-        assert_eq!(read_line("artery: warn: x y").2, "x y");
+        assert_eq!(read_line("artery: warn: x y\r").2, "x y");
         assert_eq!(read_line("something else").2, "something else");
         assert_eq!(unix_ms("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(unix_ms("2024-02-29T23:59:59Z"), Some(1_709_251_199_000));
