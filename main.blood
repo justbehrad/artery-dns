@@ -329,8 +329,7 @@ fn client_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.R
     if !cfg.socks_listen.starts_with("127.0.0.1") && cfg.socks_user.len() == 0 {
         artery.log.warn("socks_listen ${cfg.socks_listen} is not loopback-bound and has no auth — anyone on your network can use this tunnel")
     }
-    let budget = artery.config.uplink_budget(cfg.domain)
-    artery.log.info("artery client v2: domain=${cfg.domain} query_payload=${cfg.query_payload}/${budget} resolvers=${cfg.resolvers.len()} mode=${cfg.mode} pad=${cfg.pad_pow2} compress=${cfg.compress}")
+    artery.log.info("artery client v2: domain=${cfg.domain} bytes_per_query=${artery.config.uplink_mtu(cfg.domain, cfg.query_payload)} resolvers=${cfg.resolvers.len()} mode=${cfg.mode} pad=${cfg.pad_pow2} compress=${cfg.compress}")
     artery.client.run(cfg)?
 }
 

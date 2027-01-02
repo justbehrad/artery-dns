@@ -917,9 +917,7 @@ pub fn run(move cfg: artery.config.ClientConfig) -> u8 needs { std.sys.Net, std.
     let poll = std.sys.Poll.open() catch {
         std.sys.IoError { .. } => die_poller("artery: cannot open poll queue")
     }
-    let budget = artery.config.uplink_budget(cfg.domain)
-    let wanted = std.num.min(cfg.query_payload, budget)
-    let mtu = std.num.clamp(wanted, 20, 200)
+    let mtu = artery.config.uplink_mtu(cfg.domain, cfg.query_payload)
     let mode = if cfg.mode == "roundrobin" {
         artery.balancer.MODE_ROUNDROBIN
     } else if cfg.mode == "mirror" {

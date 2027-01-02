@@ -62,7 +62,7 @@ pub struct ClientConfig {
     pub resolvers: Vec<str> = Vec.new()  // bare / "udp://host:port" / "tcp://host:port"
     pub mode: str = "failover"     // failover | roundrobin | mirror | aggregate
     pub mirror_k: u64 = 2
-    pub query_payload: u64 = 110   // uplink plaintext bytes per DNS query (validated vs budget)
+    pub query_payload: u64 = 0     // largest plaintext per DNS query; 0 = as much as the domain allows
     pub down_payload: u64 = 1100   // TXT payload the client can parse per reply
     pub edns_size: u16 = 1232
     pub window: u64 = 32           // max in-flight packet cap (congestion ceiling)
@@ -340,9 +340,41 @@ pub fn uplink_budget(domain: str) -> u64 {
     chars_to_payload(budget_chars(budget))
 }
 
-/// Name of the uplink budget check used in error messages.
-pub fn budget_for(domain: str) -> u64 {
-    uplink_budget(domain)
+/// Plaintext a DATA datagram needs besides its stream bytes: kind(1) seq(4)
+/// stream(2) offset(4) flags(1).
+pub const DATA_HEADER: u64 = 12
+
+/// The smallest plaintext budget the tunnel works with: a HELLO or an ACK is 17
+/// bytes, and DATA should carry at least as much as its own header.
+pub const MIN_PLAINTEXT: u64 = 32
+
+/// Stream bytes one uplink query may carry: the domain's budget, lowered by
+/// `query_payload` when set, minus the DATA header.
+pub fn uplink_mtu(domain: str, query_payload: u64) -> u64 {
+    let budget = uplink_budget(domain)
+    let plain = if query_payload == 0 || query_payload > budget { budget } else { query_payload }
+    if plain > DATA_HEADER { plain - DATA_HEADER } else { 0 }
+}
+
+test "a full DATA packet fits the query name for every domain" {
+    // The header was not subtracted: 110 stream bytes made a 122-byte
+    // plaintext and a 260-byte name for t.yourdomain.com. Names end at 255, so
+    // every resolver dropped it, and no upload larger than one packet finished.
+    for domain in ["t.io", "t.example.com", "t.yourdomain.com", "tunnel.some-longer-name.example.co.uk"] {
+        for query_payload in [0u64, 60, 110, 5000] {
+            let mtu = uplink_mtu(domain, query_payload)
+            assert mtu >= MIN_PLAINTEXT - DATA_HEADER
+            // key_id(1) seq(4) plaintext tag(16), then base32, labels, domain.
+            let framed = Vec.filled<u8>(1 + 4 + DATA_HEADER + mtu + 16, 7u8)
+            let name = std.bytes.Bytes.new()
+            let used = artery.dnsmsg.push_qname(mut name, "abcdefgh", artery.b32.encode(framed.view_of()), domain, 253)
+            assert used <= 253
+            if query_payload == 0 {
+                assert used + 4 > 253 // and nothing is wasted
+            }
+        }
+    }
+    assert uplink_mtu("t.example.com", 60) == 48
 }
 
 /// Applies a named profile:
@@ -433,12 +465,11 @@ pub fn validate_client(cfg: ClientConfig) -> Vec<str> {
             problems.push("bad resolver entry: ${r} (use ip, ip:port, udp://, tcp://, tls:// (DoT) or https:// (DoH))")
         }
     }
-    let budget = uplink_budget(cfg.domain)
-    if cfg.query_payload > budget {
-        problems.push("query_payload ${cfg.query_payload} exceeds the ${budget}-byte budget for domain ${cfg.domain}; lower query_payload (scan's max_ping reports this) or use a shorter domain")
+    if domain_ok(cfg.domain) && uplink_budget(cfg.domain) < MIN_PLAINTEXT {
+        problems.push("the tunnel domain ${cfg.domain} is too long: it leaves no room for data in a DNS name; use a shorter one")
     }
-    if cfg.query_payload < 8 {
-        problems.push("query_payload below 8 bytes cannot carry any datagram")
+    if cfg.query_payload != 0 && cfg.query_payload < MIN_PLAINTEXT {
+        problems.push("query_payload must be 0 (automatic) or at least ${MIN_PLAINTEXT} (got ${cfg.query_payload})")
     }
     if cfg.down_payload > 65000 {
         problems.push("down_payload above 65000 overflows the DNS TXT length field")
@@ -842,7 +873,7 @@ pub fn default_client_cfg() -> ClientConfig {
         resolvers: Vec.new(),
         mode: "failover",
         mirror_k: 2,
-        query_payload: 110,
+        query_payload: 0,
         down_payload: 1100,
         edns_size: 1232,
         window: 32,
@@ -902,9 +933,16 @@ test "client config validation" {
     mut_bad.domain = "t.yourdomain.com"
     mut_bad.psk = b64_encode(Vec.filled<u8>(32, 9u8))
     mut_bad.resolvers = ["1.1.1.1"].to_vec()
+    mut_bad.query_payload = 7
+    assert validate_client(mut_bad).len() == 1
+    // More than the domain allows is a limit that never applies, not an error.
     mut_bad.query_payload = 500
-    let probs = validate_client(mut_bad)
-    assert probs.len() == 1
+    assert validate_client(mut_bad).len() == 0
+    // A domain that fills the name leaves nothing for data.
+    mut_bad.query_payload = 0
+    let label = Vec.filled<u8>(60, 97u8).to_str()?
+    mut_bad.domain = "${label}.${label}.${label}.com"
+    assert validate_client(mut_bad).len() == 1
 }
 
 test "dial_timeout_ms validation bounds both configs" {

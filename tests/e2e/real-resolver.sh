@@ -171,6 +171,16 @@ GOT=$(curl -fsS --max-time 30 "${SOCKS[@]}" http://127.0.0.1:18080/) || fail "no
 [[ "$GOT" == "hello from origin" ]] || fail "wrong body: $GOT"
 ok "HTTP over SOCKS5 through a real resolver"
 
+step "transfers in both directions, byte for byte"
+want() { python3 -c "import hashlib,random,sys; print(hashlib.sha256(random.Random($1).randbytes($1)).hexdigest())"; }
+GOT=$(curl -fsS --max-time 60 "${SOCKS[@]}" http://127.0.0.1:18080/r/300000 | sha256sum | cut -d' ' -f1)
+[[ "$GOT" == "$(want 300000)" ]] || fail "300 kB download damaged or incomplete"
+ok "300 kB download intact"
+head -c 40000 /dev/urandom >"$W/up.bin"
+GOT=$(curl -fsS --max-time 90 "${SOCKS[@]}" -H 'Expect:' --data-binary @"$W/up.bin" http://127.0.0.1:18080/sha) || fail "upload did not finish"
+[[ "$GOT" == "$(sha256sum "$W/up.bin" | cut -d' ' -f1) 40000" ]] || fail "40 kB upload damaged: $GOT"
+ok "40 kB upload intact"
+
 step "a second client at the same time"
 python3 - "$W" <<'PY'
 import json, sys

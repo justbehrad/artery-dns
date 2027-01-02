@@ -58,7 +58,7 @@ print(json.dumps({
   "socks_listen": "127.0.0.1:11080", "http_listen": "127.0.0.1:11081",
   "domain": "t.example.test", "psk": "",
   "resolvers": ["127.0.0.1:15353"], "mode": "failover",
-  "query_payload": 110, "down_payload": 1100, "edns_size": 1232,
+  "down_payload": 1100, "edns_size": 1232,
   "window": 32, "initial_window": 4, "poll_ms": 50, "timeout_ms": 1500,
   "scan_interval_ms": 0, "hud": False, "log_level": "info",
 }))

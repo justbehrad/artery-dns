@@ -12,7 +12,7 @@
   ],
   "mode": "failover",
   "mirror_k": 2,
-  "query_payload": 110,
+  "query_payload": 0,
   "down_payload": 1100,
   "edns_size": 1232,
   "window": 32,

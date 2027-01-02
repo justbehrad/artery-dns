@@ -51,8 +51,11 @@ pub struct SavedHistory {
     pub results: Vec<SavedScan>
 }
 
-/// Minimum meaningful probe payload (DATAGRAM header alone is ~5 bytes).
+/// Minimum meaningful probe payload.
 pub const MIN_PROBE: u64 = 24
+
+/// Datagram header in front of a PING's echo bytes: kind(1) seq(4).
+const PING_HEADER: u64 = 5
 
 /// One blocking probe exchange: send `query` to `addr`, wait up to
 /// `timeout_ms` for a DNS reply. Returns (got_reply, reply_bytes, rtt_ms).
@@ -124,7 +127,7 @@ fn exchange(udp: std.os.Fd, addr: std.sys.SocketAddr, query: [u8], timeout_ms: u
 /// Builds a tunnel query (v2 framing: key_id | seq | ciphertext in the QNAME).
 fn build_tunnel_query(key_id: u8, cid: [u8; 5], cid_label: str, keys: artery.cryptoutil.SessionKeys, d: artery.wire.Datagram, domain: str, budget: u64) -> Option<std.bytes.Bytes> needs { std.sys.Random } {
     let body = artery.wire.encode(d)
-    if body.len() + artery.cryptoutil.TAG_LEN > budget {
+    if body.len() > budget {
         // Caller asked for a datagram that cannot fit the per-domain budget.
         return .None
     }
@@ -368,7 +371,7 @@ fn probe_one(udp: std.os.Fd, addr: std.sys.SocketAddr, move addr_str: str, domai
     if mut_res.tunnel_ok {
         let budget = artery.config.uplink_budget(domain)
         let mut_lo: u64 = 0
-        let mut_hi: u64 = if budget > 5 + MIN_PROBE { budget - 5 } else { 0 }
+        let mut_hi: u64 = if budget > PING_HEADER + MIN_PROBE { budget - PING_HEADER } else { 0 }
         while mut_lo < mut_hi {
             let mid = (mut_lo + mut_hi + 1) / 2
             let echo = Vec.filled<u8>(mid, 7u8)
@@ -401,7 +404,8 @@ fn probe_one(udp: std.os.Fd, addr: std.sys.SocketAddr, move addr_str: str, domai
                 mut_hi = mid - 1
             }
         }
-        mut_res.max_ping = mut_lo
+        // Reported as plaintext bytes per query, the unit of `query_payload`.
+        mut_res.max_ping = if mut_lo > 0 { mut_lo + PING_HEADER } else { 0 }
     }
     mut_res
 }
@@ -444,7 +448,7 @@ fn print_results(results: Vec<ScanResult>, csv: bool) needs { std.sys.Stdio } {
     }
     let usable = count_usable(results)
     if usable > 0 {
-        artery.log.info("scan: ${usable} of ${results.len()} resolvers reached the tunnel end-to-end — put those into client.json (query_payload <= the smallest max_query)")
+        artery.log.info("scan: ${usable} of ${results.len()} resolvers reached the tunnel end-to-end — put those into client.json")
     } else {
         artery.log.error("scan: no resolver reached the tunnel end-to-end; see docs/TROUBLESHOOTING.md")
     }

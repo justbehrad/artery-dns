@@ -70,7 +70,7 @@ pub fn build_plan(answers: SetupAnswers) -> SetupPlan {
         return SetupPlan { ok: false, error: "bad_resolver", error_detail: mut_bad_resolver }
     }
     let budget = artery.config.uplink_budget(answers.domain)
-    if budget == 0 {
+    if budget < artery.config.MIN_PLAINTEXT {
         return SetupPlan { ok: false, error: "domain_budget_zero", error_detail: answers.domain.clone() }
     }
     let server = artery.config.ServerConfig {
@@ -81,16 +81,12 @@ pub fn build_plan(answers: SetupAnswers) -> SetupPlan {
     }
     let server_compact = std.json.encode<artery.config.ServerConfig>(server)
     let server_pretty = std.json.format_pretty(server_compact.clone()) catch { std.json.Bad {} => server_compact }
-    // Keep the uplink payload inside the domain budget (110 is the usual
-    // default; shorter domains get a smaller payload instead of a dead config).
-    let query_payload = if budget < 110 { budget } else { 110 }
     let client = artery.config.ClientConfig {
         socks_listen: "127.0.0.1:1080",
         http_listen: "127.0.0.1:8080",
         domain: answers.domain.clone(),
         psk: answers.psk_b64.clone(),
         resolvers: answers.resolvers.clone(),
-        query_payload: query_payload,
         lang: answers.lang.clone(),
     }
     let client_compact = std.json.encode<artery.config.ClientConfig>(client)
@@ -371,7 +367,7 @@ test "build plan generates parseable configs and artifacts" {
     assert plan.next_steps_fa.len() > 0
     assert plan.next_steps_fa != plan.next_steps_en
     assert plan.next_steps_en.contains("t.example.com")
-    // The budget message stays truthful: query_payload fits the domain budget.
+    // The reported budget is the domain's; query_payload stays automatic.
     assert plan.budget == artery.config.uplink_budget("t.example.com")
     let server: artery.config.ServerConfig = try {
         std.json.decode<artery.config.ServerConfig>(plan.server_json)?
@@ -386,7 +382,7 @@ test "build plan generates parseable configs and artifacts" {
         std.json.Bad {} => artery.config.default_client_cfg()
     }
     assert client.resolvers.len() == 3
-    assert client.query_payload <= plan.budget
+    assert client.query_payload == 0
     assert client.lang == "en"
     // The generated client config passes full validation.
     assert artery.config.validate_client(client).len() == 0
