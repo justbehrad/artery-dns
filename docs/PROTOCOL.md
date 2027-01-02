@@ -1,44 +1,68 @@
-# Artery wire protocol v2
+# Artery wire protocol v3
 
-This document specifies the on-the-wire format so independent implementations
-can interoperate. Everything here is implemented in `src/wire.blood`,
-`src/cryptoutil.blood` and `src/sess.blood`.
+The on-the-wire format, for independent implementations and for reading the code.
+Implemented in `src/frame.blood` (what travels in DNS), `src/wire.blood` (datagrams),
+`src/cryptoutil.blood` (keys, AEAD), `src/sess.blood` (reliability),
+`src/server_session.blood` and `src/client_session.blood` (the two ends).
 
-**What changed from v1** (v1 and v2 can never interoperate — the KDF binds the
-protocol version byte):
+**Versions do not mix.** The version byte is part of the key derivation, so a v2
+client and a v3 server cannot even read each other's packets. Update both ends.
 
-- Uplink framing carries a `key_id` byte (multi-PSK servers).
-- The KDF binds `0x02`; the AAD binds the sequence number (`cid || seq`).
-- HELLO_ACK rides the DATA band at the sender's next sequence (no more window
-  desync on re-HELLO); OPEN results, ACKs and PONGs use a dedicated control
-  band; BYE carries the stream id in its payload.
-- The SACK mask covers `base+1 .. base+64` (v1 covered only 63 slots).
-- DATA flags gained PADDED (power-of-two size shaping) and COMPRESSED (raw
-  deflate) bits.
-- Servers honor the client's `down_hint`, advertise EDNS limits, set TC on
-  truncation, and answer unknown-session DATA with an implicit re-HELLO.
-- TCP/53 is a first-class transport (`tcp://` resolver entries, `listen_tcp`).
+What changed from v2:
 
-## Transport
+- Query names carry one run of base32 (no separate session label), nothing in front of
+  the ciphertext is recognisable any more, and a poll fits one label.
+- The plaintext no longer repeats the sequence number (4 bytes saved per packet).
+- A session exists only because of a HELLO. Anything else for an unknown session is
+  answered with RESET, and the client starts a new session at once.
+- Retransmissions repeat the sealed bytes exactly, under a different query name.
+- ACKs can pause single streams (flow control).
+- The server answers a query at once if it has anything to say, otherwise it holds the
+  query for a moment (long polling), and it repeats its answer when a resolver repeats
+  the question.
 
-Tunnel datagrams ride in standard DNS messages from the client to recursive
-resolvers, which forward them to the authoritative nameserver (the VPS):
+## In DNS
 
-- **Uplink** (client → server): a TXT query. The QNAME is
-  `<cid-label>.<payload-labels...>.<tunnel-domain>` where
-  - `cid-label` = base32 of a 5-byte session id (8 chars, RFC 4648),
-  - `payload-labels` = base32 of the framed payload, split at 63 chars,
-  - QNAME wire budget: 253 bytes total. The client computes the exact per-domain
-    plaintext budget at startup (`artery.config.uplink_budget`) and refuses
-    configs whose `query_payload` cannot fit — payloads are never trimmed.
-  The question type is TXT, class IN, EDNS0 OPT record advertising `edns_size`.
-  The query id is random per query (blind off-path injection of forged rcodes
-  cannot target a session).
-- **Downlink** (server → client): the TXT answer rdata carries raw bytes
-  (no base32 — the reply path keeps its full 8 bits per byte), split into
-  strings of at most 255 bytes. Every query gets exactly one reply, and every
-  reply carries exactly one datagram: a resolver forwards the first reply and
-  drops the rest.
+Tunnel datagrams travel in ordinary DNS messages from the client to recursive resolvers,
+which pass them on to the authoritative server of the tunnel domain.
+
+**Uplink** (client → server): a `TXT` query, class `IN`, with an EDNS0 OPT record and a
+random id. Its name is
+
+```
+bytes = (cid(5) | key_id(1) | seq(4, BE))  XOR  tag[0..10]
+        | ciphertext | tag(16)
+name  = base32(bytes), lowercase RFC 4648 without padding, in labels of 63 characters,
+        followed by the tunnel domain
+```
+
+Base32 decoding ignores case: resolvers randomise it (DNS 0x20). At most 253 bytes of the
+255 a name may have are used, so the largest plaintext is
+`floor(chars * 5 / 8) - 26`, where `chars` is the largest number with
+`chars + ceil(chars / 63) <= 253 - len(domain in wire format)`. That is 120 bytes for
+`t.example.com`.
+
+**A repeated datagram** keeps its bytes (same nonce, so it must) but gets another name: a
+first label of one character, the base32 digit of `n - 1` for the n-th repeat (n = 1..32),
+and the other labels rotated left by `n`. A resolver that is still busy with the first
+query would otherwise answer the second one from it. Names reach 255 bytes this way.
+
+**Downlink** (server → client): the TXT record holds
+
+```
+(seq(4, BE) XOR tag[0..4]) | ciphertext | tag(16)
+```
+
+as raw bytes, split into strings of up to 255. Every query gets exactly one answer with
+exactly one datagram: a resolver forwards the first answer and drops the rest. The client
+must try every TXT record it gets; some resolvers add their own.
+
+The XOR with the tag is not encryption. It removes the constant prefix and the counter
+that would otherwise mark every packet of a session.
+
+An ACK without paused streams comes to 39 bytes, exactly one label of 63 characters. That
+matters with resolvers that minimise names (RFC 9156): BIND, for one, asks for the last
+label on its own first if there is more than one, which costs another round trip.
 
 ### The server as a name server
 
@@ -47,16 +71,14 @@ implements what they check; `tests/e2e/real-resolver.sh` proves it against
 Unbound and BIND.
 
 - The question section repeats the query's question byte for byte, letter case
-  included (resolvers randomise the case, "DNS 0x20"). The answer's owner name
-  is a compression pointer to it.
+  included. The answer's owner name is a compression pointer to it.
 - `AA` is set, `RA` is clear, `RD` and the opcode are copied. A query with an
   OPT record gets a reply with one.
 - The whole reply fits `min(edns_size, the query's advertised UDP size)`, or 512
-  bytes for a query without EDNS0, or 65535 over TCP. DATA datagrams are sized
-  for the longest possible question, so a retransmission fits any later query
-  from the same kind of requester. They are never cut: a shortened datagram does
-  not decrypt. If one still cannot fit, the reply is empty with `TC` set and the
-  resolver repeats the query over TCP.
+  bytes for a query without EDNS0, or 65535 over TCP. New DATA is cut to fit. A
+  datagram that has to be repeated and does not fit waits for a query with more
+  room; after six misfits the reply is empty with `TC` set and the resolver
+  repeats the query over TCP.
 - Queries for the tunnel domain itself: `NS` (when `ns_host` is configured) and
   `SOA` are answered, everything else is NOERROR without data. NXDOMAIN at the
   apex would tell a resolver that no name below it exists either (RFC 8020).
@@ -64,233 +86,188 @@ Unbound and BIND.
   SOA. This is also what QNAME-minimising resolvers see for their shortened
   question, after which they ask for the full name.
 - Names outside the tunnel domain: REFUSED.
+- **The same question again** within 3 seconds gets the same answer, bit for bit. A
+  resolver asks again when our answer got lost or took too long; a fresh answer would
+  leave a hole where the lost one was.
+- **Holding.** A UDP query that finds nothing to say waits up to `hold` for something. The
+  next query of the session, new data, or the deadline ends the wait. `hold` starts at
+  200 ms and moves between 20 and 500 ms: shorter when a resolver repeats its question
+  meanwhile, slowly longer while none does.
 
-### Transports per resolver
+### Resolvers
 
-Resolver entries: `udp://ip:port` (default), `tcp://ip:port`, or bare
-`ip[:port]` (UDP). TCP framing is RFC 7766 (2-byte big-endian length prefix).
-A client that sees 4 consecutive silent timeouts on a UDP resolver
-automatically tries the same resolver over TCP/53 and remembers the working
-transport (reverting after 4 TCP failures). Servers open a TCP listener when
-`listen_tcp` is set; TCP conns idle > 30 s are collected.
+Entries: `udp://ip:port` or bare `ip[:port]`, `tcp://ip:port` (RFC 7766 framing),
+`tls://host[:port]` (DoT, RFC 7858, default port 853) and `https://host[:port][/path]`
+(DoH, RFC 8484, default `/dns-query`; `POST` with `application/dns-message` over
+HTTP/1.1). A UDP resolver that stays silent is tried over TCP, and the client remembers
+what works. TCP, DoT and DoH connections stay open and are reused. TLS certificates are
+checked against the system's trust store; without one the client refuses to start.
 
-TLS transports (A4) ride the same DNS messages inside TLS 1.3:
-
-- `https://host[:port][/path]` — **DoH** (RFC 8484). Default port 443, path
-  `/dns-query`. One GET per exchange: `GET <path>?dns=<base64url(query wire)>`
-  with `Host`, `Accept: application/dns-message`, `Connection: close` (ALPN
-  `http/1.1`). The reply must answer HTTP 200; the DNS message is the
-  Content-Length-bounded body, or read-to-end when no Content-Length is
-  present. There is no base32/base64 around the tunnel payload beyond the
-  `?dns=` parameter encoding — the same wire bytes as the UDP path.
-- `tls://host[:port]` — **DoT** (RFC 7858). Default port 853. RFC 7766
-  framing inside TLS, one query per connection, closed after the reply
-  (RFC 9150: no ALPN offer).
-- Both resolve the entry's hostname once at startup; SNI always carries the
-  hostname (never the IP), certificate chains are validated against the OS
-  trust store, and startup fails loudly when a TLS resolver is configured
-  without a usable trust store. A failed or timed-out TLS exchange strikes
-  the resolver exactly like a UDP timeout, so pool rotation is uniform.
-
-## Framing
-
-Framed uplink payload (after base32):
-
-```
-u8   key_id            — cryptoutil.key_id(psk): selects the PSK row
-u32  seq      (BE)     — also the AEAD nonce input
-bytes blob           — ciphertext || 16-byte GCM tag
-```
-
-Downlink TXT rdata has the same shape minus `key_id`.
-
-The decrypted `blob` is one **datagram**:
+## Datagrams
 
 ```
 u8   kind
-u32  seq             (BE)
-DATA       u16 stream_id, u32 offset, u8 flags, bytes payload
-HELLO      u8 version=2, u64 ts_ms (BE), u8 flags, u16 down_hint (BE)
-HELLO_ACK  u64 ts_ms (BE), u8 flags
-ACK        u32 base (BE), u64 mask (BE)
-OPEN_OK / OPEN_ERR   u16 stream_id (BE), u8 reason
-PING / PONG          bytes echo payload
-BYE        u16 stream_id (BE)
+DATA       u16 stream, u32 offset, u8 flags, payload
+ACK        u32 base, u64 mask, then u16 per paused stream
+HELLO      u8 version = 3, u64 ts_ms, u8 flags (bit 0 = PROBE), u16 down_hint
+HELLO_ACK  u64 ts_ms, u8 flags (bit 0 = CLOCK), with CLOCK also u64 server_ms
+PING/PONG  echo payload
+OPEN_ERR   u16 stream, u8 reason
+BYE        u16 stream
+RESET      (empty)
 ```
 
-Kinds: `1=DATA 2=ACK 3=HELLO 4=HELLO_ACK 5=PING 6=PONG 7=OPEN_OK 8=OPEN_ERR
-9=BYE`. DATA flags: bit0 = EOF, bit1 = PADDED, bit2 = COMPRESSED. OPEN_ERR
-reasons: 1 dial fail, 2 bad target, 3 unsupported, 4 egress blocked, 5 stream
-limit.
+All numbers are big-endian. Kinds: `1 DATA, 2 ACK, 3 HELLO, 4 HELLO_ACK, 5 PING, 6 PONG,
+7 (reserved, was OPEN_OK), 8 OPEN_ERR, 9 BYE, 10 RESET`. DATA flags: bit 0 EOF, bit 1
+PADDED, bit 2 COMPRESSED. Reasons: 1 dial failed, 2 bad target, 3 unsupported, 4 egress
+blocked, 5 too many streams.
 
-## Sequence spaces
+## Keys
 
-- **DATA band** (`1, 2, 3, ...`): HELLO and every DATA packet (and scanner
-  MTU PINGs). The receiver keeps a window (`next_seq` + 64-bit SACK mask),
-  senders retransmit on RTO, and HELLO consumes a DATA sequence number.
-- **Control band** (`0x80000001, 0x80000002, ...`): ACK, PONG, OPEN results —
-  fire-and-forget, never windowed. Client keepalive PINGs also ride this band
-  (`sess.make_ctrl_ping`) so they can never wedge the window.
-- **PONG band** (`0xB0000000 | counter`): stateless PONGs use a per-cid
-  counter LRU so the same nonce is never reused for different plaintexts.
-  PONG matching is by echoed payload, never by seq.
-- **HELLO_ACK** rides the DATA band at the sender's next `alloc_seq` — so a
-  client that resets its receive window to `hello_ack.seq + 1` stays
-  consistent BOTH on fresh sessions and on re-HELLO over a surviving session.
-- All sequence comparisons use RFC-1982 serial-number arithmetic; a client
-  nearing the control band (seq ≥ 0x7F000000) forces a fresh re-HELLO.
-
-## Crypto
-
-One pre-shared key (32 bytes, `artery keygen`) and a per-session random 5-byte
-`cid` derive two direction keys with keyed BLAKE2b:
+One pre-shared key (32 bytes, `artery keygen`) and the random 5-byte session id `cid`:
 
 ```
-k_up   = BLAKE2b-512(key = psk, data = "artery/v2/up"   || 0x02 || cid, 32 bytes)
-k_down = BLAKE2b-512(key = psk, data = "artery/v2/down" || 0x02 || cid, 32 bytes)
+k_up   = BLAKE2b(key = psk, data = "artery/v3/up"   | 0x03 | cid, 32 bytes)
+k_down = BLAKE2b(key = psk, data = "artery/v3/down" | 0x03 | cid, 32 bytes)
+key_id = BLAKE2b(key = psk, data = "artery/v3/keyid", 32 bytes)[0]
 ```
 
 Every datagram is sealed with AES-256-GCM:
 
 ```
-nonce = dir(1B) || cid(5B) || seq(4B, BE) || 00 00     (12 bytes)
-aad   = cid(5B) || seq(4B, BE)                         (9 bytes)
+nonce = dir(1) | cid(5) | seq(4, BE) | 00 00        dir: 1 up, 2 down
+aad   = cid(5) | seq(4, BE)
 ```
 
-The AAD binds each ciphertext to the exact QNAME slot AND the framing
-sequence, so relabeling or re-slotting a captured packet fails the tag even
-before replay checks. The GCM tag makes forged/hijacked answers detectable.
+`key_id` lets a server with several PSKs pick the right one; if two share it, the server
+tries each. Sessions are keyed by `(key_id, domain, cid)`.
 
-**key_id** = `BLAKE2b-256(key = psk, data = "artery/v2/keyid")[0]` — derived
-independently on both sides; no id configuration is needed. Servers keep a
-table of configured PSKs (`psks` entries plus the legacy `psk`), select the
-row by the framing key_id, and key sessions by `(key_id, domain, cid)` — two
-tunnel domains and two PSKs can share a cid without colliding.
+**A (key, nonce) pair is never used for two different plaintexts.** The keys depend only
+on the PSK and the `cid`, so each side must never reuse a sequence number with a `cid`:
+
+- The client draws a new random `cid` for every session.
+- The server may forget a session (restart, idle, evicted) and meet the same `cid` again.
+  It therefore starts both of its bands at a point derived from the wall clock in
+  milliseconds, and the counter for answers without a session likewise.
+- A retransmission seals the very same bytes.
+
+## Sequence numbers
+
+| Band | Used for |
+|---|---|
+| `1 .. 0x7EFFFFFF` | DATA, the opening HELLO, HELLO_ACK. Acknowledged and repeated |
+| `0x80000000 ..` | ACK, PING, BYE, OPEN_ERR, a HELLO on a live session. Sent once, never windowed |
+| `0xB0000000 ..` | everything the server says without a session: PONG, RESET, HELLO_ACK with CLOCK |
+
+Comparisons use serial number arithmetic (RFC 1982). A side that runs out of numbers ends
+the session; the client opens another one.
+
+## Opening a session
+
+1. The client sends HELLO in the DATA band, to several resolvers at once, with a new
+   timestamp every time (so no cache can answer it), 1, 2, then every 3 seconds.
+2. The server checks the version and that `ts_ms` is within 120 seconds of its own clock.
+   Otherwise, and for every HELLO with PROBE, it creates nothing and answers HELLO_ACK
+   with CLOCK: the echoed `ts_ms` and its own time. A client whose clock is wrong corrects
+   for it and tries again; the scanner uses the same answer as proof that the path works.
+3. A HELLO for a session that is gone, not newer than the last one seen for that `cid`, is
+   a replay or very late: RESET.
+4. Otherwise the session is created, or found, and answered with HELLO_ACK. Its `ts_ms` is
+   the session's creation time and identifies it: the client that sees another value later
+   knows that the server lost its session. All HELLOs of a session get the same answer.
+5. HELLO_ACK takes the first slot of the server's DATA band; the client's receive window
+   starts after it.
+
+Any other datagram for an unknown session is answered with RESET. The client then opens a
+new session and moves the streams into it of which nothing has been acknowledged; the
+others are closed.
+
+Idle sessions are dropped after 10 minutes, and the least recently used one goes when
+`max_sessions` is reached.
 
 ## Reliability
 
-- Streams are byte-pipes: the sender fragments stream bytes into DATA packets
-  no larger than the negotiated uplink MTU (client) / reply budget (server).
-- The receiver ACKs with `base` (every DATA seq below it is received) plus a
-  64-bit `mask` covering `base+1 .. base+64` (bit i ↔ base+1+i).
-- RTT is sampled per-resolver from first-try packets; RTO =
-  `clamp(srtt + 4·rttvar, rto_min_ms, rto_max_ms)`, doubled per
-  retransmission. A third duplicate ACK fast-retransmits the base packet.
-- **Congestion control**: AIMD — the window grows toward `window` per clean
-  RTT from `initial_window`, and halves (floor `initial_window`) on RTO loss.
-  Both ends honor their configured `window` (v1 ignored it).
-- **Backpressure**: app-side reads pause while a stream's buffer exceeds
-  `window × mtu × 2`, resuming at half.
-- **EOF**: a DATA flag; a stream whose buffer is empty but whose EOF is
-  pending emits ONE zero-payload EOF packet. Receivers set `eof_offset =
-  off + payload.len()` — an out-of-order EOF packet can never strand bytes.
-- **4 GiB per stream**: byte counters are 64-bit; crossing the limit completes
-  the stream gracefully (documented limit).
-- Idle poll backs off (2 s → 5 s → … → `idle_backoff_max_ms`) and all timers
-  carry ±30% jitter — a client during a blackout does not beep on a fixed
-  schedule.
+- The receiver stores a DATA packet in its stream the moment it arrives, in order or not,
+  and only then acknowledges it. `base` is the first slot it has not seen, bit `i` of
+  `mask` stands for slot `base + 1 + i`. A lost packet delays only its own stream.
+- The sender keeps at most `window` packets in flight (64 at most) and never gets more
+  than 64 slots ahead of the oldest unacknowledged one.
+- A packet is lost when one that was sent clearly later (a quarter of the round trip, or
+  twice its variation) has arrived, or when the timeout
+  `clamp(srtt + 4 * rttvar, rto_min_ms, rto_max_ms)` is over; the timeout doubles per try
+  up to `rto_max_ms`.
+- Congestion window: slow start from `initial_window` to `window`. Once per round trip
+  with loss it shrinks, to 7/8 while less than 30 % is lost and to a half beyond.
+- EOF is a flag on the packet that empties the stream, or on an empty one. It has a stream
+  offset like any other byte position, so it can arrive in any order.
+- Stream ids are used once per session; both ends remember the finished ones and ignore
+  whatever still arrives for them. A stream carries at most 4 GB per direction.
+- **Flow control.** When more than a certain amount waits for a stream's reader, its id is
+  listed in every ACK until the reader has caught up. The peer sends nothing for listed
+  streams. Each ACK carries the whole list, so the newest one (by sequence number) counts
+  and losing one does no harm.
 
-## Session lifecycle
+What one query brings back, in this order: an ACK that is due (two packets, or one for
+40 ms), a control datagram, a lost packet, new stream data (streams take turns), an ACK.
 
-1. Client picks a random `cid`, derives keys, sends `HELLO` (DATA band,
-   `ts_ms = now`, `down_hint` = max TXT payload it can parse).
-2. Server validates version == 2 and freshness (`0 ≤ now − ts < 120 s`), and
-   the **replay watermark**: a HELLO not newer than the live session's start
-   (or the watermark LRU of GC'd sessions) is silently dropped. Accepted
-   HELLOs create/refresh the session; re-HELLOs requeue unacked downlink so
-   nothing is lost, then reply `HELLO_ACK`.
-3. A datagram that decrypts cleanly for an UNKNOWN session is treated as an
-   **implicit re-HELLO**: the session is recreated, `HELLO_ACK` is sent, and
-   the DATA is processed — a client survives a server restart or GC without
-   waiting for the watchdog. (DATA only: it is the only kind safely anchored
-   to the watermark. Rejected traffic gets silence, not NXDOMAIN.)
-4. The client opens a stream per SOCKS5/HTTP CONNECT: the first bytes are the
-   compact target header (`1B atyp, addr, u16 port`). With `upstream=direct`
-   the server dials the target (IPv4/IPv6/domain; domain resolution and
-   connect are bounded, IP-literal targets skip DNS), answers `OPEN_OK` /
-   `OPEN_ERR` (egress-filtered targets answer reason 4), and relays.
-5. Either side sends `BYE` (payload = stream id) to close; idle sessions are
-   GC'd after 180 s; `max_sessions` is enforced with oldest-eviction.
-6. `max_qps_per_src` token-buckets each source before any crypto runs.
+## Streams
 
-## Padding & compression (sender-side, receiver-transparent)
+The client opens a stream per SOCKS5 or HTTP connection by sending on it. The first bytes
+name the target: `u8 atyp`, the address (`1`: 4 bytes, `3`: length and name, `4`: 16 bytes),
+`u16 port`. With `upstream = "direct"` the server resolves the name, checks the address
+(`allow_targets`, `blocked_targets`, private addresses only with `allow_private_targets`) and
+connects, trying the addresses in turn. Bytes that arrive meanwhile wait.
 
-- **PADDED** (flag bit 1, config `pad_pow2`, default on): the plaintext
-  (12-byte DATA header + payload) is grown with zeros to the next
-  power-of-two size (32, 64, 128 … capped by the MTU), with the pad length in
-  the last plaintext byte. Already-pow2 and non-fitting datagrams are skipped.
-  Query sizes collapse into pow2 buckets, blunting size fingerprinting.
-- **COMPRESSED** (flag bit 2, config `compress`, default off): payloads ≥ 48 B
-  are raw-deflate'd when it actually saves bytes. Receivers inflate before
-  reassembly. Compression runs before padding (the padded size stays pow2).
+If that fails the client gets OPEN_ERR with the reason, and EOF on the stream, which
+unlike OPEN_ERR is repeated until it arrives. EOF from the server means that the target has
+closed. EOF from the client is passed on as a half-close once everything before it is out.
+BYE ends a stream in both directions; the client sends it when an app goes away. It is not
+acknowledged, so it is sent three times, and again if data still comes in for the stream.
+
+## Padding and compression
+
+- **PADDED** (`pad_pow2`, on by default): the plaintext (8-byte header and payload) grows
+  with zeros to the next power of two, 32 at least, if that fits. The last byte is the
+  number of zeros before it.
+- **COMPRESSED** (`compress`, off by default): payloads from 48 bytes on are deflated when
+  that saves anything. Compression comes before padding.
+
+Both happen once, when the packet is made, never on a retransmission.
 
 ## Scanner probes
 
-`artery scan` uses the same protocol with three probes:
+1. A random name below the domain. Any valid answer shows that the resolver answers.
+2. HELLO with PROBE. HELLO_ACK with CLOCK must decrypt and echo the exact timestamp; a
+   recorded answer cannot.
+3. PINGs of growing size, answered without a session. The largest one that comes back is
+   the plaintext this path carries per query.
 
-1. **plain** — a TXT query for a random name; the NS answers NXDOMAIN. The
-   scanner records the rcode (any valid reply = reachable).
-2. **e2e** — an encrypted probe HELLO (flags bit 0): the server replies
-   `HELLO_ACK` **echoing the client's `ts_ms`** and creating no session. The
-   scanner verifies AEAD-open + the exact timestamp echo — a captured reply
-   replay cannot satisfy it (freshness without trusting any clock).
-3. **mtu** — stateless PINGs with binary-searched payloads (24 → budget); the
-   largest echoed size is the per-query budget (`max_ping` / `max_query` in
-   the scan output — `query_payload` must stay at or below it).
+## Test vectors
 
-## Interop test vectors
+Computed by `tests/vectors/v3.py`, a second implementation in Python that shares no code
+with this one, and asserted in `src/wirevectors.blood`. PSK = 32 bytes of `0xAB`, `cid` =
+`0102030405`, domain `t.example.com`, hence `key_id` = `8a`. The first line
+of each pair is the plaintext, the second what travels in DNS.
 
-These byte-exact vectors freeze protocol v2 so an independent implementation
-can verify its framing and crypto offline — no server, no network. They are
-asserted in `src/wirevectors.blood` ("v2 interop vectors" tests).
-
-Fixed inputs:
-
-- **psk** = 32 bytes of `0xAB`
-  (`abababababababababababababababababababababababababababababababab`)
-- **cid** = `0102030405`
-- HELLO **ts_ms** = `1700000000000` (probe flag, `down_hint` = 1232)
-
-| # | Value | Hex / text |
-|---|-------|------------|
-| 1 | `key_id(psk)` | `13` |
-| 2 | `nonce(DIR_UP, cid, seq = 1)` | `010102030405000000010000` |
-| 3 | `seal_up` of `encode(make_hello(seq = 1, ts_ms, HELLO_FLAG_PROBE, 1232))` at seq 1 | `c05645ffdb943ba3a7518c57f31b0afef13e7b6d9cba6c1664ef684d54f94ed41f` |
-| 4 | `seal_up` of `encode(make_ack(seq = 0x80000001, base = 5, mask = 0x0F))` at seq `0x80000001` | `b04878dac91ba4fa24b052f416067d8e54ff106ef3c8cea05543ef7eaff3e04254` |
-| 5 | base32 (lowercase RFC 4648) of the framed uplink `key_id ‖ seq(4 BE) ‖ blob` carrying vector 3 | `cmaaaaabyblel763sq52hj2rrrl7ggyk73yt463nts5gyfte55ue2vhzj3kb6` |
-| 6 | `seal_up` of `encode(sess.make_bye(seq = 0x80000002, stream = 4242))` at seq `0x80000002` — plaintext `09 ‖ 80000002 ‖ 1092` (the stream id rides in the payload; decode zeroes the stream field for non-DATA kinds) | `38946a28385af0aa88bdcc9bbf3db8bf18e3dd6eea32e7` |
-| 7 | `seal_down` of `encode(wire.make_open_result(KIND_OPEN_ERR, stream = 3, REASON_EGRESS_BLOCKED))` at the one-shot downlink seq `0` — plaintext `08 ‖ 00000000 ‖ 0003 ‖ 04` | `5aa557620aa147c929ef1d681f7ef37920a9f970ac0e2dbf` |
-| 8 | `seal_down` of the stateless PONG reply — `encode` of `{kind = KIND_PONG, seq = 0xC0000001, offset = 16, payload = 09×16}` (pong counter band `0xC0000000`; offset is not on the wire for non-DATA kinds) — plaintext `06 ‖ C0000001 ‖ 09×16` | `4857b849fcddc41f7c90a536fb022454baedd45fef2c2b9bddda7265ec7c0de5be62e81540` |
-| 9 | `seal_up` of the padded DATA query — `sess.maybe_pad({KIND_DATA, seq = 2, stream = 7, payload = "hi"}, 1100)`: 32-byte plaintext `01 ‖ 00000002 ‖ 0007 ‖ 00000000 ‖ 02 ‖ 6869 ‖ 00×17 ‖ 11` (flags carry DATA_FLAG_PADDED; last payload byte = pad length 17) | `371efd055e63240f149f09de0820c7617469e88c600c144dd04d146b8e9780bb8971c23ea8db0a29f53263133ad06ea1` |
-| 9b | base32 of the framed uplink `key_id ‖ seq(4 BE = 2) ‖ blob` carrying vector 9 | `cmaaaaacg4pp2bk6mmsa6fe7bhpaqighmf2gt2emmagbitoqjukgxduxqc5ys4och2unwcrj6uzggez22bxkc` |
-
-Checklist for a new implementation:
-
-1. `key_id` = BLAKE2b-256(key = psk, data = `"artery/v2/keyid"`)[0] → `0x13`.
-2. Uplink nonce = `01 ‖ 0102030405 ‖ 00000001 ‖ 0000` (vector 2); seal the
-   17-byte hello plaintext (vector 3) with AES-256-GCM under
-   `k_up = BLAKE2b-512(key = psk, data = "artery/v2/up" ‖ 02 ‖ cid)[..32]`,
-   AAD = `010203040500000001`. You must produce exactly vector 3's
-   ciphertext+tag, and opening it must return the plaintext
-   `02 ‖ 000001a4d5bf0700 ‖ 01 ‖ 04d0` (version, ts, flags, down_hint).
-3. Sealing/opening vector 4 exercises the control band: nonce
-   `01 ‖ cid ‖ 80000001 ‖ 0000`, plaintext
-   `02 ‖ 80000001 ‖ 00000005 ‖ 000000000000000f` (kind, seq, base, mask).
-   Opening under a different seq must fail the tag (AAD binding).
-4. Vector 5 is `base32(13 ‖ 00000001 ‖ <vector-3 bytes>)`.
-5. Vectors 6–8 freeze the remaining control-plane frames: BYE (uplink
-   control band, stream in payload), the OPEN_ERR one-shot downlink (seq 0,
-   `02 ‖ cid ‖ 00000000 ‖ 0000` nonce) and the stateless PONG (downlink
-   pong counter band `0xC0000000`, `02 ‖ cid ‖ C0000001 ‖ 0000`). Each must
-   open under its exact seq only and fail the tag elsewhere.
-6. Vectors 9/9b freeze the padded-query shape: maybe_pad grows a 14-byte
-   datagram to the 32-byte minimum plaintext, sets DATA_FLAG_PADDED and
-   appends the pad-length byte; the framed base32 is what actually rides in
-   the QNAME.
-
-How to regenerate: delete the expected-value asserts (or point them at a
-sentinel) in `src/wirevectors.blood`, then run
-`blood test --engine vm -k "v2 interop" -k GENERATOR` — the crypto runs in the
-VM, so the vectors can be recomputed without a native toolchain. The vectors
-were generated from this implementation on Blood 0.0.30 (std.crypto) and are
-part of the v2 contract: any change here is a protocol change.
+| Datagram | seq | Content | Bytes |
+|---|---|---|---|
+| HELLO | `1` | version 3, ts_ms 1700000000000, PROBE, down_hint 1232 | `03030000018bcfe568000104d0` |
+|  |  | name / TXT | `dluqtfrwobmj3ewno67zscjv2figyryzey5pmg7lbkjdh6sytwjmypnlhmrio7q.t.example.com` |
+| ACK | `0x80000001` | base 5, mask 0x0F | `0200000005000000000000000f` |
+|  |  | name / TXT | `hrpfg54hh3z4pecgayaeawjjwwcw4tm5abrdupk4kbzyfndty6ieo225otc7wmi.t.example.com` |
+| ACK | `0x80000002` | the same, streams 7 and 500 paused | `0200000005000000000000000f000701f4` |
+|  |  | name / TXT | `cla5nl5msazc42rolr74dteoykbhl2yycaarn5nwtegrhq6vvourvmroniwe7er.22lfgw.t.example.com` |
+| BYE | `0x80000003` | stream 4242 | `091092` |
+|  |  | name / TXT | `6na6tsakrgcmy6l3ugk4b4sd5lga6ayezr4xq4allm4fp6a.t.example.com` |
+| DATA | `2` | stream 7, offset 0, "hi" padded to 32 bytes | `0100070000000002686900000000000000000000000000000000000000000015` |
+|  |  | name / TXT | `kb743rcycr5ehj6rfxsjs3rd3uyrnpravknyv46fhealvljxrhdtqmnbbqachyv.6yxhfc7ooyboz46sdu7j6zpi2p2gik.t.example.com` |
+| HELLO_ACK | `41` | created at 1700000000123 | `040000018bcfe5687b00` |
+|  |  | name / TXT | `30f301da33d998ecf1518acdbd4630f301f3fd1fa5d194436929433d0053` |
+| OPEN_ERR | `0x80000001` | stream 3, reason 4 | `08000304` |
+|  |  | name / TXT | `a8cc263a1f3e9e8b28cc263b9acd5a1258264064c538600e` |
+| PONG | `0xB0000001` | 16 bytes of 0x09 | `0609090909090909090909090909090909` |
+|  |  | name / TXT | `2df76481536c7ee30886e7d0e7510b0160ace2b1e59df76480da6d760ba70730710552108f` |
+| HELLO_ACK + CLOCK | `0xB0000002` | echo 1700000000000, server time 1700000000123 | `040000018bcfe56800010000018bcfe5687b` |
+|  |  | name / TXT | `ae9ce83f20a096ee38ec2ff0e59cc4eb7e8316b5bc301e9ce83d192353b94b5efb45e74ee9f0` |
+| RESET | `0xB0000003` |  | `0a` |
+|  |  | name / TXT | `2bac46cd349bac46cee30a6aa18321c4df52286e2d` |

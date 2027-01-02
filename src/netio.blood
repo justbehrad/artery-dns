@@ -1,0 +1,136 @@
+/// Non-blocking socket I/O with the outcome spelled out.
+///
+/// A socket that is merely not ready and a socket that is dead both fail a read
+/// or write. Treating the two alike is how a proxy ends up either dropping live
+/// connections or queueing gigabytes for an app that has gone away.
+namespace artery.netio
+
+pub enum ReadOutcome {
+    Got
+    Closed
+    Wait
+    Failed
+}
+
+pub enum WriteOutcome {
+    /// Everything was written.
+    Drained
+    /// The socket is full; wait until it is writable.
+    Blocked
+    /// The peer is gone.
+    Failed
+}
+
+/// One read of at most `max` bytes onto the end of `into`.
+pub fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> ReadOutcome needs { std.sys.Net } {
+    let n = std.sys.Net.recv_upto(fd, mut into, max) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return .Wait,
+        std.sys.IoError { .. } => return .Failed,
+    }
+    if n == 0 { .Closed } else { .Got }
+}
+
+/// Writes `outbox` until it is empty or the socket is full.
+pub fn write_out(fd: std.os.Fd, mut outbox: std.bytes.Bytes) -> WriteOutcome needs { std.sys.Net } {
+    loop {
+        if outbox.len() == 0 {
+            return .Drained
+        }
+        let n = std.sys.Net.send_from(fd, outbox, 0) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return .Blocked,
+            std.sys.IoError { .. } => return .Failed,
+        }
+        if n == 0 {
+            return .Blocked
+        }
+        outbox.consume(n)
+    }
+}
+
+/// Watches a descriptor for exactly the given readiness, and for nothing at all
+/// when both are false (a level-triggered poll would otherwise report it in a
+/// busy loop).
+pub fn watch(mut poll: std.sys.Poller, raw: u64, token: u64, read: bool, write: bool) needs { std.sys.Poll } {
+    if !read && !write {
+        unwatch(mut poll, raw)
+        return ()
+    }
+    let want = if read && write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if write {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let tok = std.sys.Token { raw: token }
+    let known = try {
+        std.sys.Poll.modify(mut poll, raw.to_i32(), tok, want)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !known {
+        std.sys.Poll.register(mut poll, raw.to_i32(), tok, want) catch { std.sys.IoError { .. } => () }
+    }
+}
+
+pub fn unwatch(mut poll: std.sys.Poller, raw: u64) needs { std.sys.Poll } {
+    std.sys.Poll.deregister(mut poll, raw.to_i32()) catch { std.sys.IoError { .. } => () }
+}
+
+test "a busy socket, a closed one and a dead one are told apart" {
+    provide { std.sys.Net.Live } {
+        let r = exercise_pair() catch { std.sys.IoError { .. } => (false, false, false, false) }
+        assert r.0 // nothing to read yet: Wait, not an error
+        assert r.1 // bytes arrive: Got
+        assert r.2 // the peer finished: Closed
+        assert r.3 // writing to a reset connection: Failed
+    }
+}
+
+/// Drives both ends of a loopback connection through every outcome.
+priv fn exercise_pair() -> (bool, bool, bool, bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move l)
+    let a = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?), Option.None)?
+    defer std.sys.Net.close_quiet(move a)
+    let b = std.sys.Net.accept_nonblocking(l)?
+    let live = exercise_live(a, b) catch { std.sys.IoError { .. } => (false, false, false) }
+    // Closing a socket with unread bytes resets the connection.
+    std.sys.Net.send(b, std.bytes.of_str("unread")) catch { std.sys.IoError { .. } => () }
+    std.sys.Net.close_quiet(move b)
+    std.sys.Net.set_nonblocking(a, true)?
+    let mut_failed = false
+    for _ in 0..1000 {
+        let out = std.bytes.Bytes.new()
+        out.push_str("more")
+        if write_out(a, mut out) is .Failed {
+            mut_failed = true
+            break ()
+        }
+    }
+    (live.0, live.1, live.2, mut_failed)
+}
+
+priv fn exercise_live(a: std.os.Fd, b: std.os.Fd) -> (bool, bool, bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let waits = read_some(b, mut buf, 100) is .Wait
+    std.sys.Net.send(a, std.bytes.of_str("hello"))?
+    let mut_got = false
+    for _ in 0..1000 {
+        if read_some(b, mut buf, 100) is .Got {
+            mut_got = true
+            break ()
+        }
+    }
+    let got = mut_got && buf.len() == 5
+    std.sys.Net.shutdown_write(a)?
+    let mut_closed = false
+    for _ in 0..1000 {
+        if read_some(b, mut buf, 100) is .Closed {
+            mut_closed = true
+            break ()
+        }
+    }
+    (waits, got, mut_closed)
+}

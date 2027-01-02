@@ -1,0 +1,134 @@
+/// Name lookups that never stop the event loop.
+///
+/// The system resolver (`getaddrinfo`) blocks, and behind a dead or censored
+/// name server it blocks for ten seconds and more. Called from the event loop it
+/// froze the whole tunnel for that long, for everybody. So a few worker tasks do
+/// the waiting: the loop drops a name into `asks` and picks the answer up from
+/// `found` on one of its next rounds.
+namespace artery.lookup
+
+/// Worker tasks, i.e. how many slow lookups may run at once.
+pub const WORKERS: u64 = 4
+
+/// Names waiting for a worker; more than that and a lookup fails at once.
+pub const QUEUE: u64 = 256
+
+/// Answers are remembered this long. The system resolver does not say how long
+/// they are valid; a minute is what browsers use.
+pub const KEEP_NS: u64 = 60_000_000_000
+pub const KEEP_MAX: u64 = 1024
+
+pub struct Found {
+    pub host: str
+    /// Textual addresses in the resolver's order; empty when the name does not
+    /// resolve.
+    pub addrs: Vec<str>
+}
+
+/// The two ends the event loop holds.
+pub struct Desk {
+    pub asks: std.sync.Channel<str>
+    pub found: std.sync.Channel<Found>
+}
+
+pub fn open() -> Desk {
+    Desk { asks: std.sync.Channel.new<str>(QUEUE), found: std.sync.Channel.new<Found>(0) }
+}
+
+/// Stops the workers once they have finished what they are doing.
+pub fn stop(d: Desk) {
+    std.sync.Channel.close(d.asks)
+}
+
+pub fn release(move d: Desk) {
+    std.sync.Channel.release(move d.asks)
+    std.sync.Channel.release(move d.found)
+}
+
+/// One worker: looks names up until `stop`.
+pub fn work(d: Desk) needs { std.sys.Dns } {
+    loop {
+        let host = d.asks.recv() catch { std.sync.ChannelClosed { .. } => return () }
+        let addrs = std.sys.Dns.resolve(host) catch { _ => Vec.new<str>() }
+        let _ = d.found.try_send(Found { host: host, addrs: addrs })
+    }
+}
+
+/// Queues a lookup; false when too many are waiting already.
+pub fn ask(d: Desk, host: str) -> bool {
+    d.asks.try_send(host.clone()) is .Ok
+}
+
+/// The next finished lookup, if any.
+pub fn next(d: Desk) -> Option<Found> {
+    match d.found.try_recv() {
+        .Ok(f) => .Some(f),
+        .Err(_) => .None,
+    }
+}
+
+// ---- remembered answers ----
+
+pub struct Known {
+    pub addrs: Vec<std.sys.IpAddr>
+    pub until_ns: u64
+}
+
+pub struct Book {
+    pub names: Map<str, Known>
+}
+
+pub fn new_book() -> Book {
+    Book { names: Map.new() }
+}
+
+/// Addresses remembered for `host`; an empty list is a remembered failure.
+pub fn recall(b: Book, host: str, now_ns: u64) -> Option<Vec<std.sys.IpAddr>> {
+    match b.names.get_view(host) {
+        .Some(k) => if now_ns < k.until_ns { .Some(k.addrs.clone()) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Notes a finished lookup and returns its usable addresses. Failures are kept
+/// for a few seconds only, so that a page with fifty images on a dead name does
+/// not cause fifty lookups.
+pub fn note(mut b: Book, f: Found, now_ns: u64) -> Vec<std.sys.IpAddr> {
+    let addrs = Vec.new<std.sys.IpAddr>()
+    for text in f.addrs.view_of() {
+        let ip = std.sys.IpAddr.parse(text) catch { std.Malformed { .. } => continue () }
+        addrs.push(ip)
+    }
+    let keep = if addrs.len() > 0 { KEEP_NS } else { KEEP_NS / 12 }
+    let _ = b.names.shift_remove(f.host)
+    if b.names.len() >= KEEP_MAX {
+        let oldest = b.names.keys_view()[0].clone()
+        let _ = b.names.shift_remove(oldest)
+    }
+    b.names.insert(f.host.clone(), Known { addrs: addrs.clone(), until_ns: now_ns + keep })
+    addrs
+}
+
+test "answers are remembered for a minute, failures for seconds" {
+    let sec: u64 = 1_000_000_000
+    let b = new_book()
+    assert recall(b, "a.example", 0) is .None
+    let got = note(mut b, Found { host: "a.example", addrs: ["192.0.2.7", "not an address", "2001:db8::1"].to_vec() }, sec)
+    assert got.len() == 2
+    assert (recall(b, "a.example", 60 * sec) ?? Vec.new()).len() == 2
+    assert recall(b, "a.example", 61 * sec) is .None
+    let _ = note(mut b, Found { host: "b.example", addrs: Vec.new() }, sec)
+    let assert .Some(none) = recall(b, "b.example", 5 * sec)
+    assert none.len() == 0
+    assert recall(b, "b.example", 6 * sec) is .None
+}
+
+test "the book does not grow without bound" {
+    let b = new_book()
+    for i in 0..KEEP_MAX + 10 {
+        let _ = note(mut b, Found { host: "h${i}", addrs: ["192.0.2.1"].to_vec() }, 1)
+    }
+    assert b.names.len() == KEEP_MAX
+    assert recall(b, "h9", 2) is .None
+    assert recall(b, "h10", 2) is .Some
+}

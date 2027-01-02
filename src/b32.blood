@@ -83,7 +83,7 @@ pub fn decode(s: str) -> Vec<u8> fails { std.Malformed } {
 
 /// Appends an ALREADY-base32 text payload as DNS wire labels: each label is a
 /// length byte followed by at most 63 characters (RFC 1035). The single
-/// production label-splitter — dnsmsg.push_qname uses this for every uplink
+/// production label-splitter — frame.seal_query uses this for every uplink
 /// QNAME, so the 63-char wire rule lives in exactly one place.
 pub fn append_wire_labels(payload: str, mut out: std.bytes.Bytes) {
     let n = payload.len()

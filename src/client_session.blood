@@ -1,0 +1,659 @@
+/// The client side of a session: every query out, every answer in.
+///
+/// Same namespace as client.blood, which owns the sockets, the event loop and
+/// the app-facing proxies. In here:
+///
+///   ask       one path for every query, whatever the resolver speaks
+///   handshake opening HELLOs, several resolvers at a time, until one answers
+///   answers   settle the query, judge the resolver, apply the datagram
+///   recovery  a session the server has lost is replaced by a fresh one
+///   pump      what to send now: repairs, new data, polls
+namespace artery.client
+
+/// How many resolvers one opening HELLO goes to.
+pub const HELLO_FANOUT: u64 = 4
+
+/// Pause between opening HELLOs: 1 s, 2 s, then every 3 s.
+pub const HELLO_STEP_MS: u64 = 1000
+pub const HELLO_MAX_MS: u64 = 3000
+
+/// The server may hold a poll this long before it answers.
+pub const HOLD_MS: u64 = 1000
+
+/// Background tries of unproven resolvers that may be in the air at once, and
+/// the pause between two of them.
+pub const PROBE_LIMIT: u64 = 16
+pub const PROBE_GAP_NS: u64 = 50_000_000
+
+/// Without any answer from the server for this long the tunnel counts as down.
+pub const DOWN_AFTER_NS: u64 = 10_000_000_000
+
+/// Packets that may leave in one go before pacing spreads them out.
+pub const BURST: u64 = 8
+
+/// A BYE is not acknowledged, so it is sent this many times, a second apart.
+pub const BYE_TIMES: u64 = 3
+
+/// Size of the recent-control-datagram dedup ring (mirror duplicates).
+pub const RECENT_CTRL_CAP: u64 = 64
+
+/// A stream the server still has to be told about.
+pub struct Bye {
+    pub sid: u16
+    pub left: u64
+    pub at_ns: u64
+}
+
+/// One outstanding try of a resolver, with its throwaway session.
+pub struct ProbePending {
+    pub id: u16
+    pub cid: [u8; 5]
+    pub keys: artery.cryptoutil.SessionKeys
+}
+
+/// Our wall clock corrected to the server's.
+fn server_ms(cl: Client) -> u64 needs { std.sys.Clock } {
+    let wall = std.time.wall_ns() / 1_000_000 + cl.skew_ms
+    if wall < 0 { 0 } else { wall.to_u64() }
+}
+
+fn random_u32() -> u32 needs { std.sys.Random } {
+    let b = artery.cryptoutil.random_bytes(4) catch { _ => Vec.filled<u8>(4, 66u8) }
+    ((b[0].to_u64() << 24) | (b[1].to_u64() << 16) | (b[2].to_u64() << 8) | b[3].to_u64()).to_u32()
+}
+
+// ---- asking ----
+
+/// Sends one query for `name` to resolver `idx` over whatever that resolver
+/// speaks, and notes it in the ledger. Returns the query id. This is the only
+/// way a query leaves: a resolver configured for TLS never gets one in the clear.
+fn ask(mut cl: Client, idx: u64, name: [u8], purpose: artery.queries.Purpose) -> u16 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } {
+    let now = now_ns()
+    let id = artery.queries.pick_id(cl.ledger, (random_u32() & 65535).to_u16())
+    // A5: RFC 8467-style EDNS0 padding option when configured (stealth).
+    let pad = if cl.cfg.edns_pad { 468 } else { 0 }
+    let q = artery.dnsmsg.build_query_padded(id, name, cl.cfg.edns_size, pad)
+    artery.queries.ask(mut cl.ledger, id, idx, purpose, now)
+    artery.balancer.on_send(mut cl.bal, idx)
+    cl.stats.queries_sent = cl.stats.queries_sent + 1
+    let tls_on = match cl.tls_slots.get_view(idx) {
+        .Some(slot) => slot.active,
+        .None => false,
+    }
+    let tcp_on = match cl.transports.get_view(idx) {
+        .Some(t) => t.prefer_tcp,
+        .None => false,
+    }
+    if tls_on {
+        artery.dotransport.tls_send(mut cl, idx, q.view_of())
+    } else if tcp_on {
+        tcp_send(mut cl, idx, q.view_of())
+    } else {
+        let addr = resolver_addr_of(cl.resolver_addrs, idx)
+        // A failed send is a lost query; the ledger notices in due course.
+        if std.sys.SocketAddr.family(addr) is .V6 {
+            let _ = std.sys.Net.send_to(cl.udp6, addr, q.view_of()) catch { std.sys.IoError { .. } => 0 }
+        } else {
+            let _ = std.sys.Net.send_to(cl.udp, addr, q.view_of()) catch { std.sys.IoError { .. } => 0 }
+        }
+    }
+    id
+}
+
+/// Sends a session datagram to each of `targets`; `repeat` counts how often it
+/// has been sent before.
+fn transmit_to(mut cl: Client, d: artery.wire.Datagram, repeat: u64, targets: [u64], purpose: artery.queries.Purpose) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } {
+    let name = artery.frame.seal_query(cl.keys, cl.key_id, cl.cid, d, cl.zone.view_of(), repeat)
+    cl.stats.bytes_up = cl.stats.bytes_up + d.payload.len()
+    for t in targets {
+        let _ = ask(mut cl, t, name.view_of(), purpose)
+    }
+    let now = now_ns()
+    artery.polling.on_asked(mut cl.polls, now)
+    if cl.silent_since_ns == 0 {
+        cl.silent_since_ns = now
+    }
+}
+
+/// Sends a session datagram the way the configured mode spreads them.
+fn transmit(mut cl: Client, d: artery.wire.Datagram, purpose: artery.queries.Purpose) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } {
+    let targets = artery.balancer.pick(mut cl.bal, now_ns())
+    transmit_to(mut cl, d, 0, targets.view_of(), purpose)
+}
+
+// ---- handshake ----
+
+/// Forgets everything about the current session and starts over with a fresh
+/// session id. Fresh keys come with it, so both number spaces may start
+/// anywhere; they start at random points all the same.
+fn new_session(mut cl: Client) needs { std.sys.Random, std.sys.Clock } {
+    let cid = artery.cryptoutil.new_cid() catch { _ => cl.cid }
+    cl.keys = artery.cryptoutil.derive_keys(cl.psk.view_of(), cid) catch { _ => probe_dead_keys() }
+    cl.cid = cid
+    let send = artery.sess.new_send_cfg(cl.cfg.window, cl.cfg.initial_window, cl.cfg.rto_min_ms, cl.cfg.rto_max_ms)
+    cl.send = artery.sess.with_start(artery.sess.with_shape(send, cl.cfg.pad_pow2, cl.cfg.compress), 1 + (random_u32() & 0x3FFFFFFF), random_u32() & 0x0FFFFFFF)
+    cl.recv = fresh_recv(cl, 0)
+    cl.streams = Map.new()
+    cl.turn = 0
+    cl.ids = artery.sess.new_ids()
+    cl.ledger = artery.queries.new()
+    cl.probes = Vec.new()
+    cl.polls = artery.polling.new(cl.cfg.window, cl.cfg.idle_poll_ms)
+    cl.recent_ctrl = Vec.new()
+    cl.byes = Vec.new()
+    cl.established = false
+    cl.session_ts = 0
+    cl.hello_tries = 0
+    cl.hello_at_ns = now_ns()
+    cl.silent_since_ns = 0
+}
+
+/// Receive state after slot `seq`. An ACK has to fit a query name, which limits
+/// how many paused streams it can name.
+fn fresh_recv(cl: Client, seq: u32) -> artery.sess.RecvState {
+    let rs = artery.sess.new_recv_after(seq)
+    let room = cl.mtu + artery.wire.DATA_HEADER
+    rs.hold_max = std.num.min(if room > 13 { (room - 13) / 2 } else { 0 }, artery.sess.HOLD_MAX)
+    rs
+}
+
+/// The server does not know this session any more (it restarted, or we were
+/// away too long). Streams it has not acknowledged anything of move to the new
+/// session, so the app whose request found out does not notice. The others are
+/// gone for good: their apps are disconnected right away instead of waiting for
+/// bytes that cannot come.
+fn restart_session(mut cl: Client, why: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    artery.log.info("starting a new session: ${why}")
+    cl.stats.rehellows = cl.stats.rehellows + 1
+    artery.hud.event(mut cl.hud_state, "rehello", now_ns())
+    let again = Map.new<u16, artery.sess.StreamSend>()
+    for st in cl.streams.values_view() {
+        if !cl.recv.streams.contains(st.id) && !artery.sess.is_done(cl.recv, st.id) {
+            if artery.sess.rewind_stream(cl.send, st) is .Some(whole) {
+                again.insert(st.id, whole)
+            }
+        }
+    }
+    loop {
+        match take_conn_where(mut cl, |c: Conn| c.stream != 0 && !again.contains(c.stream)) {
+            .Some(c) => close_app(mut cl, move c),
+            .None => break (),
+        }
+    }
+    let asked = std.mem.replace(mut cl.dns_pending, Map.new())
+    new_session(mut cl)
+    for i in 0..asked.len() {
+        let entry = asked.values_view()[i].clone()
+        if move_stream(mut cl, mut again, entry.sid) is .Some(sid) {
+            entry.sid = sid
+            cl.dns_pending.insert(asked.keys_view()[i].clone(), entry)
+        }
+    }
+    let n = cl.conns.len()
+    for _ in 0..n {
+        match cl.conns.try_remove(0) {
+            .Some(c) => {
+                if c.stream != 0 {
+                    c.stream = move_stream(mut cl, mut again, c.stream) ?? 0
+                }
+                cl.conns.push(c)
+            },
+            .None => break (),
+        }
+    }
+}
+
+/// Gives a stream of the old session an id in the new one.
+fn move_stream(mut cl: Client, mut from: Map<u16, artery.sess.StreamSend>, old: u16) -> Option<u16> {
+    let st = from.remove(old)?
+    let sid = artery.sess.alloc_id(mut cl.ids)?
+    st.id = sid
+    cl.streams.insert(sid, st)
+    .Some(sid)
+}
+
+/// One opening HELLO, to several resolvers at once. Each try has a new
+/// timestamp, so no resolver can answer it from its cache.
+fn send_hello(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } {
+    let now = now_ns()
+    // Only the newest HELLO has to get through: it settles the slots of the
+    // ones before it (sess.open_at).
+    cl.send.in_flight = Vec.new()
+    let hello = artery.wire.make_hello(0, server_ms(cl), 0, cl.down_hint.to_u16())
+    let d = artery.sess.put_in_flight(mut cl.send, hello, now)
+    cl.hello_tries = cl.hello_tries + 1
+    cl.hello_at_ns = now + jittered(std.num.min(cl.hello_tries * HELLO_STEP_MS, HELLO_MAX_MS)) * 1_000_000
+    let targets = artery.balancer.pick_opening(mut cl.bal, HELLO_FANOUT, now)
+    transmit_to(mut cl, d, 0, targets.view_of(), .Prompt)
+}
+
+/// +/-30% jitter on retry timers, from the CSPRNG.
+fn jittered(ms: u64) -> u64 needs { std.sys.Random } {
+    ms * (70 + random_u32().to_u64() % 61) / 100
+}
+
+/// Tries out unproven resolvers in the background: a HELLO with the probe flag
+/// and throwaway keys, which the server answers without creating anything.
+fn run_probes(mut cl: Client, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } {
+    if cl.probes.len() >= PROBE_LIMIT || now < cl.last_probe_ns + PROBE_GAP_NS {
+        return ()
+    }
+    let idx = match artery.balancer.next_probe(cl.bal, now, cl.cfg.scan_interval_ms) {
+        .Some(i) => i,
+        .None => return (),
+    }
+    cl.last_probe_ns = now
+    artery.balancer.on_probe_sent(mut cl.bal, idx, now)
+    let cid = artery.cryptoutil.new_cid() catch { _ => return () }
+    let keys = artery.cryptoutil.derive_keys(cl.psk.view_of(), cid) catch { _ => return () }
+    let hello = artery.wire.make_hello(1, server_ms(cl), artery.wire.HELLO_FLAG_PROBE, cl.down_hint.to_u16())
+    let name = artery.frame.seal_query(keys, cl.key_id, cid, hello, cl.zone.view_of(), 0)
+    let id = ask(mut cl, idx, name.view_of(), .Probe)
+    cl.probes.push(ProbePending { id: id, cid: cid, keys: keys })
+}
+
+fn probe_dead_keys() -> artery.cryptoutil.SessionKeys {
+    artery.cryptoutil.derive_keys([0u8; 32], [0u8; 5]) catch { _ => probe_dead_keys() }
+}
+
+// ---- answers ----
+
+/// Judges and applies one DNS answer. `from` is the resolver it came from when
+/// the connection says so (TCP, TLS); over UDP the source address decides.
+/// pub: the DoH/DoT transports dispatch extracted DNS messages through here.
+pub fn handle_dns_reply(mut cl: Client, buf: [u8], from: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } {
+    if buf.len() < 12 {
+        return ()
+    }
+    let idx = match from {
+        .Some(i) => i,
+        .None => return (), // not one of our resolvers
+    }
+    let now = now_ns()
+    cl.stats.replies_seen = cl.stats.replies_seen + 1
+    let id = ((buf[0].to_u64() << 8) | buf[1].to_u64()).to_u16()
+    let asked = artery.queries.answered(mut cl.ledger, id, idx)
+    let ans = artery.dnsmsg.parse_response(buf) catch {
+        std.Malformed { .. } => {
+            if asked is .Some {
+                judge_bad(mut cl, idx, now)
+            }
+            return ()
+        }
+    }
+    if asked is .Some(a) {
+        if a.purpose is .Probe {
+            settle_probe(mut cl, idx, id, ans, artery.sess.ns_since(now, a.sent_ns) / 1_000_000, now)
+            return ()
+        }
+    }
+    // Resolvers (and censors) add TXT records of their own: the one that
+    // decrypts is ours.
+    for txt in ans.txts.view_of() {
+        if artery.frame.open_answer(cl.keys, cl.cid, txt.view_of()) is .Some(d) {
+            let took_ms = match asked {
+                .Some(a) => artery.sess.ns_since(now, a.sent_ns) / 1_000_000,
+                .None => 0,
+            }
+            let usual = cl.bal.resolvers.view_of()[idx].rtt_ms
+            let prompt = match asked {
+                .Some(a) => a.purpose is .Prompt,
+                .None => false,
+            }
+            // A poll may have been held, so it only counts when it was quick.
+            let rtt = if prompt || usual == 0 || took_ms < usual { took_ms } else { 0 }
+            artery.balancer.on_reply(mut cl.bal, idx, rtt, now)
+            note_transport_ok(mut cl, idx)
+            cl.last_good_ns = now
+            cl.silent_since_ns = 0
+            let moved = on_datagram(mut cl, d, took_ms, now)
+            if moved > 0 {
+                cl.stats.bytes_down = cl.stats.bytes_down + moved
+                artery.polling.on_data(mut cl.polls, now)
+            } else {
+                artery.polling.on_empty(mut cl.polls)
+            }
+            return ()
+        }
+    }
+    if asked is .None {
+        return () // late, repeated or forged: nobody is waiting for it
+    }
+    if ans.tc {
+        on_truncated(mut cl, idx, now)
+    } else if ans.rcode == artery.dnsmsg.RCODE_REFUSED {
+        artery.balancer.on_rate_limited(mut cl.bal, idx, now)
+    } else {
+        judge_bad(mut cl, idx, now)
+    }
+}
+
+fn settle_probe(mut cl: Client, idx: u64, id: u16, ans: artery.dnsmsg.DnsAnswer, took_ms: u64, now: u64) {
+    let mut_at: u64 = std.u64.MAX
+    for i in 0..cl.probes.len() {
+        if cl.probes.view_of()[i].id == id {
+            mut_at = i
+            break ()
+        }
+    }
+    let p = match cl.probes.try_remove(mut_at) {
+        .Some(v) => v,
+        .None => return (),
+    }
+    let ours = ans.txts.any(|txt| match artery.frame.open_answer(p.keys, p.cid, txt.view_of()) {
+        .Some(d) => d.kind == artery.wire.KIND_HELLO_ACK,
+        .None => false,
+    })
+    if ours {
+        artery.balancer.on_reply(mut cl.bal, idx, took_ms, now)
+        if !cl.established {
+            cl.hello_at_ns = now // this one works: go
+        }
+    } else {
+        artery.balancer.on_probe_fail(mut cl.bal, idx)
+    }
+}
+
+fn judge_bad(mut cl: Client, idx: u64, now: u64) needs { std.sys.Stdio } {
+    if artery.balancer.on_bad(mut cl.bal, idx, now) {
+        struck_out(mut cl, idx, "answers, but not with our server's replies", now)
+    }
+}
+
+fn struck_out(mut cl: Client, idx: u64, why: str, now: u64) needs { std.sys.Stdio } {
+    cl.stats.failovers = cl.stats.failovers + 1
+    artery.hud.event(mut cl.hud_state, "failover", now)
+    if artery.log.enabled("info", cl.cfg.log_level) {
+        artery.log.info("resolver ${cl.bal.resolvers.view_of()[idx].addr}: ${why}")
+    }
+}
+
+/// The answer was too big for this resolver's UDP path. TCP has no such limit;
+/// if TCP does not work there, smaller answers will.
+fn on_truncated(mut cl: Client, idx: u64, now: u64) needs { std.sys.Stdio } {
+    let cells = cl.transports.slice_mut(idx, idx + 1)
+    if !cells[0].prefer_tcp && cells[0].tcp_fails == 0 {
+        cells[0].prefer_tcp = true
+        artery.log.info("resolver ${cl.bal.resolvers.view_of()[idx].addr} truncates answers; using TCP")
+        return ()
+    }
+    if now >= cl.hint_changed_ns + 2_000_000_000 && cl.down_hint > 300 {
+        cl.hint_changed_ns = now
+        cl.down_hint = std.num.max(cl.down_hint / 2, 300)
+        cl.hint_dirty = true
+        artery.log.info("answers are cut short on the way; asking for at most ${cl.down_hint} bytes")
+    }
+}
+
+fn note_transport_ok(mut cl: Client, idx: u64) {
+    let cells = cl.transports.slice_mut(idx, idx + 1)
+    if cells[0].prefer_tcp {
+        artery.dnstransport.note_tcp_ok(mut cells[0])
+    } else {
+        artery.dnstransport.note_udp_ok(mut cells[0])
+    }
+}
+
+/// Handles one decrypted downlink datagram. Returns how many new stream bytes
+/// (EOF counts as one) it brought.
+fn on_datagram(mut cl: Client, move d: artery.wire.Datagram, took_ms: u64, now: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } {
+    if d.kind == artery.wire.KIND_HELLO_ACK {
+        on_hello_ack(mut cl, d, took_ms, now)
+        return 0
+    }
+    if d.kind == artery.wire.KIND_RESET {
+        restart_session(mut cl, "the server does not know the old one")
+        return 0
+    }
+    if !cl.established {
+        return 0
+    }
+    if d.kind == artery.wire.KIND_ACK {
+        artery.sess.note_paused(mut cl.send, d.seq, artery.wire.ack_paused(d))
+        if artery.sess.on_ack(mut cl.send, artery.wire.ack_base(d), artery.wire.ack_mask(d), now) > 0 {
+            artery.sess.retire_streams(mut cl.streams, cl.send)
+        }
+        return 0
+    }
+    if d.kind == artery.wire.KIND_OPEN_ERR {
+        if cl.recent_ctrl.contains(d.seq) {
+            cl.stats.dup_ctrl_dropped = cl.stats.dup_ctrl_dropped + 1
+            return 0
+        }
+        cl.recent_ctrl.push(d.seq)
+        if cl.recent_ctrl.len() > RECENT_CTRL_CAP {
+            cl.recent_ctrl.drop_front(1)
+        }
+        let sid = artery.wire.open_result_stream(d)
+        artery.log.info("stream ${sid}: the server could not open it (${refusal(artery.wire.open_result_reason(d))})")
+        artery.sess.mark_done(mut cl.recv, sid)
+        push_to_conn(mut cl, sid, [], true)
+        return 0
+    }
+    if d.kind != artery.wire.KIND_DATA {
+        return 0
+    }
+    artery.sess.owe_ack(mut cl.recv, now)
+    let out = artery.sess.recv_datagram(mut cl.recv, artery.sess.maybe_decompress(artery.sess.strip_pad(move d)))
+    if out.stray != 0 {
+        // The server still sends for a stream we closed: our BYE got lost.
+        say_bye(mut cl, out.stray, now)
+    }
+    let mut_moved: u64 = 0
+    for del in out.deliveries.view_of() {
+        mut_moved = mut_moved + del.data.len() + (if del.eof { 1 } else { 0 })
+        if cl.dns_pending.len() > 0 && artery.dnsfwd.pending_has_sid(cl.dns_pending, del.stream) {
+            dnsfwd_delivery(mut cl, del.stream, del.data.view_of(), del.eof)
+        } else {
+            push_to_conn(mut cl, del.stream, del.data.view_of(), del.eof)
+        }
+    }
+    mut_moved
+}
+
+fn refusal(reason: u8) -> str {
+    match reason {
+        artery.wire.REASON_DIAL_FAIL => "the target did not answer",
+        artery.wire.REASON_BAD_TARGET => "bad target",
+        artery.wire.REASON_UNSUPPORTED => "not supported",
+        artery.wire.REASON_EGRESS_BLOCKED => "blocked by the server's rules",
+        artery.wire.REASON_STREAM_LIMIT => "too many open connections",
+        _ => "unknown reason",
+    }
+}
+
+fn on_hello_ack(mut cl: Client, d: artery.wire.Datagram, took_ms: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } {
+    if artery.wire.hello_ack_clock(d) is .Some(theirs) {
+        // Our HELLO was refused because of its timestamp: our clock is wrong.
+        if !cl.established && now >= cl.skew_set_ns + 2_000_000_000 {
+            let wall = std.time.wall_ns() / 1_000_000
+            cl.skew_ms = theirs.to_i64() + (took_ms / 2).to_i64() - wall
+            cl.skew_set_ns = now
+            artery.log.warn("this computer's clock is off by about ${cl.skew_ms / 1000} s; using the server's time")
+            send_hello(mut cl)
+        }
+        return ()
+    }
+    let ts = artery.wire.hello_ack_ts_ms(d)
+    if !cl.established {
+        cl.established = true
+        cl.session_ts = ts
+        cl.hello_tries = 0
+        cl.recv = fresh_recv(cl, d.seq)
+        artery.polling.on_activity(mut cl.polls, now, cl.cfg.idle_poll_ms)
+        artery.log.info("connected through ${cl.bal.resolvers.view_of()[artery.balancer.pick_fastest(cl.bal, now)].addr}")
+        return ()
+    }
+    if ts != cl.session_ts && !artery.sess.note_slot(mut cl.recv, d.seq) {
+        // Same id, another session: the server lost ours and a late HELLO
+        // opened a new one.
+        restart_session(mut cl, "the server replaced the old one")
+    }
+}
+
+// ---- recovery and pumping ----
+
+/// Queries nobody answered: tell the balancer, and the transport fallback.
+fn expire_queries(mut cl: Client, now: u64) needs { std.sys.Stdio } {
+    let patience_ms = std.num.min(std.num.max(cl.cfg.timeout_ms, 4 * cl.send.srtt_ms), 5000)
+    let late = artery.queries.expire(mut cl.ledger, patience_ms * 1_000_000, HOLD_MS * 1_000_000, now)
+    for o in late.view_of() {
+        if o.purpose is .Probe {
+            cl.probes.retain(|p| p.id != o.id)
+            artery.balancer.on_probe_fail(mut cl.bal, o.resolver)
+        } else {
+            artery.polling.on_lost(mut cl.polls)
+        }
+        // Silence, as opposed to one lost packet among answered ones.
+        let silent = cl.bal.resolvers.view_of()[o.resolver].last_reply_ns < o.sent_ns
+        let out = artery.balancer.on_lost(mut cl.bal, o.resolver, o.sent_ns, now)
+        if silent {
+            let cells = cl.transports.slice_mut(o.resolver, o.resolver + 1)
+            if !cells[0].prefer_tcp && artery.dnstransport.note_udp_timeout(mut cells[0]) {
+                artery.log.info("resolver ${cl.bal.resolvers.view_of()[o.resolver].addr}: no answer over UDP, trying TCP")
+            }
+        }
+        if out {
+            struck_out(mut cl, o.resolver, "stopped answering", now)
+        }
+    }
+}
+
+/// Whether another packet may leave now. Pacing (A1) spreads packets over the
+/// round trip, with room for a small burst after a pause.
+fn pace(mut cl: Client, now: u64) -> bool {
+    if !cl.cfg.pacing {
+        return true
+    }
+    let gap = artery.sess.pacing_gap_ns(cl.send.srtt_ms, cl.send.cwnd)
+    let earliest = if now > BURST * gap { now - BURST * gap } else { 0 }
+    if cl.next_send_ns < earliest {
+        cl.next_send_ns = earliest
+    }
+    if cl.next_send_ns > now {
+        return false
+    }
+    cl.next_send_ns = cl.next_send_ns + gap
+    true
+}
+
+/// One pass: what is lost, what is new, what to ask for.
+fn pump(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } {
+    let now = now_ns()
+    expire_queries(mut cl, now)
+    run_probes(mut cl, now)
+    if !cl.established {
+        if now >= cl.hello_at_ns {
+            send_hello(mut cl)
+        }
+        return ()
+    }
+    if cl.hint_dirty {
+        // A HELLO in the control band only updates the live session.
+        cl.hint_dirty = false
+        let seq = artery.sess.alloc_ctrl_seq(mut cl.send)
+        transmit(mut cl, artery.wire.make_hello(seq, server_ms(cl), 0, cl.down_hint.to_u16()), .Prompt)
+    }
+    loop {
+        if !artery.sess.any_due(cl.send, now) || !pace(mut cl, now) {
+            break ()
+        }
+        let again = match artery.sess.next_due(mut cl.send, std.u64.MAX, now) {
+            .Some(d) => d,
+            .None => break (),
+        }
+        cl.stats.retransmits = cl.stats.retransmits + 1
+        // A6: late packets go to the FASTEST resolver; the one they went to
+        // first already had its chance.
+        let fastest = artery.balancer.pick_fastest(cl.bal, now)
+        transmit_to(mut cl, again.dg, again.tries - 1, [fastest], .Prompt)
+    }
+    loop {
+        if !artery.sess.has_new(cl.send, cl.streams) || !pace(mut cl, now) {
+            break ()
+        }
+        let fresh = match artery.sess.next_stream_packet(mut cl.send, mut cl.streams, mut cl.turn, cl.mtu, now) {
+            .Some(d) => d,
+            .None => break (),
+        }
+        let sid = fresh.stream
+        transmit(mut cl, fresh, .Prompt)
+        artery.polling.on_activity(mut cl.polls, now, cl.cfg.idle_poll_ms)
+        unblock_conn(mut cl, sid)
+    }
+    send_byes(mut cl, now)
+    let open = has_streams(cl)
+    let rtt_ms = std.num.max(cl.send.srtt_ms, 50)
+    let outstanding = artery.queries.fresh(cl.ledger, now, (rtt_ms + std.num.max(rtt_ms / 2, 100)) * 1_000_000)
+    let polls = artery.polling.due(cl.polls, open, outstanding, cl.cfg.poll_ms, now)
+    // An ACK the server waits for goes out even when enough queries are in the
+    // air; otherwise the poll itself carries it.
+    let want = if polls == 0 && (cl.recv.owed > 0 || cl.recv.announce > 0) && outstanding < 2 * cl.polls.max_goal { 1 } else { polls }
+    for _ in 0..want {
+        transmit(mut cl, artery.sess.make_ack(mut cl.recv, mut cl.send), .Poll)
+    }
+    if want > 0 && !open {
+        artery.polling.back_off(mut cl.polls, cl.cfg.idle_backoff_max_ms)
+    }
+    if artery.sess.exhausted(cl.send) || (cl.ids.next == 0 || (cl.ids.next > 50_000 && !open)) {
+        restart_session(mut cl, "all stream numbers of the old one are used")
+    }
+}
+
+/// Whether the server may have something for us: a tunnelled connection or a
+/// forwarded DNS question is open.
+fn has_streams(cl: Client) -> bool {
+    if cl.dns_pending.len() > 0 {
+        return true
+    }
+    for c in cl.conns.view_linear() {
+        if c.stream != 0 {
+            return true
+        }
+    }
+    false
+}
+
+// ---- ending streams ----
+
+/// Tells the server that stream `sid` is over. Repeated by `send_byes`.
+fn say_bye(mut cl: Client, sid: u16, now: u64) {
+    for b in cl.byes.view_of() {
+        if b.sid == sid {
+            return ()
+        }
+    }
+    cl.byes.push(Bye { sid: sid, left: BYE_TIMES, at_ns: now })
+}
+
+fn send_byes(mut cl: Client, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } {
+    for i in 0..cl.byes.len() {
+        let cells = cl.byes.slice_mut(i, i + 1)
+        if cells[0].left > 0 && now >= cells[0].at_ns {
+            cells[0].left = cells[0].left - 1
+            cells[0].at_ns = now + 1_000_000_000
+            let sid = cells[0].sid
+            transmit(mut cl, artery.sess.make_bye(artery.sess.alloc_ctrl_seq(mut cl.send), sid), .Poll)
+        }
+    }
+    cl.byes.retain(|b| b.left > 0)
+}
+
+/// Drops our side of a stream. Packets of it that are still in flight stay:
+/// their slots have to be filled before anything after them counts.
+fn forget_stream(mut cl: Client, sid: u16) {
+    let _ = cl.streams.remove(sid)
+    artery.sess.mark_done(mut cl.recv, sid)
+}
+
+// ---- what the outside sees ----
+
+/// Whether the tunnel works right now, as opposed to having worked once.
+pub fn online(cl: Client, now: u64) -> bool {
+    cl.established && (cl.silent_since_ns == 0 || now < cl.silent_since_ns + DOWN_AFTER_NS)
+}
+
+/// Human-readable stats line for stderr / the HUD.
+pub fn stats_line(cl: Client) -> str {
+    "up=${cl.stats.bytes_up}B down=${cl.stats.bytes_down}B q=${cl.stats.queries_sent} rtx=${cl.stats.retransmits} lost-resolvers=${cl.stats.failovers} sessions=${1 + cl.stats.rehellows} streams=${cl.stats.streams_opened} conns=${cl.conns.len()} est=${cl.established} rtt=${cl.send.srtt_ms}ms cwnd=${cl.send.cwnd} goal=${cl.polls.goal}"
+}

@@ -17,7 +17,7 @@ namespace artery
 
 pub const ARTERY_VERSION: str = "2.1.0"
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.sys.Nonzero, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.TlsRoots, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.sys.Nonzero, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
     let args = std.os.args()
     if args.len() == 0 {
         return usage("en")
@@ -31,12 +31,15 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.S
         return setup_cmd(args.slice(1, args.len()))?
     }
     if cmd == "server" {
-        return server_cmd(args.slice(1, args.len()))?
+        // PoolTasks: name lookups run on worker tasks (src/lookup.blood).
+        provide { std.tasks.PoolTasks } {
+            return server_cmd(args.slice(1, args.len()))?
+        }
     }
     if cmd == "client" {
         // The client may use DoH/DoT resolvers (tls.awslc). Only this
         // subcommand pays for the TLS layer init; other commands stay pure.
-        provide { tls.awslc.Sys, tls.awslc.Live } {
+        provide { tls.awslc.Sys, tls.awslc.Live, std.tasks.PoolTasks } {
             return client_cmd(args.slice(1, args.len()))?
         }
     }
@@ -315,7 +318,7 @@ fn hud_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.os.Libc,
     artery.hud_tui.run_interactive(mut_path, psk, rules_text, mut_ms)
 }
 
-fn client_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Env, std.os.Libc, tls.Tls } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
+fn client_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Env, std.sys.TlsRoots, std.os.Libc, std.tasks.Tasks, tls.Tls } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
     let cfg = load_client_cfg(args)?
     let problems = artery.config.validate_client(cfg)
     if problems.len() > 0 {
@@ -383,7 +386,7 @@ fn apply_server_flags(move cfg: artery.config.ServerConfig, args: Vec<str>) -> a
     cfg
 }
 
-fn server_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
+fn server_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
     let cfg = load_server_cfg(args)?
     let problems = artery.config.validate_server(cfg)
     if problems.len() > 0 {

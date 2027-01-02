@@ -279,6 +279,34 @@ pub fn decode_target(buf: [u8]) -> Option<Target> {
     }
 }
 
+/// Size of the target header at the start of a stream: .Some(0) when it can
+/// never become one (unknown address type), .None when more bytes are needed to
+/// tell. Counted on the raw bytes, not on the decoded host name.
+pub fn target_len(buf: [u8]) -> Option<u64> {
+    if buf.len() == 0 {
+        return .None
+    }
+    if buf[0] == ATYP_V4 {
+        return .Some(7)
+    }
+    if buf[0] == ATYP_V6 {
+        return .Some(19)
+    }
+    if buf[0] != ATYP_DOMAIN {
+        return .Some(0)
+    }
+    if buf.len() < 2 { .None } else { .Some(2 + buf[1].to_u64() + 2) }
+}
+
+test "target header length" {
+    assert target_len([]) is .None
+    assert target_len([ATYP_DOMAIN]) is .None
+    assert target_len([ATYP_DOMAIN, 11u8]) == Option.Some(15)
+    assert target_len([ATYP_V4]) == Option.Some(7)
+    assert target_len([ATYP_V6]) == Option.Some(19)
+    assert target_len([9u8, 9, 9]) == Option.Some(0)
+}
+
 test "greeting parse" {
     let bytes = [5u8, 1, 0]
     assert parse_greeting(bytes) == Option.Some(3)

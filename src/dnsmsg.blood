@@ -24,36 +24,21 @@ pub struct DnsAnswer {
     pub txts: Vec<Vec<u8>>
 }
 
-/// Appends a QNAME (label length-prefixed, zero-terminated) built from `cid`,
-/// `payload` (base32, auto-split) and the tunnel `domain` labels. `budget` is the
-/// maximum wire length the caller allows (e.g. 253); returns the wire length used.
-///
-/// v2: there is NO silent trimming. The v1 behavior — rebuilding the name without
-/// the payload when over budget — destroyed data invisibly and wedged the tunnel.
-/// Callers must size chunks from `artery.config.uplink_budget(domain)` at startup
-/// (validation refuses configs that cannot fit); an oversized payload here is a
-/// caller bug and will simply produce an over-budget QNAME that resolvers reject.
-pub fn push_qname(mut out: std.bytes.Bytes, cid: str, payload: str, domain: str, budget: u64) -> u64 {
-    let start = out.len()
-    out.push_byte(cid.len().to_u8())
-    out.push_str(cid)
-    if payload.len() > 0 {
-        // `payload` is already base32 text; the 63-char wire-label rule lives
-        // in exactly one place (b32.append_wire_labels — wire-tested there).
-        artery.b32.append_wire_labels(payload, mut out)
-    }
-    for label in domain.split(".") {
-        if label.len() > 0 {
-            out.push_byte(label.len().to_u8())
-            out.push_str(label)
+/// Appends a name given as dotted text in wire format. Labels over 63 bytes are
+/// cut: this is for names we make up ourselves, not for user input.
+pub fn push_name(mut out: std.bytes.Bytes, dotted: str) {
+    for label in dotted.split(".") {
+        let n = std.num.min(label.len(), 63)
+        if n > 0 {
+            out.push_byte(n.to_u8())
+            out.push_str(label[0..n])
         }
     }
     out.push_byte(0)
-    out.len() - start
 }
 
 /// Builds a DNS query message: one TXT question plus an EDNS0 OPT record advertising
-/// `edns_size` bytes. `qname_wire` is a full QNAME as produced by `push_qname`.
+/// `edns_size` bytes. `qname_wire` is a full QNAME (see frame.seal_query, `push_name`).
 pub fn build_query(id: u16, qname_wire: [u8], edns_size: u16) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.with_capacity(12 + qname_wire.len() + 18)
     b.push_u16_be(id)
@@ -192,7 +177,7 @@ pub fn parse_response(buf: [u8]) -> DnsAnswer fails { std.Malformed } {
 
 test "query roundtrip and response parse" {
     let name = std.bytes.Bytes.new()
-    push_qname(mut name, "abcdefgh", "mzxw6ytb", "t.example.com", 252)
+    push_name(mut name, "abcdefgh.mzxw6ytb.t.example.com")
     let q = build_query(0x1234, name.view_of(), 1232)
     assert q.len() == 12 + name.len() + 4 + 11
     // Server side: parse the query and craft a TXT response to it.
@@ -277,28 +262,6 @@ test "truncated and malformed inputs fail cleanly" {
     assert r2
 }
 
-test "qname budget reports honestly (no silent trim)" {
-    // v2: an oversized payload is NEVER trimmed away — the caller validated the
-    // budget at startup (config.uplink_budget); push_qname just reports length.
-    let name = std.bytes.Bytes.new()
-    let big = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    let used = push_qname(mut name, "abcdefgh", big, "t.example.com", 120)
-    assert used == 9 + big.len() + ((big.len() + 62) / 63) + 14 + 1
-    // The payload survives verbatim: decode the labels back out.
-    let rebuilt = std.bytes.Bytes.new()
-    rebuilt.push_u16_be(0x0001)
-    rebuilt.push_u16_be(0x0100)
-    rebuilt.push_u16_be(1)
-    rebuilt.push_u16_be(0)
-    rebuilt.push_u16_be(0)
-    rebuilt.push_u16_be(0)
-    rebuilt.push_bytes(name.view_of())
-    rebuilt.push_u16_be(16)
-    rebuilt.push_u16_be(1)
-    let q = artery.dnsauth.parse_query(rebuilt.view_of())?
-    assert q.question.len() == name.len() + 4
-}
-
 /// The reply our server gives to the query for `qname_wire`.
 priv fn test_reply(qname_wire: [u8], payload: [u8]) -> std.bytes.Bytes fails { std.Malformed } {
     let q = artery.dnsauth.parse_query(build_query(4242, qname_wire, 1232).view_of())?
@@ -307,7 +270,7 @@ priv fn test_reply(qname_wire: [u8], payload: [u8]) -> std.bytes.Bytes fails { s
 
 test "a TC reply is reported as truncated, with no payload" {
     let name = std.bytes.Bytes.new()
-    push_qname(mut name, "abcdefgh", "mzxw6ytb", "t.example.com", 252)
+    push_name(mut name, "abcdefgh.mzxw6ytb.t.example.com")
     let q = artery.dnsauth.parse_query(build_query(7, name.view_of(), 1232).view_of())?
     let ans = parse_response(artery.dnsauth.build_truncated(q, 1232).view_of())?
     assert ans.tc
@@ -317,7 +280,7 @@ test "a TC reply is reported as truncated, with no payload" {
 
 test "fuzz: every truncation of a query parses or fails cleanly" {
     let name = std.bytes.Bytes.new()
-    push_qname(mut name, "abcdefgh", "mzxw6ytboi", "t.example.com", 252)
+    push_name(mut name, "abcdefgh.mzxw6ytboi.t.example.com")
     let q = build_query(0x1234, name.view_of(), 1232)
     let full = q.view_of()
     // A query cut off mid-flight (UDP truncation is a real network event) must
@@ -358,7 +321,7 @@ test "fuzz: every truncation of a query parses or fails cleanly" {
 
 test "fuzz: bit-flipped queries never trap parse_response" {
     let name = std.bytes.Bytes.new()
-    push_qname(mut name, "abcdefgh", "mzxw6ytboi", "t.example.com", 252)
+    push_name(mut name, "abcdefgh.mzxw6ytboi.t.example.com")
     let q = build_query(0x1234, name.view_of(), 1232)
     let full = q.view_of()
     let r = std.rand.seeded(99)
@@ -458,7 +421,7 @@ pub fn build_query_padded(id: u16, qname_wire: [u8], edns_size: u16, pad_block: 
 
 test "padded query: alignment, passthrough, rdlen, and server compat" {
     let name = std.bytes.Bytes.new()
-    push_qname(mut name, "abcdefgh", "mzxw6ytb", "t.example.com", 252)
+    push_name(mut name, "abcdefgh.mzxw6ytb.t.example.com")
     // Alignment: total lands on the block boundary for several block sizes.
     for block in [8u64, 64, 100, 468] {
         let q = build_query_padded(0x1234, name.view_of(), 1232, block)

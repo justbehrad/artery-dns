@@ -1,35 +1,28 @@
-/// Minimal HTTP proxy surface for the client listener (v2).
+/// The HTTP side of the client's `http_listen` proxy: parsing and answers.
 ///
-/// Why: many apps (and PAC-aware system configurations) speak HTTP proxy, not
-/// SOCKS5. The client can open a second local listener (`http_listen`) that
-/// understands:
+/// Many programs speak HTTP proxy rather than SOCKS5. Understood are:
 ///
-///   - `CONNECT host:port HTTP/1.x` — tunneled like a SOCKS CONNECT (the default
-///     for HTTPS traffic; the dominant use case);
-///   - `GET /pac` — serves a generated PAC file pointing apps at the local SOCKS
-///     listener, so system proxy settings can be pointed at artery directly.
+///   - `CONNECT host:port`   what every browser uses for HTTPS; becomes a stream
+///                           like a SOCKS CONNECT
+///   - `GET http://host/...` (any method) plain HTTP through a proxy; the head
+///                           is rewritten to the form the origin expects
+///   - `GET /pac`            a PAC file that points browsers at the SOCKS
+///                           listener
 ///
-/// Plain-HTTP forward proxying (absolute-URI GET/POST) is deliberately NOT
-/// implemented in v2 — it is rarely used by modern apps and doubles the attack
-/// surface; see ROADMAP.md.
-///
-/// Targets are re-encoded into the same compact header SOCKS uses, so the tunnel
-/// stream path is shared end-to-end.
+/// One connection carries one request. A browser keeps its proxy connection open
+/// and sends the next request, often for another site, down the same one; those
+/// used to go to the first site. Origins are therefore told to close after
+/// their answer.
 namespace artery.httpproxy
 
-/// A CONNECT target as text ("example.com", "1.2.3.4", "2001:db8::5") + port.
+/// A target as text ("example.com", "1.2.3.4", "2001:db8::5") and port.
 pub struct HttpTarget {
     pub host: str
     pub port: u16
 }
 
-/// One parsed local request.
-/// `is_forward` marks a plain-HTTP proxy request (absolute-URI GET/POST/HEAD,
-/// the way every HTTP client actually talks to a proxy); `rewrite_head`
-/// carries the ORIGIN-FORM request head to forward through the tunnel — the
-/// client pushes it into the stream ahead of any pipelined body bytes. v2
-/// shipped without this, which left the HTTP listener useless for plain-HTTP
-/// traffic and, worse, spun the event loop on unparseable requests.
+/// One parsed request. For `is_forward`, `rewrite_head` is the request head for
+/// the origin; it goes into the stream ahead of any body bytes.
 pub struct HttpReq {
     pub is_connect: bool
     pub is_pac: bool
@@ -37,6 +30,8 @@ pub struct HttpReq {
     pub rewrite_head: str
     pub consumed: u64
     pub target: HttpTarget
+    /// Host part of the Host header, "" without one.
+    pub host: str
 }
 
 /// Finds the end of the HTTP header block ("\r\n\r\n") with a raw byte scan —
@@ -152,73 +147,90 @@ pub fn build_proxy_auth_reply() -> std.bytes.Bytes {
     b
 }
 
-/// Rewrites an absolute-URI request head to origin form:
-///   "GET http://a.example/p?q HTTP/1.1\r\nX: y\r\n\r\n"
-/// becomes
-///   "GET /p?q HTTP/1.1\r\nX: y\r\n\r\n"
-/// plus a Host header when the original had none. Returns .None when the
-/// method is not one we forward or the URL is not an http:// absolute URI.
-pub fn forward_rewrite(method: str, url: str, rest_of_head: str) -> Option<(HttpTarget, str)> {
-    if !(method == "GET" || method == "POST" || method == "HEAD") {
-        return .None
+/// Case-insensitive check of a header line's name ("connection" matches
+/// "Connection: close"). Compares bytes: the line is whatever an app sent.
+fn names(line: str, name: str) -> bool {
+    if line.len() <= name.len() || line.byte(name.len()) != 58u8 {
+        return false
     }
-    if !url.starts_with("http://") {
+    starts_ci(line, name)
+}
+
+fn starts_ci(text: str, prefix: str) -> bool {
+    if text.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        let a = text.byte(i)
+        if (if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Rewrites a proxy request ("GET http://a.example/p?q HTTP/1.1") into what the
+/// origin expects ("GET /p?q HTTP/1.1"), with a Host header and `Connection:
+/// close`. Headers meant for the proxy are left out: they are none of the
+/// origin's business. .None when the URL is not an http:// one.
+pub fn forward_rewrite(method: str, url: str, version: str, rest_of_head: str) -> Option<(HttpTarget, str)> {
+    if !starts_ci(url, "http://") {
         return .None
     }
     let after = url[7..url.len()].clone()
-    let slash = after.find("/") catch { std.NotFound {} => std.u64.MAX }
-    let (authority, path) = if slash == std.u64.MAX {
-        (after.clone(), "/")
+    // The authority ends at the first of "/", "?" and "#".
+    let mut_cut = after.len()
+    for i in 0..after.len() {
+        let c = after.byte(i)
+        if c == 47u8 || c == 63u8 || c == 35u8 {
+            mut_cut = i
+            break ()
+        }
+    }
+    let path = if mut_cut == after.len() {
+        "/"
+    } else if after.byte(mut_cut) == 47u8 {
+        after[mut_cut..after.len()].clone()
     } else {
-        let a = after[0..slash].clone()
-        let p = after[slash..after.len()].clone()
-        (a, p)
+        "/${after[mut_cut..after.len()]}"
     }
-    if authority.len() == 0 {
-        return .None
+    // "user:password@host": for the origin's own login, never part of the name.
+    let mut_from: u64 = 0
+    for i in 0..mut_cut {
+        if after.byte(i) == 64u8 {
+            mut_from = i + 1
+        }
     }
-    let target = parse_host_port_pair(authority)?
-    let mut_head = "${method} ${path} HTTP/1.1\r\n"
-    // Strip hop-by-hop proxy headers: they describe OUR hop, not the origin's,
-    // and leaking them forwards what the client told its proxy to a third party.
-    for line in rest_of_head.split("\r\n") {
-        if line.len() == 0 {
+    let authority = after[mut_from..mut_cut].clone()
+    let target = parse_host_port_pair(authority, 80)?
+    let lines = rest_of_head.split("\r\n")
+    // A connection that changes its protocol stays with this origin anyway.
+    let upgrades = lines.any(|l| names(l, "upgrade"))
+    let mut_head = "${method} ${path} ${version}\r\n"
+    let mut_host = false
+    for line in lines.view_of() {
+        let hop = names(line, "connection") || names(line, "keep-alive")
+        if line.len() == 0 || starts_ci(line, "proxy-") || (hop && !upgrades) {
             continue ()
         }
-        // Byte-wise "proxy-" check: line[0..6] traps on a multibyte char
-        // straddling byte 6 (same family as audit N-11).
-        let proxy_prefix = "proxy-"
-        let is_proxy_header = line.len() >= 6 && for i in 0..6 {
-            let a = line.byte(i)
-            let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
-            if la != proxy_prefix.byte(i) {
-                break false
-            }
-            true
-        } else {
-            true
-        }
-        if is_proxy_header {
-            continue ()
-        }
+        mut_host = mut_host || names(line, "host")
         mut_head.push(line)
         mut_head.push("\r\n")
     }
-    if !mut_head.contains("Host:") && !mut_head.contains("host:") {
+    if !mut_host {
         mut_head.push("Host: ${authority}\r\n")
     }
-    // The split dropped the terminating blank line that ends the header
-    // block — without it the origin waits forever (caught by the e2e
-    // harness: forward fetches hung after the Proxy-* strip landed).
+    if !upgrades {
+        mut_head.push("Connection: close\r\n")
+    }
+    // The blank line that ends the head; without it the origin waits forever.
     mut_head.push("\r\n")
     .Some((target, mut_head))
 }
 
-/// Parses `CONNECT host:port HTTP/1.x`, `GET /pac HTTP/1.x`, or a plain-HTTP
-/// forward request (absolute-URI GET/POST/HEAD) from the head of `buf`.
-/// Returns .None when more bytes are needed or the request is unsupported —
-/// callers MUST close the connection once `is_complete` is true and parsing
-/// still failed (a .None here is otherwise a hot busy-loop).
+/// Parses the request at the start of `buf`. .None when it is incomplete or not
+/// one of ours; a caller that has seen `is_complete` must then answer and close
+/// (waiting for more would never end).
 pub fn parse_request(buf: [u8]) -> Option<HttpReq> {
     let end = header_end(buf)?
     let text = std.bytes.to_str(buf[0..end]) catch { std.Malformed { .. } => return .None }
@@ -226,77 +238,60 @@ pub fn parse_request(buf: [u8]) -> Option<HttpReq> {
     let line = text[0..line_end].clone()
     let rest = text[line_end + 2..text.len()].clone()
     let parts = line.split(" ")
-    if parts.len() < 3 {
+    if parts.len() != 3 || parts[0].len() == 0 || !parts[2].starts_with("HTTP/1.") {
         return .None
     }
-    let method = parts[0].clone()
-    if method == "CONNECT" {
-        let hp = parts[1].clone()
-        let target = parse_host_port_pair(hp)?
-        .Some(HttpReq { is_connect: true, is_pac: false, is_forward: false, rewrite_head: "", consumed: end, target: target })
-    } else if method == "GET" {
-        let path = parts[1].clone()
-        if path == "/pac" || path.starts_with("/pac?") {
-            .Some(HttpReq { is_connect: false, is_pac: true, is_forward: false, rewrite_head: "", consumed: end, target: HttpTarget { host: "", port: 0 } })
-        } else {
-            let fwd = forward_rewrite(method, path, rest)?
-            .Some(HttpReq { is_connect: false, is_pac: false, is_forward: true, rewrite_head: fwd.1, consumed: end, target: fwd.0 })
-        }
-    } else if method == "POST" || method == "HEAD" {
-        let fwd = forward_rewrite(method, parts[1].clone(), rest)?
-        .Some(HttpReq { is_connect: false, is_pac: false, is_forward: true, rewrite_head: fwd.1, consumed: end, target: fwd.0 })
-    } else {
-        .None
+    let named = header_value(buf, "host") ?? ""
+    let host = match parse_host_port_pair(named, 80) {
+        .Some(t) => t.host.clone(),
+        .None => "",
     }
+    let none = HttpTarget { host: "", port: 0 }
+    if parts[0] == "CONNECT" {
+        let target = parse_host_port_pair(parts[1], 443)?
+        return .Some(HttpReq { is_connect: true, is_pac: false, is_forward: false, rewrite_head: "", consumed: end, target: target, host: host })
+    }
+    if parts[0] == "GET" && (parts[1] == "/pac" || parts[1].starts_with("/pac?") || parts[1] == "/proxy.pac") {
+        return .Some(HttpReq { is_connect: false, is_pac: true, is_forward: false, rewrite_head: "", consumed: end, target: none, host: host })
+    }
+    let fwd = forward_rewrite(parts[0], parts[1], parts[2], rest)?
+    .Some(HttpReq { is_connect: false, is_pac: false, is_forward: true, rewrite_head: fwd.1, consumed: end, target: fwd.0, host: host })
 }
 
-/// Parses "host:port", "[v6]:port", "v6" (default port applied when absent).
-pub fn parse_host_port_pair(s: str) -> Option<HttpTarget> {
+/// Parses "host:port", "[v6]:port", or either without a port.
+pub fn parse_host_port_pair(s: str, default_port: u16) -> Option<HttpTarget> {
     // Audit N-19: a domain target is length-prefixed with ONE byte on the
     // wire, so a host over 255 bytes would wrap the length and desync the
-    // stream. 261 = 255 host + "[...]:65535" framing slack.
-    if s.len() == 0 || s.len() > 261 {
+    // stream. 263 = 255 host + "[]:65535".
+    if s.len() == 0 || s.len() > 263 {
         return .None
     }
+    let mut_host = s.clone()
+    let mut_port = ""
     if s.starts_with("[") {
         let close = s.find("]") catch { std.NotFound {} => return .None }
-        let host = s[1..close].clone()
+        mut_host = s[1..close].clone()
         let rest = s[close + 1..s.len()].clone()
-        if rest.starts_with(":") {
-            let port = try {
-                std.num.parse_u64(rest[1..rest.len()].clone())?
-            } catch {
-                std.Malformed { .. } => 0,
-                std.Overflow {} => 0,
-            }
-            if port == 0 || port > 65535 {
-                return .None
-            }
-            return .Some(HttpTarget { host: host, port: port.to_u16() })
-        }
-        return .Some(HttpTarget { host: host, port: 443 })
-    }
-    // host:port (single colon) or bare host — but bare IPv6 has several colons.
-    let parts = s.split(":")
-    if parts.len() == 2 {
-        let port = try {
-            std.num.parse_u64(parts[1].clone())?
-        } catch {
-            std.Malformed { .. } => 0,
-            std.Overflow {} => 0,
-        }
-        if port == 0 || port > 65535 {
+        if rest.len() > 0 && !rest.starts_with(":") {
             return .None
         }
-        if parts[0].len() == 0 || parts[0].len() > 255 {
-            return .None
+        mut_port = if rest.len() > 1 { rest[1..rest.len()].clone() } else { "" }
+    } else {
+        // One colon separates a port; several are a bare IPv6 address.
+        let parts = s.split(":")
+        if parts.len() == 2 {
+            mut_host = parts[0].clone()
+            mut_port = parts[1].clone()
         }
-        return .Some(HttpTarget { host: parts[0].clone(), port: port.to_u16() })
     }
-    if s.len() > 255 {
+    if mut_host.len() == 0 || mut_host.len() > 255 {
         return .None
     }
-    .Some(HttpTarget { host: s.clone(), port: 443 })
+    if mut_port.len() == 0 {
+        return .Some(HttpTarget { host: mut_host, port: default_port })
+    }
+    let port = std.num.parse_u64(mut_port) catch { std.Malformed { .. } => 0, std.Overflow {} => 0 }
+    if port == 0 || port > 65535 { .None } else { .Some(HttpTarget { host: mut_host, port: port.to_u16() }) }
 }
 
 /// "HTTP/1.1 200 Connection established" (tunnel opened).
@@ -320,10 +315,14 @@ pub fn build_error(code: u16, reason: str) -> std.bytes.Bytes {
     b
 }
 
-/// The PAC file served at /pac — points PAC-aware systems at the local SOCKS5.
+/// The PAC file served at /pac: everything through the local SOCKS5 listener.
+/// There is no "; DIRECT" at the end on purpose. With it, a browser quietly goes
+/// around the tunnel whenever the tunnel is down, which shows the sites it opens
+/// to exactly the network it is used against.
 pub fn pac_js(socks_host: str, socks_port: u16) -> str {
     let host = if socks_host.len() == 0 { "127.0.0.1" } else { socks_host.clone() }
-    "function FindProxyForURL(url, host) {\r\n  return \"SOCKS5 ${host}:${socks_port}; SOCKS ${host}:${socks_port}; DIRECT\";\r\n}\r\n"
+    let at = if host.contains(":") { "[${host}]:${socks_port}" } else { "${host}:${socks_port}" }
+    "function FindProxyForURL(url, host) {\r\n  if (isPlainHostName(host) || host === \"127.0.0.1\") return \"DIRECT\";\r\n  return \"SOCKS5 ${at}; SOCKS ${at}\";\r\n}\r\n"
 }
 
 /// Full HTTP response wrapping the PAC body.
@@ -391,37 +390,67 @@ test "proxy auth accept, reject, absent, padded b64" {
     assert build_proxy_auth_reply().len() > 40
 }
 
-test "forward rewrite strips proxy headers and adds host" {
-    let head = "GET http://e.com/p HTTP/1.1\r\nProxy-Connection: keep-alive\r\nproxy-authorization: Basic x\r\nAccept: */*\r\n\r\n"
-    let head_text = head[0..head.len()].clone()
-    let line_end = head_text.find("\r\n") catch { std.NotFound {} => return () }
-    let rest = head_text[line_end + 2..head_text.len()].clone()
-    let fwd = forward_rewrite("GET", "http://e.com/p", rest)
-    assert fwd is .Some
-    if fwd is .Some(pair) {
-        let h = pair.1
-        assert !h.contains("Proxy-")
-        assert !h.contains("proxy-")
-        assert h.contains("Accept: */*")
-        assert h.contains("Host: e.com")
-        // The header block MUST end with its blank-line terminator, or the
-        // origin waits forever (this exact bug shipped once — e2e caught it).
-        assert h.ends_with("\r\n\r\n")
+priv fn parse(text: str) -> Option<HttpReq> {
+    parse_request(std.bytes.of_str(text).view_of())
+}
+
+test "a plain request goes to port 80 and is cut down to one per connection" {
+    let assert .Some(r) = parse("GET http://e.com/p?q=1 HTTP/1.1\r\nProxy-Connection: keep-alive\r\nproxy-authorization: Basic x\r\nConnection: keep-alive\r\nAccept: */*\r\n\r\n")
+    assert r.is_forward
+    assert r.target.host == "e.com"
+    assert r.target.port == 80 // used to be 443
+    assert r.rewrite_head == "GET /p?q=1 HTTP/1.1\r\nAccept: */*\r\nHost: e.com\r\nConnection: close\r\n\r\n"
+}
+
+test "every method is forwarded, the host header is not doubled" {
+    for method in ["GET", "POST", "HEAD", "PUT", "DELETE", "OPTIONS", "PATCH"] {
+        let assert .Some(r) = parse("${method} http://e.com:8080 HTTP/1.1\r\nhost: e.com:8080\r\nX-Host: other\r\n\r\n")
+        assert r.target.port == 8080
+        assert r.rewrite_head == "${method} / HTTP/1.1\r\nhost: e.com:8080\r\nX-Host: other\r\nConnection: close\r\n\r\n"
     }
+    // A header that only ends in "Host:" is not one.
+    let assert .Some(r) = parse("GET http://e.com/ HTTP/1.0\r\nX-Forwarded-Host: x\r\n\r\n")
+    assert r.rewrite_head.contains("\r\nHost: e.com\r\n")
+    assert r.rewrite_head.starts_with("GET / HTTP/1.0\r\n")
+}
+
+test "odd URLs" {
+    let assert .Some(a) = parse("GET http://user:p%40ss@e.com?x=1 HTTP/1.1\r\n\r\n")
+    assert a.target.host == "e.com"
+    assert a.rewrite_head.starts_with("GET /?x=1 HTTP/1.1\r\nHost: e.com\r\n")
+    let assert .Some(b) = parse("GET HTTP://[2001:db8::1]:81/ HTTP/1.1\r\n\r\n")
+    assert b.target.host == "2001:db8::1"
+    assert b.target.port == 81
+    assert parse("GET https://e.com/ HTTP/1.1\r\n\r\n") is .None
+    assert parse("GET /index.html HTTP/1.1\r\nHost: e.com\r\n\r\n") is .None
+    assert parse("GET http://:80/ HTTP/1.1\r\n\r\n") is .None
+    // A protocol change needs its own Connection header.
+    let assert .Some(w) = parse("GET http://e.com/ws HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+    assert w.rewrite_head.contains("Connection: Upgrade\r\n")
+    assert !w.rewrite_head.contains("close")
+}
+
+test "the PAC file never sends a browser around the tunnel" {
+    let js = pac_js("192.0.2.1", 1080)
+    assert js.contains("SOCKS5 192.0.2.1:1080")
+    assert !js.contains("; DIRECT")
+    assert pac_js("2001:db8::1", 1080).contains("SOCKS5 [2001:db8::1]:1080")
+    let assert .Some(r) = parse("GET /pac HTTP/1.1\r\nHost: laptop.local:8080\r\n\r\n")
+    assert r.host == "laptop.local"
 }
 
 test "host port pair variants" {
-    let a = parse_host_port_pair("example.com:8443")
+    let a = parse_host_port_pair("example.com:8443", 443)
     assert a is .Some
     if a is .Some(t) {
         assert t.port == 8443
     }
-    let v6 = parse_host_port_pair("[2001:db8::1]:443")
+    let v6 = parse_host_port_pair("[2001:db8::1]:443", 443)
     assert v6 is .Some
     if v6 is .Some(t2) {
         assert t2.host == "2001:db8::1"
     }
-    let bare = parse_host_port_pair("example.com")
+    let bare = parse_host_port_pair("example.com", 443)
     assert bare is .Some
     // Audit N-19 regression: >255-byte hosts are refused, never wrapped.
     let mut_long = ""
@@ -432,8 +461,8 @@ test "host port pair variants" {
         mut_long.push("a")
         continue(i + 1)
     }
-    assert parse_host_port_pair(mut_long) is .None
-    assert parse_host_port_pair("${mut_long}:443") is .None
+    assert parse_host_port_pair(mut_long, 443) is .None
+    assert parse_host_port_pair("${mut_long}:443", 443) is .None
     // Audit N-11 regression: multibyte bytes straddling the old slice
     // offsets are a plain miss/false, never a utf8_boundary trap.
     let evil = "CONNECT a.com:443 HTTP/1.1\r\nProxy-Authorization: \u{FFFD}\u{FFFD}\u{FFFD}Basic dTpw\r\n\r\n"
@@ -473,7 +502,7 @@ test "fuzz: seeded random heads never trap" {
             sm[0] = r.next().to_u8()
         }
         let _ = parse_request(m.view_of())
-        let _ = forward_rewrite("GET", "http://t.example/x", std.text.from_utf8(m.view_of().to_vec()) catch { std.Malformed { .. } => "" })
+        let _ = forward_rewrite("GET", "http://t.example/x", "HTTP/1.1", std.text.from_utf8(m.view_of().to_vec()) catch { std.Malformed { .. } => "" })
     }
     // Unconditional anchors.
     let full = "CONNECT t.example:443 HTTP/1.1\r\nHost: t.example:443\r\n\r\n"

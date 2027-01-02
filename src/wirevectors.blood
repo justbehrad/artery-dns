@@ -1,186 +1,138 @@
-/// Byte-exact interop test vectors for protocol v2: an independent
-/// implementation can verify its framing and crypto OFFLINE against these
-/// constants, without a server or any network. See docs/PROTOCOL.md,
-/// "Interop test vectors", for the inputs and regeneration instructions.
+/// Byte-exact test vectors for the wire protocol v3.
 ///
-/// The vectors were produced by THIS implementation (src/cryptoutil.blood +
-/// src/wire.blood + src/b32.blood, std.crypto AES-256-GCM / keyed BLAKE2b) and
-/// are frozen here so accidental crypto or framing changes break the build.
-/// This file deliberately contains no pub functions and touches no production
-/// code: it is a contract, not a library.
+/// They come from an independent implementation (tests/vectors/v3.py: Python,
+/// `cryptography` and hashlib, no Artery code), so they check this code rather
+/// than repeat it, and they freeze the format: a change in framing or crypto
+/// breaks the build. Inputs: psk = 32 bytes of 0xAB, cid = 01 02 03 04 05,
+/// domain t.example.com. See docs/PROTOCOL.md, "Test vectors".
 namespace artery.wirevectors
 
-// Fixed interop inputs (docs/PROTOCOL.md):
-//   psk = 32 bytes of 0xAB; cid = 01 02 03 04 05; hello ts_ms = 1700000000000.
-priv fn interop_psk() -> [u8; 32] {
+priv const KEY_ID_HEX: str = "8a"
+
+/// HELLO, seq 1: version 3, ts_ms 1700000000000, flags PROBE, down_hint 1232.
+priv const HELLO_PLAIN: str = "03030000018bcfe568000104d0"
+priv const HELLO_NAME: str = "dluqtfrwobmj3ewno67zscjv2figyryzey5pmg7lbkjdh6sytwjmypnlhmrio7q.t.example.com"
+
+/// ACK, seq 0x80000001: base 5, mask 0x0F. One label of 63 characters.
+priv const ACK_PLAIN: str = "0200000005000000000000000f"
+priv const ACK_NAME: str = "hrpfg54hh3z4pecgayaeawjjwwcw4tm5abrdupk4kbzyfndty6ieo225otc7wmi.t.example.com"
+
+/// The same, seq 0x80000002, with streams 7 and 500 paused.
+priv const ACK_PAUSED_PLAIN: str = "0200000005000000000000000f000701f4"
+priv const ACK_PAUSED_NAME: str = "cla5nl5msazc42rolr74dteoykbhl2yycaarn5nwtegrhq6vvourvmroniwe7er.22lfgw.t.example.com"
+
+/// BYE, seq 0x80000003, stream 4242.
+priv const BYE_PLAIN: str = "091092"
+priv const BYE_NAME: str = "6na6tsakrgcmy6l3ugk4b4sd5lga6ayezr4xq4allm4fp6a.t.example.com"
+
+/// DATA, seq 2, stream 7, offset 0: "hi" padded to 32 bytes (flag PADDED, the
+/// last byte is the number of pad bytes before it).
+priv const DATA_PLAIN: str = "0100070000000002686900000000000000000000000000000000000000000015"
+priv const DATA_NAME: str = "kb743rcycr5ehj6rfxsjs3rd3uyrnpravknyv46fhealvljxrhdtqmnbbqachyv.6yxhfc7ooyboz46sdu7j6zpi2p2gik.t.example.com"
+
+/// HELLO_ACK, seq 41: session created at 1700000000123.
+priv const HELLO_ACK_PLAIN: str = "040000018bcfe5687b00"
+priv const HELLO_ACK_TXT: str = "30f301da33d998ecf1518acdbd4630f301f3fd1fa5d194436929433d0053"
+
+/// OPEN_ERR, seq 0x80000001: stream 3, egress blocked.
+priv const OPEN_ERR_PLAIN: str = "08000304"
+priv const OPEN_ERR_TXT: str = "a8cc263a1f3e9e8b28cc263b9acd5a1258264064c538600e"
+
+/// PONG, seq 0xB0000001: 16 bytes of 0x09.
+priv const PONG_PLAIN: str = "0609090909090909090909090909090909"
+priv const PONG_TXT: str = "2df76481536c7ee30886e7d0e7510b0160ace2b1e59df76480da6d760ba70730710552108f"
+
+/// HELLO_ACK with CLOCK, seq 0xB0000002: echoes 1700000000000, server time
+/// 1700000000123.
+priv const CLOCK_ACK_PLAIN: str = "040000018bcfe56800010000018bcfe5687b"
+priv const CLOCK_ACK_TXT: str = "ae9ce83f20a096ee38ec2ff0e59cc4eb7e8316b5bc301e9ce83d192353b94b5efb45e74ee9f0"
+
+/// RESET, seq 0xB0000003.
+priv const RESET_PLAIN: str = "0a"
+priv const RESET_TXT: str = "2bac46cd349bac46cee30a6aa18321c4df52286e2d"
+
+priv const CID: [u8; 5] = [1u8, 2, 3, 4, 5]
+
+priv fn psk() -> [u8; 32] {
     [0xABu8; 32]
 }
 
-priv fn interop_cid() -> [u8; 5] {
-    [1u8, 2, 3, 4, 5]
+priv fn keys() -> artery.cryptoutil.SessionKeys {
+    artery.cryptoutil.derive_keys(psk(), CID) catch { _ => keys() }
 }
 
-/// Vector 1: cryptoutil.key_id(psk) selects the PSK row in the uplink framing.
-priv const KEY_ID_HEX: str = "13"
-
-/// Vector 2: cryptoutil.nonce(DIR_UP, cid, seq = 1) — dir(1) || cid(5) || seq(4 BE) || zeros(2).
-priv const NONCE_UP_SEQ1_HEX: str = "010102030405000000010000"
-
-/// Vector 3: seal_up(hello) — AES-256-GCM over wire.encode(make_hello(seq = 1,
-/// ts_ms = 1700000000000, flags = HELLO_FLAG_PROBE, down_hint = 1232)) at
-/// seq 1; ciphertext || 16-byte tag (17 + 16 = 33 bytes).
-priv const SEALED_HELLO_HEX: str = "c05645ffdb943ba3a7518c57f31b0afef13e7b6d9cba6c1664ef684d54f94ed41f"
-
-/// Vector 4: seal_up(ack) — wire.encode(make_ack(seq = 0x80000001, base = 5,
-/// mask = 0x0F)) sealed at control-band seq 0x80000001.
-priv const SEALED_ACK_HEX: str = "b04878dac91ba4fa24b052f416067d8e54ff106ef3c8cea05543ef7eaff3e04254"
-
-/// Vector 5: base32 of the framed uplink carrying vector 3 —
-/// key_id(1) || seq(4 BE = 1) || sealed hello blob; lowercase RFC 4648.
-priv const FRAMED_HELLO_B32: str = "cmaaaaabyblel763sq52hj2rrrl7ggyk73yt463nts5gyfte55ue2vhzj3kb6"
-
-priv fn hex_to_vec(hex: str) -> Vec<u8> {
-    std.enc.hex_decode_vec(hex) catch { std.Malformed { .. } => Vec.new() }
-}
-
-priv fn to_vec(b: [u8]) -> Vec<u8> {
-    let out = Vec.new<u8>()
-    for x in b {
-        out.push(x)
+/// A query name as dotted text.
+priv fn dotted(name: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let mut_at: u64 = 0
+    while name[mut_at] != 0 {
+        let n = name[mut_at].to_u64()
+        if out.len() > 0 {
+            out.push_byte(46u8)
+        }
+        out.push_bytes(name[mut_at + 1..mut_at + 1 + n])
+        mut_at = mut_at + 1 + n
     }
-    out
+    std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Vector 6: seal_up(make_bye(seq = 0x80000002, stream = 4242)) — uplink
-/// control band; plaintext `09 ‖ 80000002 ‖ 1092` (7 bytes: the stream id
-/// rides in the payload because decode zeroes stream for non-DATA kinds).
-priv const SEALED_BYE_HEX: str = "38946a28385af0aa88bdcc9bbf3db8bf18e3dd6eea32e7"
-
-/// Vector 7: seal_down(make_open_result(KIND_OPEN_ERR, stream = 3,
-/// REASON_EGRESS_BLOCKED)) at the one-shot downlink seq 0; plaintext
-/// `08 ‖ 00000000 ‖ 0003 ‖ 04` (8 bytes) + 16-byte tag.
-priv const SEALED_OPEN_ERR_HEX: str = "5aa557620aa147c929ef1d681f7ef37920a9f970ac0e2dbf"
-
-/// Vector 8: seal_down of the stateless PONG reply — seq = 0xC0000001 (pong
-/// counter band), echo payload = 16 bytes of 0x9; plaintext
-/// `06 ‖ C0000001 ‖ 09×16` (21 bytes) + 16-byte tag.
-priv const SEALED_PONG_HEX: str = "4857b849fcddc41f7c90a536fb022454baedd45fef2c2b9bddda7265ec7c0de5be62e81540"
-
-/// Vector 9: seal_up of the padded DATA query — seq = 2, stream = 7, payload
-/// "hi" grown by maybe_pad to the 16-byte plaintext
-/// `01 ‖ 00000002 ‖ 0007 ‖ 00000000 ‖ 02 ‖ 6869 ‖ 00×17 ‖ 11`
-/// (32-byte maybe_pad plaintext: flags carry DATA_FLAG_PADDED and the last
-/// payload byte holds the pad length 17).
-priv const SEALED_PADDED_HEX: str = "371efd055e63240f149f09de0820c7617469e88c600c144dd04d146b8e9780bb8971c23ea8db0a29f53263133ad06ea1"
-
-/// Vector 9b: base32 of the framed uplink `key_id ‖ seq(4 BE = 2) ‖ blob`
-/// carrying vector 9 (lowercase RFC 4648).
-priv const FRAMED_PADDED_B32: str = "cmaaaaacg4pp2bk6mmsa6fe7bhpaqighmf2gt2emmagbitoqjukgxduxqc5ys4och2unwcrj6uzggez22bxkc"
-
-test "v2 interop vectors: framing bytes" {
-    let psk = interop_psk()
-    let cid = interop_cid()
-    // Vector 1: key_id.
-    assert std.enc.hex_str([artery.cryptoutil.key_id(psk)?]) == KEY_ID_HEX
-    // Vector 2: uplink nonce for seq 1.
-    assert std.enc.hex_str(artery.cryptoutil.nonce(artery.wire.DIR_UP, cid, 1)) == NONCE_UP_SEQ1_HEX
-    // Vector 5: base32 of the framed uplink; decode must invert it exactly.
-    let keys = artery.cryptoutil.derive_keys(psk, cid)?
-    let hello = artery.wire.make_hello(1, 1700000000000, artery.wire.HELLO_FLAG_PROBE, 1232)
-    let hello_body = artery.wire.encode(hello)
-    let blob_h = artery.cryptoutil.seal_up(keys, cid, 1, hello_body.view_of())
-    let framed = std.bytes.Bytes.with_capacity(5 + blob_h.len())
-    framed.push_byte(0x13u8)
-    framed.push_u32_be(1)
-    framed.push_bytes(blob_h.view_of())
-    assert artery.b32.encode(framed.view_of()) == FRAMED_HELLO_B32
-    assert artery.b32.decode(FRAMED_HELLO_B32)? == to_vec(framed.view_of())
+/// Sealing `d` gives exactly `name`, and the server reads it back.
+priv fn check_up(d: artery.wire.Datagram, plain: str, name: str) -> bool {
+    let zone = artery.dnsauth.zone_wire("t.example.com")
+    let wire = artery.frame.seal_query(keys(), 0x8Au8, CID, d, zone.view_of(), 0)
+    let up = artery.frame.read_labels(wire.view_of()[0..wire.len() - zone.len()])
+    let back = match up {
+        .Some(u) => artery.cryptoutil.open_up(keys(), u.cid, u.seq, u.sealed.view_of()) ?? Vec.new(),
+        .None => Vec.new(),
+    }
+    std.enc.hex_str(artery.wire.encode(d).view_of()) == plain && dotted(wire.view_of()) == name && std.enc.hex_str(back.view_of()) == plain
 }
 
-test "v2 interop vectors: seal matches and opens" {
-    let psk = interop_psk()
-    let cid = interop_cid()
-    let keys = artery.cryptoutil.derive_keys(psk, cid)?
-    // Vector 3: sealing is deterministic (RFC 8439 AEAD) — byte-exact match.
-    let hello = artery.wire.make_hello(1, 1700000000000, artery.wire.HELLO_FLAG_PROBE, 1232)
-    let hello_body = artery.wire.encode(hello)
-    let blob_h = artery.cryptoutil.seal_up(keys, cid, 1, hello_body.view_of())
-    assert std.enc.hex_str(blob_h.view_of()) == SEALED_HELLO_HEX
-    // ...and the frozen bytes open back to the exact plaintext.
-    let opened = artery.cryptoutil.open_up(keys, cid, 1, to_vec(hex_to_vec(SEALED_HELLO_HEX)).view_of()) ?? Vec.new()
-    assert opened == to_vec(hello_body.view_of())
-    // Vector 4: control-band seal, same contract.
-    let ack = artery.wire.make_ack(0x80000001u32, 5, 0x0F)
-    let ack_body = artery.wire.encode(ack)
-    let blob_a = artery.cryptoutil.seal_up(keys, cid, 0x80000001u32, ack_body.view_of())
-    assert std.enc.hex_str(blob_a.view_of()) == SEALED_ACK_HEX
-    let opened_a = artery.cryptoutil.open_up(keys, cid, 0x80000001u32, to_vec(hex_to_vec(SEALED_ACK_HEX)).view_of()) ?? Vec.new()
-    assert opened_a == to_vec(ack_body.view_of())
-    // The AAD binds cid AND seq: the frozen hello blob must fail under any
-    // other slot, proving the vectors really exercise the binding.
-    let wrong_seq = artery.cryptoutil.open_up(keys, cid, 2, to_vec(hex_to_vec(SEALED_HELLO_HEX)).view_of())
-    assert wrong_seq is .None
+/// Sealing `d` gives exactly `txt`, and the client reads it back.
+priv fn check_down(d: artery.wire.Datagram, plain: str, txt: str) -> bool {
+    let b = artery.frame.seal_answer(keys(), CID, d)
+    let back = match artery.frame.open_answer(keys(), CID, b.view_of()) {
+        .Some(r) => r.seq == d.seq && std.enc.hex_str(artery.wire.encode(r).view_of()) == plain,
+        .None => false,
+    }
+    std.enc.hex_str(artery.wire.encode(d).view_of()) == plain && std.enc.hex_str(b.view_of()) == txt && back
 }
 
-test "v2 interop vectors: bye, open_err, pong, padded data" {
-    let psk = interop_psk()
-    let cid = interop_cid()
-    let keys = artery.cryptoutil.derive_keys(psk, cid)?
-    // Vector 6: BYE — seal matches, opens back, and the stream id survives
-    // via the payload (bye_stream contract).
-    let bye = artery.sess.make_bye(0x80000002u32, 4242)
-    let bye_body = artery.wire.encode(bye)
-    assert std.enc.hex_str(bye_body.view_of()) == "09800000021092"
-    let blob_b = artery.cryptoutil.seal_up(keys, cid, 0x80000002u32, bye_body.view_of())
-    assert std.enc.hex_str(blob_b.view_of()) == SEALED_BYE_HEX
-    let opened_b = artery.cryptoutil.open_up(keys, cid, 0x80000002u32, to_vec(hex_to_vec(SEALED_BYE_HEX)).view_of()) ?? Vec.new()
-    assert opened_b == to_vec(bye_body.view_of())
-    assert artery.sess.bye_stream(artery.wire.decode(bye_body.view_of())?) == 4242
-    assert artery.cryptoutil.open_up(keys, cid, 0x80000003u32, to_vec(hex_to_vec(SEALED_BYE_HEX)).view_of()) is .None
-    // Vector 7: OPEN_ERR downlink — seal matches and opens under seq 0 only.
-    let oerr = artery.wire.make_open_result(artery.wire.KIND_OPEN_ERR, 3, artery.wire.REASON_EGRESS_BLOCKED)
-    let oerr_body = artery.wire.encode(oerr)
-    assert std.enc.hex_str(oerr_body.view_of()) == "0800000000000304"
-    let blob_o = artery.cryptoutil.seal_down(keys, cid, 0u32, oerr_body.view_of())
-    assert std.enc.hex_str(blob_o.view_of()) == SEALED_OPEN_ERR_HEX
-    let opened_o = artery.cryptoutil.open_down(keys, cid, 0u32, to_vec(hex_to_vec(SEALED_OPEN_ERR_HEX)).view_of()) ?? Vec.new()
-    assert opened_o == to_vec(oerr_body.view_of())
-    let parsed_o = artery.wire.decode(oerr_body.view_of())?
-    assert artery.wire.open_result_stream(parsed_o) == 3
-    assert artery.wire.open_result_reason(parsed_o) == artery.wire.REASON_EGRESS_BLOCKED
-    assert artery.cryptoutil.open_down(keys, cid, 1u32, to_vec(hex_to_vec(SEALED_OPEN_ERR_HEX)).view_of()) is .None
-    // Vector 8: PONG downlink — pong-counter-band seq, stateless echo body.
-    let pong_echo = Vec.filled<u8>(16, 9u8)
-    let pong = artery.wire.Datagram { kind: artery.wire.KIND_PONG, seq: 0xC0000001u32, stream: 0, offset: 16, flags: 0, payload: pong_echo }
-    let pong_body = artery.wire.encode(pong)
-    assert std.enc.hex_str(pong_body.view_of()) == "06c000000109090909090909090909090909090909"
-    let blob_p = artery.cryptoutil.seal_down(keys, cid, 0xC0000001u32, pong_body.view_of())
-    assert std.enc.hex_str(blob_p.view_of()) == SEALED_PONG_HEX
-    let opened_p = artery.cryptoutil.open_down(keys, cid, 0xC0000001u32, to_vec(hex_to_vec(SEALED_PONG_HEX)).view_of()) ?? Vec.new()
-    assert opened_p == to_vec(pong_body.view_of())
-    // Vector 9: padded DATA query — pad math is exact, seal matches, and
-    // strip_pad recovers the original payload with the flag cleared.
-    let hi = Vec.new<u8>()
-    hi.push(0x68u8)
-    hi.push(0x69u8)
-    let raw = artery.wire.Datagram { kind: artery.wire.KIND_DATA, seq: 2u32, stream: 7, offset: 0, flags: 0, payload: hi }
-    let raw_payload = to_vec(raw.payload.view_of())
+test "v3 vectors: query names" {
+    assert std.enc.hex_str([artery.cryptoutil.key_id(psk())?]) == KEY_ID_HEX
+    assert check_up(artery.wire.make_hello(1, 1700000000000, artery.wire.HELLO_FLAG_PROBE, 1232), HELLO_PLAIN, HELLO_NAME)
+    assert check_up(artery.wire.make_ack(0x80000001u32, 5, 0x0F, []), ACK_PLAIN, ACK_NAME)
+    assert check_up(artery.wire.make_ack(0x80000002u32, 5, 0x0F, [7u16, 500]), ACK_PAUSED_PLAIN, ACK_PAUSED_NAME)
+    assert check_up(artery.sess.make_bye(0x80000003u32, 4242), BYE_PLAIN, BYE_NAME)
+    let raw = artery.wire.Datagram { kind: artery.wire.KIND_DATA, seq: 2, stream: 7, offset: 0, flags: 0, payload: [0x68u8, 0x69].to_vec() }
     let padded = artery.sess.maybe_pad(raw, 1100)
-    assert padded.flags & artery.sess.DATA_FLAG_PADDED != 0
-    let padded_body = artery.wire.encode(padded)
-    assert std.enc.hex_str(padded_body.view_of()) == "0100000002000700000000026869000000000000000000000000000000000011"
-    let blob_d = artery.cryptoutil.seal_up(keys, cid, 2u32, padded_body.view_of())
-    assert std.enc.hex_str(blob_d.view_of()) == SEALED_PADDED_HEX
-    let opened_d = artery.cryptoutil.open_up(keys, cid, 2u32, to_vec(hex_to_vec(SEALED_PADDED_HEX)).view_of()) ?? Vec.new()
-    assert opened_d == to_vec(padded_body.view_of())
-    // Vector 9b: the framed uplink in base32, exactly as it rides in QNAME.
-    let framed = std.bytes.Bytes.with_capacity(5 + blob_d.len())
-    framed.push_byte(0x13u8)
-    framed.push_u32_be(2)
-    framed.push_bytes(blob_d.view_of())
-    assert artery.b32.encode(framed.view_of()) == FRAMED_PADDED_B32
-    let stripped = artery.sess.strip_pad(artery.wire.decode(padded_body.view_of())?)
-    assert stripped.flags & artery.sess.DATA_FLAG_PADDED == 0
-    assert stripped.payload == raw_payload
-    assert artery.cryptoutil.open_up(keys, cid, 3u32, to_vec(hex_to_vec(SEALED_PADDED_HEX)).view_of()) is .None
+    assert check_up(padded, DATA_PLAIN, DATA_NAME)
+    let back = artery.sess.strip_pad(artery.wire.decode(artery.wire.encode(padded).view_of(), 2)?)
+    assert back.flags == 0
+    assert back.payload == [0x68u8, 0x69].to_vec()
+}
+
+test "v3 vectors: TXT records" {
+    let hello_ack = artery.wire.make_hello_ack(1700000000123)
+    hello_ack.seq = 41
+    assert check_down(hello_ack, HELLO_ACK_PLAIN, HELLO_ACK_TXT)
+    let refused = artery.wire.make_open_result(artery.wire.KIND_OPEN_ERR, 3, artery.wire.REASON_EGRESS_BLOCKED)
+    refused.seq = 0x80000001u32
+    assert check_down(refused, OPEN_ERR_PLAIN, OPEN_ERR_TXT)
+    let pong = artery.wire.Datagram { kind: artery.wire.KIND_PONG, seq: 0xB0000001u32, stream: 0, offset: 0, flags: 0, payload: Vec.filled<u8>(16, 9u8) }
+    assert check_down(pong, PONG_PLAIN, PONG_TXT)
+    let clock = artery.wire.make_clock_ack(1700000000000, 1700000000123)
+    clock.seq = 0xB0000002u32
+    assert check_down(clock, CLOCK_ACK_PLAIN, CLOCK_ACK_TXT)
+    let reset = artery.wire.make_reset()
+    reset.seq = 0xB0000003u32
+    assert check_down(reset, RESET_PLAIN, RESET_TXT)
+}
+
+test "v3 vectors: the sequence number is bound to the ciphertext" {
+    let sealed = artery.cryptoutil.seal_up(keys(), CID, 1, [1u8, 2, 3])
+    assert artery.cryptoutil.open_up(keys(), CID, 1, sealed.view_of()) is .Some
+    assert artery.cryptoutil.open_up(keys(), CID, 2, sealed.view_of()) is .None
+    assert artery.cryptoutil.open_up(keys(), [1u8, 2, 3, 4, 6], 1, sealed.view_of()) is .None
+    assert artery.cryptoutil.open_down(keys(), CID, 1, sealed.view_of()) is .None
 }

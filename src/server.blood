@@ -10,33 +10,30 @@
 ///
 /// Non-tunnel queries get NXDOMAIN, so the endpoint blends into normal DNS.
 ///
-/// v2 changes versus v1 (this file):
+/// This file owns the sockets, the event loop, the DNS front and the admin
+/// socket. What happens inside a session is in server_session.blood (same
+/// namespace).
+///
 ///   - sessions are keyed by (key_id, domain, cid): multi-PSK safe, two tunnel
 ///     domains on one box never share a cid namespace
-///   - the spurious self-ACK after DATA (which acked the server's own send
-///     window using its receive base) is GONE; real ACKs from the client are
-///     processed, and duplicate ACKs trigger a fast retransmit
-///   - downlink retransmissions actually happen (RTO-driven, one per query turn)
-///   - HELLO: version check, freshness, per-(key_id,cid) replay watermark LRU
-///     (>= 512 entries) covering both timestamps and DATA seqs
-///   - an orphan datagram that opens cleanly recreates the session and answers
-///     HELLO_ACK (implicit re-HELLO — the client's fast recovery path)
-///   - HELLO_ACK rides the DATA band at the sender's alloc_seq, and unacked
-///     downlink is requeued on re-HELLO, so no stream bytes are lost
-///   - max_sessions is actually enforced (oldest evicted by last activity)
-///   - the stream target header is buffered across pieces (up to 260 bytes)
-///     before decoding, so long hostnames no longer fail
+///   - max_sessions is enforced (oldest evicted by last activity)
 ///   - egress filtering via allow_targets/blocked_targets domain suffixes
 ///   - upstream reads stop while the downlink buffer exceeds its cap
 ///     (backpressure) and past the 4 GiB per-stream limit
 ///   - answers to non-tunnel queries are rationed per source (max_qps_per_src)
-///   - an fd->session index replaces the O(sessions) scans per upstream event
-///   - downlink budget honors the client's HELLO down_hint
+///   - nothing in the loop blocks: names are looked up by worker tasks
+///     (lookup.blood), targets are connected through the poll set (dialq.blood)
+///   - timers use the monotonic clock: a clock step (NTP, a resumed VM) must not
+///     freeze the loop or expire every session
 namespace artery.server
 
 pub const MAX_DGRAM: u64 = 65535
 pub const GC_INTERVAL_NS: u64 = 30_000_000_000
-pub const SESSION_IDLE_MS: u64 = 180_000
+/// How often the loop looks for work that is due by the clock.
+pub const SWEEP_NS: u64 = 10_000_000
+/// An idle client polls once a minute; several of those polls may get lost
+/// before its session counts as abandoned.
+pub const SESSION_IDLE_MS: u64 = 600_000
 
 /// Poll tokens: UDP listener = 1 + 16, TCP listener = 2 + 16, upstream
 /// connections and TCP clients use raw + 16 (raw fds start at 3, so no
@@ -53,12 +50,6 @@ pub const TOKEN_DIAL_BASE: u64 = 1_000_000_000
 /// header (v1 decoded from the first single piece and failed on long names).
 pub const TARGET_HEADER_MAX: u64 = 260
 
-/// Replay watermark LRU capacity (per (key_id, cid) entries).
-pub const WATERMARK_CAP: u64 = 512
-
-/// PONG counter LRU capacity.
-pub const PONG_CAP: u64 = 4096
-
 /// TCP client connection idle timeout for the garbage collector.
 pub const TCP_IDLE_MS: u64 = 30_000
 
@@ -67,13 +58,16 @@ pub const TCP_IDLE_MS: u64 = 30_000
 /// grow fds without bound; over-cap accepts are closed immediately.
 pub const TCP_CLIENT_CAP: u64 = 256
 
+/// A stream's connection to its target.
 pub struct UpConn {
     pub fd: std.os.Fd
     pub stream: u16
     pub outbox: std.bytes.Bytes
-    pub established: bool
+    /// Reading is paused: the tunnel has enough of this stream to send.
     pub read_blocked: bool
-    pub err_streak: u64
+    /// The client has finished sending: half-close once `outbox` is out.
+    pub eof_after_flush: bool
+    pub shut: bool
 }
 
 /// A pending TCP client connection serving framed DNS queries (listen_tcp).
@@ -83,7 +77,6 @@ pub struct TcpClientConn {
     pub inbox: std.bytes.Bytes
     pub outbox: std.bytes.Bytes
     pub last_ns: u64
-    pub err_streak: u64
 }
 
 /// One configured PSK: its derived key_id and raw bytes.
@@ -94,55 +87,75 @@ pub struct PskRow {
 
 pub struct Sess {
     pub label: str
+    pub cid: [u8; 5]
     pub keys: artery.cryptoutil.SessionKeys
     pub recv: artery.sess.RecvState
     pub send: artery.sess.SendState
+    /// Downlink side of every stream, and whose turn it is.
     pub streams: Map<u16, artery.sess.StreamSend>
-    pub pending: Map<u16, Vec<u8>>
-    pub start_ms: u64
+    pub rr: u64
+    /// First bytes of streams whose target header is not complete yet.
+    pub heads: Map<u16, Vec<u8>>
+    /// Newest HELLO timestamp of the client, and the one answer to all of them.
+    pub hello_ts: u64
+    pub hello_ack: artery.wire.Datagram
     pub last_ns: u64
     pub down_hint: u64
+    /// Queries in a row that were too small for an overdue packet.
+    pub misfits: u64
     pub conns: Vec<UpConn>
-    /// Control datagrams (OPEN_OK / OPEN_ERR) waiting for a query to ride on.
-    /// Every DNS query gets exactly ONE reply, so results are queued here and
-    /// drained one per query turn by `reply_with_downlink`.
+    /// Control datagrams (OPEN_ERR) waiting for a query to ride on. Every DNS
+    /// query gets exactly ONE reply, so they are queued here and drained one per
+    /// query turn by `choose_reply`.
     pub ctrl_q: Vec<artery.wire.Datagram>
+    /// The client's latest query, if there was nothing to answer it with yet,
+    /// and how long its resolver has shown to wait for an answer.
+    pub held: Option<Held>
+    pub hold_ns: u64
+    /// The latest answers, in case a resolver asks the same thing again.
+    pub answered: Vec<Answered>
 }
 
-/// Replay watermark for one (key_id, domain, cid): max HELLO timestamp seen,
-/// max DATA sequence seen, and the next HELLO_ACK sequence to use if the session
-/// is ever recreated (keeps downlink nonces unique across epochs).
-pub struct WmRec {
-    pub max_ts: u64
-    pub max_data_seq: u32
-    pub next_ack_seq: u32
-}
-
-pub struct WmLru {
-    pub map: Map<str, WmRec>
-    pub order: Vec<str>
-}
-
-/// One in-flight upstream dial (C4, audit O-01). The socket was created with
-/// `std.sys.Net.connect_start` and is mid-handshake (`InProgress`); it lives in
-/// `sv.dials`, registered for WRITABILITY under raw + TOKEN_DIAL_BASE.
-/// Completion (writable -> `connect_finish`) or expiry (`deadline_ns`) finishes
-/// the OPEN by queueing the result on the owning session (`Sess.ctrl_q`): the
-/// query that started the dial was answered long ago, and a recursive resolver
-/// drops a second reply to the same query.
-pub struct PendDial {
-    pub fd: std.os.Fd
-    pub raw: u64
-    pub deadline_ns: u64
+/// A stream on its way to its target: looking up the name (in `sv.lookups`), or
+/// connecting to one of its addresses (inside a `PendDial`).
+pub struct Opening {
     /// Session that owns the stream.
     pub label: str
     pub sid: u16
-    /// Payload bytes already delivered past the target header (flushed to the
-    /// upstream once connected). Bytes arriving while the dial runs are
-    /// appended here by upstream_feed, so nothing is lost or reordered.
+    /// What the client has sent past the target header so far; the target gets
+    /// it first thing. Bytes that arrive meanwhile are appended.
     pub head: std.bytes.Bytes
-    /// Whether the triggering (or any later) delivery carried stream EOF.
     pub eof: bool
+    pub host: str
+    pub port: u16
+    /// Addresses still to try.
+    pub addrs: Vec<std.sys.IpAddr>
+    /// Some address was left out because streams may not go there.
+    pub refused: bool
+    pub deadline_ns: u64
+}
+
+/// A connecting socket, in the poll set for writability under
+/// raw + TOKEN_DIAL_BASE. `until_ns` is when this address has had its time.
+pub struct PendDial {
+    pub fd: std.os.Fd
+    pub raw: u64
+    pub until_ns: u64
+    pub open: Opening
+}
+
+/// A query that waits until there is something to say to its client.
+pub struct Held {
+    pub via: ReplyPath
+    pub since_ns: u64
+    pub until_ns: u64
+}
+
+/// An answer that was given: the question and the TXT content.
+pub struct Answered {
+    pub question: Vec<u8>
+    pub txt: std.bytes.Bytes
+    pub at_ns: u64
 }
 
 /// How a reply leaves the server: UDP datagrams straight to the querier, or
@@ -183,9 +196,10 @@ pub struct Server {
     pub udp: std.os.Fd
     pub poll: std.sys.Poller
     pub pool: SessPool
-    pub wm: WmLru
-    pub pong: Map<str, u64>
-    pub pong_order: Vec<str>
+    /// Newest HELLO timestamp per session label, for sessions that are gone.
+    pub hello_seen: Map<str, u64>
+    /// Counter behind every answer given without a session.
+    pub stateless: u64
     pub strangers: artery.ratelimit.Limiter
     pub tcp_listener: std.os.Fd
     pub tcp_on: bool
@@ -197,11 +211,15 @@ pub struct Server {
     pub stats_down: u64
     pub queries_seen: u64
     pub foreign_seen: u64
-    // --- C4 (audit O-01) additions, appended at the END so parallel server
-    // branches merge textually; do not reorder the fields above ---
-    /// Pending (in-flight) upstream dials, oldest first. Bounded by
-    /// artery.dialq.MAX_PENDING; each expires at its dial_timeout_ms deadline.
+    /// Streams whose target is being looked up or connected; together at most
+    /// artery.dialq.MAX_PENDING, each for at most dial_timeout_ms.
+    pub lookups: Vec<Opening>
     pub dials: Vec<PendDial>
+    /// Names to hand to the lookup workers, and what they found lately.
+    pub to_look_up: Vec<str>
+    pub names: artery.lookup.Book
+    pub egress: artery.egress.Policy
+    pub swept_ns: u64
 
     // admin (Track D1): loopback control surface + per-key_id accounting.
     pub started_ns: u64
@@ -219,8 +237,9 @@ pub struct Server {
     pub admin_err_streak: u64
 }
 
+/// Monotonic nanoseconds, for every timer and timeout.
 pub fn now_ns() -> u64 needs { std.sys.Clock } {
-    std.time.wall_ns().to_u64()
+    std.sys.Clock.now()
 }
 
 fn die_unit(msg: str) needs { std.sys.Stdio, std.os.Libc } {
@@ -288,7 +307,7 @@ test "every client keeps its own session, whatever the others do" {
     for i in 0..5 {
         let mut_s = test_sess()
         mut_s.label = "client-${i}"
-        mut_s.start_ms = 100 + i
+        mut_s.hello_ts = 100 + i
         pool_put(mut pool, mut_s)
     }
     let r = std.rand.seeded(7)
@@ -297,7 +316,7 @@ test "every client keeps its own session, whatever the others do" {
         let i = r.below(5)
         match pool_take(mut pool, "client-${i}") {
             .Some(s) => {
-                if s.start_ms != 100 + i {
+                if s.hello_ts != 100 + i {
                     mut_wrong = mut_wrong + 1
                 }
                 pool_put(mut pool, s)
@@ -346,20 +365,12 @@ fn sess_drop(mut sv: Server, label: str) needs { std.sys.Net } {
         .None => return (),
     }
     sess_forget_upidx(mut sv, sess)
-    let Sess { label: _l, keys: keys, recv: _recv, send: _send, streams: _streams, pending: _pending, start_ms: _a, last_ns: _b, down_hint: _h, conns: conns, ctrl_q: _cq } = sess
+    let Sess { label: _l, keys: keys, recv: _recv, send: _send, streams: _streams, rr: _rr, heads: _heads, hello_ts: _ts, hello_ack: _ack, last_ns: _b, down_hint: _h, misfits: _m, conns: conns, ctrl_q: _cq } = sess
     Vec.drain_with<UpConn>(move conns, |move c: UpConn| {
         std.sys.Net.close_quiet(move c.fd)
     })
     std.crypto.AesGcmKey.wipe(mut keys.up_key)
     std.crypto.AesGcmKey.wipe(mut keys.down_key)
-}
-
-fn cid_to_array(bytes: Vec<u8>) -> [u8; 5] {
-    let arr = [0u8; 5]
-    for i in 0..5 {
-        arr[i] = bytes[i]
-    }
-    arr
 }
 
 /// ASCII-lowercases a string (DNS names are case-insensitive; resolvers
@@ -420,74 +431,8 @@ fn sess_label(key_id: u8, domain_tag: str, cid_label: str) -> str {
     mut_s
 }
 
-/// Extracts the first QNAME label (the cid) from a DNS query, lowercased.
-fn first_label(buf: [u8]) -> str {
-    if buf.len() < 13 {
-        return ""
-    }
-    let n = buf[12].to_u64()
-    if n == 0 || n > 63 || 13 + n > buf.len() {
-        return ""
-    }
-    to_lower(std.bytes.to_str(buf[13..13 + n]) catch { std.Malformed { .. } => "" })
-}
-
-/// Pulls the base32 payload labels out of the QNAME: every label between the
-/// cid label and the tunnel-domain suffix, joined without dots.
-///
-/// v2: the tunnel domain is matched as a case-insensitive SUFFIX of the last
-/// labels (scanning from the END), so payload labels that happen to equal the
-/// first domain label no longer truncate the payload (the v1 bug that silently
-/// destroyed payloads). Label text is lowercased on both sides (DNS0x20).
-fn qname_payload(buf: [u8], domain: str) -> str {
-    if buf.len() < 13 {
-        return ""
-    }
-    let dom_labels = Vec.new<str>()
-    for label in domain.split(".") {
-        if label.len() > 0 {
-            dom_labels.push(to_lower(label))
-        }
-    }
-    if dom_labels.len() == 0 {
-        return ""
-    }
-    let cid_len = buf[12].to_u64()
-    let labels = Vec.new<str>()
-    loop (at: u64 = 13 + cid_len) {
-        if at >= buf.len() {
-            break ()
-        }
-        let n = buf[at].to_u64()
-        if n == 0 || n & 0xC0 == 0xC0 || at + 1 + n > buf.len() {
-            break ()
-        }
-        let label = to_lower(std.bytes.to_str(buf[at + 1..at + 1 + n]) catch { std.Malformed { .. } => "" })
-        labels.push(label)
-        continue(at + 1 + n)
-    }
-    if labels.len() < dom_labels.len() {
-        return ""
-    }
-    // The last dom_labels.len() labels must be exactly the tunnel domain.
-    let skip = labels.len() - dom_labels.len()
-    for j in 0..dom_labels.len() {
-        let got = labels.get(skip + j) ?? ""
-        let want = dom_labels.get(j) ?? ""
-        if got != want {
-            return ""
-        }
-    }
-    let parts = std.bytes.Bytes.new()
-    for i in 0..skip {
-        let label = labels.get(i) ?? ""
-        parts.push_str(label)
-    }
-    parts.to_str() catch { std.Malformed { .. } => "" }
-}
-
 /// Runs the server; never returns under normal operation.
-pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { std.Malformed, std.crypto.Blake2bError } {
+pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { std.Malformed, std.crypto.Blake2bError } {
     if !artery.config.domain_ok(cfg.domain) {
         artery.log.error("artery-server: invalid domain in config")
         return 1
@@ -536,7 +481,7 @@ pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.
     std.sys.Net.bind(udp, bind_addr) catch { std.sys.IoError { .. } => die_unit("artery-server: cannot bind UDP ${cfg.listen}: the port is in use (systemd-resolved? see docs/DEPLOY.md) or needs root/CAP_NET_BIND_SERVICE") }
     std.sys.Net.set_nonblocking(udp, true) catch { std.sys.IoError { .. } => () }
     let udp_raw = udp.borrow().raw_fd().to_u64()
-    watch_fd(mut poll, udp_raw, TOKEN_UDP, false) catch { std.sys.IoError { .. } => () }
+    artery.netio.watch(mut poll, udp_raw, TOKEN_UDP, true, false)
     // TCP DNS listener (RFC 7766), by default on the same address as UDP:
     // resolvers repeat a query over TCP when a UDP reply says TC. Built as an
     // expression so the linear Option<Fd> has exactly one definition point and
@@ -555,7 +500,7 @@ pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.
         match opened {
             .Some(tfd) => {
                 let traw = tfd.borrow().raw_fd().to_u64()
-                watch_fd(mut poll, traw, TOKEN_TCP_LISTEN, false) catch { std.sys.IoError { .. } => () }
+                artery.netio.watch(mut poll, traw, TOKEN_TCP_LISTEN, true, false)
                 artery.log.info("artery-server: TCP DNS listener active on ${tcp_text}")
                 Option.Some(tfd)
             },
@@ -596,7 +541,7 @@ pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.
         }
         let afd = open_tcp_listener(aaddr) ?? die_fd("artery-server: cannot listen on admin_listen ${cfg.admin_listen}")
         let araw = afd.borrow().raw_fd().to_u64()
-        watch_fd(mut poll, araw, araw + 16, false) catch { std.sys.IoError { .. } => () }
+        artery.netio.watch(mut poll, araw, araw + 16, true, false)
         artery.log.info("artery-server: admin control listener active on ${cfg.admin_listen}")
         Option.Some(afd)
     } else {
@@ -608,10 +553,10 @@ pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.
         .None => std.os.Fd.virtual(0) ?? die_fd("artery-server: internal fd error"),
     }
     let tag = hex2(domain_hash_byte(cfg.domain))
-    let wm = WmLru { map: Map.new(), order: Vec.new() }
     let zone = artery.dnsauth.zone_wire(cfg.domain)
     let ns_wire = if cfg.ns_host.len() > 0 { artery.dnsauth.zone_wire(cfg.ns_host) } else { std.bytes.Bytes.new() }
     let strangers_rate = cfg.max_qps_per_src
+    let egress = artery.egress.policy(cfg)
     let sv = Server {
         cfg: cfg,
         psks: psk_rows,
@@ -621,9 +566,8 @@ pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.
         udp: udp,
         poll: poll,
         pool: SessPool { items: Vec.new(), idx: Map.new() },
-        wm: wm,
-        pong: Map.new(),
-        pong_order: Vec.new(),
+        hello_seen: Map.new(),
+        stateless: wall_ms(),
         strangers: artery.ratelimit.new(strangers_rate),
         tcp_listener: tcp_fd,
         tcp_on: tcp_on,
@@ -635,8 +579,12 @@ pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.
         stats_down: 0,
         queries_seen: 0,
         foreign_seen: 0,
+        lookups: Vec.new(),
         dials: Vec.new(),
-
+        to_look_up: Vec.new(),
+        names: artery.lookup.new_book(),
+        egress: egress,
+        swept_ns: 0,
         started_ns: now_ns(),
         psk_up: Map.new(),
         psk_down: Map.new(),
@@ -651,10 +599,25 @@ pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.
         admin_outbox: std.bytes.Bytes.new(),
         admin_err_streak: 0,
     }
-    let code = serve(mut sv)
+    // Name lookups block, so a few worker tasks do them (see lookup.blood).
+    let desk = artery.lookup.open()
+    let code = scope {
+        let w1 = fork { artery.lookup.work(desk) }
+        let w2 = fork { artery.lookup.work(desk) }
+        let w3 = fork { artery.lookup.work(desk) }
+        let w4 = fork { artery.lookup.work(desk) }
+        let c = serve(mut sv, desk)
+        artery.lookup.stop(desk)
+        std.tasks.Task.join_ok(move w1)
+        std.tasks.Task.join_ok(move w2)
+        std.tasks.Task.join_ok(move w3)
+        std.tasks.Task.join_ok(move w4)
+        c
+    }
+    artery.lookup.release(move desk)
     // Unreachable in practice (serve loops forever); cleanup satisfies the
     // ownership checker.
-    let Server { cfg: _cfg, psks: _psks, domain_tag: _tag, zone: _zone, ns_wire: _nsw, udp: udp2, poll: poll2, pool: pool, wm: _wm, pong: _pong, pong_order: _po, strangers: _lim, tcp_listener: tcp_listener, tcp_on: _ton, tcp_conns: tcp_conns, tcp_raws: _traws, up_idx: _uidx, last_gc_ns: _l, stats_up: _su, stats_down: _sd, queries_seen: _q, foreign_seen: _f, dials: dials, started_ns: _sns, psk_up: _pu, psk_down: _pd, psk_dir: _pdir, admin_listener: admin_listener, admin_on: _aon, admin_raw: _araw, admin_client: admin_client, admin_client_on: _acon, admin_client_raw: _acraw, admin_inbox: _ainbox, admin_outbox: _aoutbox, admin_err_streak: _aes } = sv
+    let Server { cfg: _cfg, psks: _psks, domain_tag: _tag, zone: _zone, ns_wire: _nsw, udp: udp2, poll: poll2, pool: pool, hello_seen: _hs, stateless: _sl, strangers: _lim, tcp_listener: tcp_listener, tcp_on: _ton, tcp_conns: tcp_conns, tcp_raws: _traws, up_idx: _uidx, last_gc_ns: _l, stats_up: _su, stats_down: _sd, queries_seen: _q, foreign_seen: _f, lookups: _lk, dials: dials, to_look_up: _tl, names: _nm, egress: _eg, swept_ns: _sw, started_ns: _sns, psk_up: _pu, psk_down: _pd, psk_dir: _pdir, admin_listener: admin_listener, admin_on: _aon, admin_raw: _araw, admin_client: admin_client, admin_client_on: _acon, admin_client_raw: _acraw, admin_inbox: _ainbox, admin_outbox: _aoutbox, admin_err_streak: _aes } = sv
     std.sys.Net.close_quiet(move udp2)
     std.sys.Net.close_quiet(move tcp_listener)
     std.sys.Net.close_quiet(move admin_listener)
@@ -667,7 +630,7 @@ pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.
         std.sys.Net.close_quiet(move c.fd)
     })
     Vec.drain_with<PendDial>(move dials, |move p: PendDial| {
-        let PendDial { fd: pfd, raw: _r, deadline_ns: _d, label: _lb, sid: _s, head: _h, eof: _e } = p
+        let PendDial { fd: pfd, raw: _r, until_ns: _u, open: _o } = p
         std.sys.Net.close_quiet(move pfd)
     })
     code
@@ -721,41 +684,15 @@ fn drain_sess_conns(move s: Sess) needs { std.sys.Net } {
     })
 }
 
-fn watch_fd(mut poll: std.sys.Poller, raw: u64, token_raw: u64, want_write: bool) needs { std.sys.Poll } fails { std.sys.IoError } {
-    let interest = if want_write {
-        std.sys.Interest.of(.Writable)
-    } else {
-        std.sys.Interest.of(.Readable)
-    }
-    let token = std.sys.Token { raw: token_raw }
-    let raw_i = raw.to_i32()
-    let ok = try {
-        std.sys.Poll.modify(mut poll, raw_i, token, interest)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    if !ok {
-        std.sys.Poll.register(mut poll, raw_i, token, interest)?
-    }
-}
-
-fn drop_poll(mut sv: Server, raw: u64) needs { std.sys.Poll } {
-    let _ = try {
-        std.sys.Poll.deregister(mut sv.poll, raw.to_i32())?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-}
-
 /// The main loop: drain DNS queries (UDP + TCP), pump upstream sockets, GC.
-fn serve(mut sv: Server) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+fn serve(mut sv: Server, desk: artery.lookup.Desk) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
     let events = Vec.new<std.sys.PollEvent>()
     try {
         loop {
             events.clear()
-            let count = std.sys.Poll.wait(mut sv.poll, mut events, Option.Some(20_000_000))?
+            // Without clients nothing is due soon.
+            let tick = if sv.pool.items.len() == 0 { 500_000_000 } else { SWEEP_NS }
+            let count = std.sys.Poll.wait(mut sv.poll, mut events, Option.Some(tick))?
             for i in 0..count {
                 let ev = events.get_view(i)
                 if ev is .Some(e) {
@@ -776,7 +713,7 @@ fn serve(mut sv: Server) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, s
                     } else {
                         let raw = tok - 16
                         if sv.tcp_raws.contains(raw) {
-                            tcp_readable(mut sv, raw)
+                            tcp_event(mut sv, raw)
                         } else {
                             if e.readable {
                                 read_upstream(mut sv, raw)
@@ -788,12 +725,25 @@ fn serve(mut sv: Server) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, s
                     }
                 }
             }
-            loop {
-                if !sweep_one_dial(mut sv) {
-                    break ()
+            for host in sv.to_look_up.view_of() {
+                if !artery.lookup.ask(desk, host) {
+                    artery.log.warn("too many name lookups at once; dropping ${host}")
                 }
             }
-            gc_sessions(mut sv)
+            sv.to_look_up.clear()
+            loop {
+                match artery.lookup.next(desk) {
+                    .Some(f) => name_found(mut sv, f),
+                    .None => break (),
+                }
+            }
+            let now = now_ns()
+            if now >= sv.swept_ns + SWEEP_NS {
+                sv.swept_ns = now
+                sweep_openings(mut sv, now)
+                sweep_held(mut sv, now)
+                gc_sessions(mut sv)
+            }
         }
     } catch {
         std.sys.IoError { .. } => ()
@@ -801,7 +751,7 @@ fn serve(mut sv: Server) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, s
     1
 }
 
-fn drain_dns(mut sv: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Stdio } {
+fn drain_dns(mut sv: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     // One buffer reused across the whole drain (v2: no per-datagram allocation).
     let buf = std.bytes.Bytes.with_capacity(MAX_DGRAM)
     loop {
@@ -839,11 +789,14 @@ fn tcp_accept(mut sv: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
         }
         std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => () }
         let raw = fd.borrow().raw_fd().to_u64()
-        watch_fd(mut sv.poll, raw, raw + 16, false) catch { std.sys.IoError { .. } => () }
+        artery.netio.watch(mut sv.poll, raw, raw + 16, true, false)
         sv.tcp_raws.insert(raw, true)
-        sv.tcp_conns.push(TcpClientConn { fd: fd, raw: raw, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), last_ns: now_ns(), err_streak: 0 })
+        sv.tcp_conns.push(TcpClientConn { fd: fd, raw: raw, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), last_ns: now_ns() })
     }
 }
+
+/// Answers that may wait for a TCP client that does not read them.
+pub const TCP_OUTBOX_CAP: u64 = 1_048_576
 
 /// Pure cap decision for a listen_tcp inbox (N-04): the 2-byte big-endian
 /// prefix caps a legal frame at 2 + 65535 bytes, so an inbox beyond that can
@@ -860,118 +813,66 @@ test "tcp inbox cap decision (N-04)" {
     assert tcp_inbox_overflow(MAX_DGRAM * 4)
 }
 
-/// Readable on a TCP client: read, peel framed DNS messages, run each through
-/// the same handle_query path, ship the framed replies back.
-fn tcp_readable(mut sv: Server, raw: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Stdio } {
-    let mut_found: u64 = std.u64.MAX
+/// Event on a TCP DNS connection: take in what it sent, answer every complete
+/// query (RFC 7766 framing, pipelining allowed), send what it is owed. A client
+/// may close its sending side right after its last query; it still gets its
+/// answers.
+fn tcp_event(mut sv: Server, raw: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let mut_at: u64 = std.u64.MAX
     let items = sv.tcp_conns.view_linear()
     for i in 0..items.len() {
         if items[i].raw == raw {
-            mut_found = i
+            mut_at = i
             break ()
         }
     }
-    if mut_found == std.u64.MAX {
-        drop_poll(mut sv, raw)
-        let _ = sv.tcp_raws.remove(raw)
-        return ()
-    }
-    let removed: Option<TcpClientConn> = try {
-        Option.Some(sv.tcp_conns.swap_remove(mut_found)?)
-    } catch {
-        std.NotFound {} => Option.None
-    }
-    let c = match removed {
+    let c = match sv.tcp_conns.try_remove(mut_at) {
         .Some(v) => v,
-        .None => return (),
-    }
-    let mut_c = c
-    let got_n: Option<u64> = try {
-        Option.Some(std.sys.Net.recv_upto(mut_c.fd, mut mut_c.inbox, 65535)?)
-    } catch {
-        std.sys.IoError { .. } => Option.None
-    }
-    match got_n {
-        .Some(n) => {
-            if n == 0 {
-                tcp_close_conn(mut sv, mut_c)
-                return ()
-            }
-            mut_c.err_streak = 0
-        },
         .None => {
-            mut_c.err_streak = mut_c.err_streak + 1
-            if mut_c.err_streak >= 3 {
-                tcp_close_conn(mut sv, mut_c)
-                return ()
-            }
-            sv.tcp_conns.push(mut_c)
+            artery.netio.unwatch(mut sv.poll, raw)
+            let _ = sv.tcp_raws.remove(raw)
             return ()
         },
     }
-    let now = now_ns()
-    mut_c.last_ns = now
-    // N-04: a legal DNS-over-TCP frame is at most 2 + 65535 bytes (the 2-byte
-    // length prefix cannot say more), so an inbox beyond that can never make
-    // progress. Close instead of buffering an unauthenticated client's
-    // dribble forever — every read refreshes last_ns, which would otherwise
-    // keep the 30 s idle GC from ever reaping the connection.
-    if tcp_inbox_overflow(mut_c.inbox.len()) {
-        tcp_close_conn(mut sv, mut_c)
-        return ()
+    c.last_ns = now_ns()
+    let mut_done = match artery.netio.read_some(c.fd, mut c.inbox, 65535) {
+        .Got => tcp_inbox_overflow(c.inbox.len()),
+        .Wait => false,
+        .Closed => true,
+        .Failed => true,
     }
-    // Peel every complete framed query; replies accumulate in the per-query
-    // ReplyPath outbox and are pushed onto the connection.
     loop {
-        let view = mut_c.inbox.view_of()
-        let total_opt = artery.dnstransport.complete_frame(view)
-        if total_opt is .None {
-            // Incomplete frame: WAIT for more bytes (RFC 7766). This branch
-            // used to fall into the corruption close below, which severed
-            // every connection whose frame arrived split across segments.
+        let total = match artery.dnstransport.complete_frame(c.inbox.view_of()) {
+            .Some(v) => v,
+            .None => break (),
+        }
+        if total == 0 {
+            // A zero-length message is garbage; the stream cannot be trusted.
+            mut_done = true
             break ()
         }
-        let total = total_opt ?? 0
-        if total == 0 {
-            // .Some(0): zero-length prefix = corruption.
-            tcp_close_conn(mut sv, mut_c)
-            return ()
-        }
-        let msg = artery.dnstransport.frame_payload(view, total)
-        mut_c.inbox.consume(total)
+        let msg = artery.dnstransport.frame_payload(c.inbox.view_of(), total)
+        c.inbox.consume(total)
         let via = handle_query(mut sv, msg.view_of(), new_via(true, raw, zero_addr()))
-        mut_c.outbox.push_bytes(via.outbox.view_of())
+        c.outbox.push_bytes(via.outbox.view_of())
     }
-    flush_tcp_conn(mut mut_c)
-    let want_write = mut_c.outbox.len() > 0
-    sv.tcp_conns.push(mut_c)
-    watch_fd(mut sv.poll, raw, raw + 16, want_write) catch { std.sys.IoError { .. } => () }
+    if artery.netio.write_out(c.fd, mut c.outbox) is .Failed {
+        mut_done = true
+    }
+    if mut_done || c.outbox.len() > TCP_OUTBOX_CAP {
+        tcp_close_conn(mut sv, move c)
+        return ()
+    }
+    artery.netio.watch(mut sv.poll, raw, raw + 16, true, c.outbox.len() > 0)
+    sv.tcp_conns.push(c)
 }
 
 fn tcp_close_conn(mut sv: Server, move c: TcpClientConn) needs { std.sys.Net, std.sys.Poll } {
     let raw = c.raw
+    artery.netio.unwatch(mut sv.poll, raw)
     std.sys.Net.close_quiet(move c.fd)
-    drop_poll(mut sv, raw)
     let _ = sv.tcp_raws.remove(raw)
     artery.ratelimit.forget(mut sv.strangers, tcp_source(raw))
-}
-
-fn flush_tcp_conn(mut c: TcpClientConn) needs { std.sys.Net } {
-    loop {
-        if c.outbox.len() == 0 {
-            break ()
-        }
-        let sent: Option<u64> = try {
-            Option.Some(std.sys.Net.send_from(c.fd, c.outbox, 0)?)
-        } catch {
-            std.sys.IoError { .. } => Option.Some(0)
-        }
-        let n = sent ?? 0
-        if n == 0 {
-            break ()
-        }
-        c.outbox.consume(n)
-    }
 }
 
 /// The rate-limit key of a requester: its IP without the port (N-01: a port in
@@ -1041,9 +942,10 @@ fn open_up_fallback_rows(
 
 /// Deterministic pseudo-PSK for the N-05 collision search (distinct per seed).
 priv fn n05_psk(seed: u64) -> Vec<u8> {
+    let r = std.rand.seeded(seed)
     let v = Vec.with_capacity<u8>(32)
-    for j in 0..32 {
-        v.push_byte(((seed * 131 + j * 29) & 255).to_u8())
+    for _ in 0..32 {
+        v.push_byte((r.next() & 255).to_u8())
     }
     v
 }
@@ -1095,7 +997,7 @@ test "key_id collision falls back to the second PSK row (N-05)" {
 /// Handles one DNS query: parse -> decrypt -> session turn -> reply. Queries
 /// that are not tunnel traffic get an ordinary name server's answer, rationed
 /// per source (`answer_stranger`); tunnel traffic is never rationed.
-fn handle_query(mut sv: Server, buf: [u8], move via: ReplyPath) -> ReplyPath needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Stdio } {
+fn handle_query(mut sv: Server, buf: [u8], move via: ReplyPath) -> ReplyPath needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     sv.queries_seen = sv.queries_seen + 1
     // Anything that is not one well-formed query (replies, garbage) is dropped.
     let q = artery.dnsauth.parse_query(buf) catch { std.Malformed { .. } => return via }
@@ -1118,34 +1020,14 @@ fn handle_query(mut sv: Server, buf: [u8], move via: ReplyPath) -> ReplyPath nee
     if via.q.qtype != artery.dnsmsg.RT_TXT {
         return answer_foreign(mut sv, move via)
     }
-    let label_raw = first_label(buf)
-    if label_raw.len() != 8 {
-        return answer_foreign(mut sv, move via)
+    let up = match artery.frame.read_labels(via.q.question.view_of()[0..zone_at]) {
+        .Some(v) => v,
+        .None => return answer_foreign(mut sv, move via),
     }
-    let payload_b32 = qname_payload(buf, sv.cfg.domain)
-    if payload_b32.len() < 24 {
-        return answer_foreign(mut sv, move via)
-    }
-    let framed = artery.b32.decode(payload_b32) catch { std.Malformed { .. } => Vec.new() }
-    if framed.len() < 21 {
-        return answer_foreign(mut sv, move via)
-    }
-    // v2 uplink framing: u8 key_id | u32 seq BE | ciphertext || tag.
-    let key_id = framed[0]
     // admin (Track D1): tag the reply path so per-key_id byte counters in
     // send_downlink can attribute sealed replies to the configured PSK.
-    via.key_id = key_id
-    let seq = ((framed[1].to_u64() << 24) | (framed[2].to_u64() << 16) | (framed[3].to_u64() << 8) | framed[4].to_u64()).to_u32()
-    let blob = Vec.new<u8>()
-    for i in 5..framed.len() {
-        blob.push(framed[i])
-    }
-    let cid_bytes = artery.b32.decode(label_raw) catch { std.Malformed { .. } => Vec.new() }
-    if cid_bytes.len() != 5 {
-        return answer_foreign(mut sv, move via)
-    }
-    let cid = cid_to_array(cid_bytes)
-    let label = sess_label(key_id, sv.domain_tag, label_raw)
+    via.key_id = up.key_id
+    let label = sess_label(up.key_id, sv.domain_tag, artery.b32.encode(up.cid))
     // N-05: the live session's keys try first; on AEAD-open failure every PSK
     // row carrying this key_id is tried in configured order. key_id is one
     // byte, so configured PSKs can collide (1/256 per pair) — without the
@@ -1161,7 +1043,7 @@ fn handle_query(mut sv: Server, buf: [u8], move via: ReplyPath) -> ReplyPath nee
         },
         .None => .None,
     }
-    let opened = open_up_fallback_rows(sess_keys, sv.psks.view_of(), key_id, cid, seq, blob.view_of())
+    let opened = open_up_fallback_rows(sess_keys, sv.psks.view_of(), up.key_id, up.cid, up.seq, up.sealed.view_of())
     let res = match opened {
         .Some(v) => v,
         .None => return answer_foreign(mut sv, move via),
@@ -1169,25 +1051,10 @@ fn handle_query(mut sv: Server, buf: [u8], move via: ReplyPath) -> ReplyPath nee
     artery.ratelimit.earn(mut sv.strangers, source_of(via), now_ns())
     let keys = res.1
     if res.2 > 1 {
-        artery.log.info("key_id ${key_id} collision: query opened via fallback PSK row (candidate ${res.2})")
+        artery.log.info("key_id ${up.key_id} collision: query opened via fallback PSK row (candidate ${res.2})")
     }
-    let bytes = res.0
-    let dg: Option<artery.wire.Datagram> = try {
-        Option.Some(artery.wire.decode(bytes.view_of())?)
-    } catch {
-        std.Malformed { .. } => Option.None
-    }
-    if dg is .None {
-        return via
-    }
-    let d = match dg {
-        .Some(v) => v,
-        .None => return via,
-    }
-    if d.seq != seq {
-        return via
-    }
-    session_turn(mut sv, label, cid, move keys, d, move via)
+    let d = artery.wire.decode(res.0.view_of(), up.seq) catch { std.Malformed { .. } => return via }
+    session_turn(mut sv, label, up.cid, move keys, d, move via)
 }
 
 /// Ships an answer to a query that is not tunnel traffic, if its source is
@@ -1252,1298 +1119,34 @@ fn ship_reply(mut sv: Server, mut via: ReplyPath, resp: [u8]) needs { std.sys.Ne
     }
 }
 
-/// Replay watermark helpers.
-fn wm_default() -> WmRec {
-    WmRec { max_ts: 0, max_data_seq: 0, next_ack_seq: 1 }
-}
-
-fn wm_get(sv: Server, key: str) -> WmRec {
-    sv.wm.map.get(key) catch { std.NotFound {} => wm_default() }
-}
-
-fn wm_put(mut sv: Server, key: str, rec: WmRec) {
-    // WmRec is plain data; Map.insert takes it by value.
-    let copy = WmRec { max_ts: rec.max_ts, max_data_seq: rec.max_data_seq, next_ack_seq: rec.next_ack_seq }
-    // Refresh LRU order.
-    let mut_order = Vec.new<str>()
-    for k in sv.wm.order.view_of() {
-        if k != key {
-            mut_order.push(k.clone())
-        }
-    }
-    mut_order.push(key.clone())
-    loop {
-        if mut_order.len() <= WATERMARK_CAP {
-            break ()
-        }
-        let oldest = mut_order.get(0) ?? ""
-        mut_order = mut_order.slice(1, mut_order.len())
-        let _ = sv.wm.map.remove(oldest)
-    }
-    sv.wm.map.insert(key.clone(), copy)
-    sv.wm.order = mut_order
-}
-
-/// Per-cid stateless PONG counter band: seq = 0xB0000000 | (counter++ &
-/// 0x0FFFFFFF). The LRU keeps memory bounded; counters per cid never repeat a
-/// (nonce, plaintext) pair because the counter only grows.
-fn pong_next(mut sv: Server, key: str) -> u32 {
-    let got = sv.pong.get(key) ?? 0
-    let next = got
-    let mut_order = Vec.new<str>()
-    for k in sv.pong_order.view_of() {
-        if k != key {
-            mut_order.push(k.clone())
-        }
-    }
-    mut_order.push(key.clone())
-    loop {
-        if mut_order.len() <= PONG_CAP {
-            break ()
-        }
-        let oldest = mut_order.get(0) ?? ""
-        mut_order = mut_order.slice(1, mut_order.len())
-        let _ = sv.pong.remove(oldest)
-    }
-    sv.pong.insert(key.clone(), got + 1)
-    sv.pong_order = mut_order
-    (3212836864 | (next & 268435455)).to_u32()
-}
-
-/// Downlink TXT budget for a session: the client's down_hint clamps the
-/// configured budget (N3); hints below 300 are ignored as unset.
-fn hint_for(cfg: artery.config.ServerConfig, hint: u16) -> u64 {
-    let h = hint.to_u64()
-    if h >= 300 {
-        if h < cfg.down_payload {
-            h
-        } else {
-            cfg.down_payload
-        }
-    } else {
-        cfg.down_payload
-    }
-}
-
-/// One full turn for a known cid: apply the datagram, pump the session, reply.
-fn session_turn(mut sv: Server, label: str, cid: [u8; 5], move keys: artery.cryptoutil.SessionKeys, move d: artery.wire.Datagram, move via: ReplyPath) -> ReplyPath needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Stdio } {
-    let now = now_ns()
-    let now_ms = now / 1_000_000
-    if d.kind == artery.wire.KIND_HELLO {
-        // Protocol version gate (contract: reject != 2, and NEVER ack a reject).
-        if artery.wire.hello_version(d) != artery.wire.PROTOCOL_VERSION {
-            return via
-        }
-        if artery.wire.hello_flags(d) & artery.wire.HELLO_FLAG_PROBE != 0 {
-            // Probe: stateless HELLO_ACK. The client's own timestamp is echoed
-            // back AND drives the reply seq (30 bits), so a replayed probe gets
-            // a byte-identical reply under an identical nonce (no GCM nonce
-            // reuse), while two different probes of one cid always land on
-            // different nonces: distinct accepted timestamps differ by < 120 s,
-            // far below the 2^30 ms seq-derivation period.
-            let ts = artery.wire.hello_ts_ms(d)
-            let mut_ack = artery.wire.make_hello_ack(ts)
-            mut_ack.seq = ((ts >> 1) & 1073741823).to_u32()
-            send_downlink(mut sv, mut via, cid, keys, mut_ack)
-            return via
-        }
-        let ts = artery.wire.hello_ts_ms(d)
-        let fresh = now_ms >= ts && now_ms - ts < artery.wire.HELLO_FRESHNESS_MS
-        if !fresh {
-            return via
-        }
-        let hint = hint_for(sv.cfg, artery.wire.hello_down_hint(d))
-        let accepted = ensure_session(mut sv, label, move keys, ts, now, d.seq, hint)
-        if !accepted {
-            return via
-        }
-        let got = sess_take(mut sv, label)
-        let mut_sess = match got {
-            .Some(v) => v,
-            .None => return via,
-        }
-        // Re-HELLO over a surviving session: requeue unacked downlink into the
-        // streams so nothing is lost when clients resync their windows, then
-        // answer with HELLO_ACK riding the DATA band at the CURRENT alloc_seq
-        // (fresh sessions prime from the watermark; both stay consistent).
-        artery.sess.requeue_inflight_data(mut mut_sess.send, mut mut_sess.streams)
-        mut_sess.down_hint = hint
-        let mut_ack = artery.wire.make_hello_ack(now_ms)
-        mut_ack.seq = artery.sess.alloc_seq(mut mut_sess.send)
-        let wm_old = wm_get(sv, label)
-        wm_put(mut sv, label, WmRec { max_ts: ts, max_data_seq: wm_old.max_data_seq, next_ack_seq: seq_inc_u32(mut_ack.seq) })
-        let sk = mut_sess.keys
-        sess_put(mut sv, mut_sess)
-        send_downlink(mut sv, mut via, cid, sk, mut_ack)
-        return via
-    }
-    if d.kind == artery.wire.KIND_PING {
-        // Stateless PONG echo (scanner MTU probes and expired-session clients).
-        let pong = artery.wire.Datagram { kind: artery.wire.KIND_PONG, seq: pong_next(mut sv, label), stream: 0, offset: d.offset, flags: 0, payload: d.payload }
-        send_downlink(mut sv, mut via, cid, keys, pong)
-        return via
-    }
-    let got: Option<Sess> = sess_take(mut sv, label)
-    let mut_sess = match got {
-        .Some(v) => v,
-        .None => {
-            // No live session, but the datagram opened cleanly: implicit
-            // re-HELLO (contract item 9). Only DATA carries a DATA-band anchor
-            // for the replay watermark; other kinds stay stateless.
-            if d.kind != artery.wire.KIND_DATA {
-                return via
-            }
-            let wm = wm_get(sv, label)
-            if !artery.sess.seq_is_newer(d.seq, wm.max_data_seq) {
-                return via
-            }
-            let created = Sess {
-                label: label.clone(),
-                keys: keys,
-                recv: artery.sess.new_recv(),
-                send: new_downlink(sv.cfg),
-                streams: Map.new(),
-                pending: Map.new(),
-                start_ms: now_ms,
-                last_ns: now,
-                down_hint: sv.cfg.down_payload,
-                conns: Vec.new(),
-                ctrl_q: Vec.new(),
-            }
-            let mut_created = created
-            // The recv window must START at the anchor seq (not after it) so the
-            // triggering DATA packet itself is processed in order below; the
-            // replay watermark above already proved it is newer than anything
-            // seen for this cid.
-            mut_created.recv.next_seq = d.seq
-            if wm.next_ack_seq > 1 {
-                mut_created.send.next_seq = wm.next_ack_seq
-            }
-            sess_put(mut sv, mut_created)
-            artery.log.info("implicit re-HELLO: session ${label} recreated from seq ${d.seq}")
-            let got2 = sess_take(mut sv, label)
-            match got2 {
-                .Some(v) => v,
-                .None => return via,
-            }
-        },
-    }
-    mut_sess.last_ns = now
-    if d.kind == artery.wire.KIND_ACK {
-        // The REAL ack path: the client's ACK frees our downlink in-flight
-        // packets (the v1 self-ACK that used our own recv base is deleted).
-        let base = artery.wire.ack_base(d)
-        let mask = artery.wire.ack_mask(d)
-        artery.sess.on_ack(mut mut_sess.send, base, mask, now)
-        let cand = artery.sess.dup_ack_retransmit(mut mut_sess.send, base, now)
-        sess_put(mut sv, mut_sess)
-        return reply_with_downlink(mut sv, label, cid, move via, cand)
-    }
-    if d.kind == artery.wire.KIND_DATA {
-        let stripped = artery.sess.strip_pad(move d)
-        let sseq = stripped.seq
-        let plain = artery.sess.maybe_decompress(move stripped)
-        let out = artery.sess.recv_datagram(mut mut_sess.recv, plain)
-        // Update the DATA replay watermark for post-GC replay protection.
-        let wm_old = wm_get(sv, label)
-        if artery.sess.seq_is_newer(sseq, wm_old.max_data_seq) {
-            wm_put(mut sv, label, WmRec { max_ts: wm_old.max_ts, max_data_seq: sseq, next_ack_seq: wm_old.next_ack_seq })
-        }
-        for del in out.deliveries.view_of() {
-            upstream_feed(mut sv, mut mut_sess, del.stream, del.data.view_of(), del.eof)
-        }
-        sess_put(mut sv, mut_sess)
-        return reply_with_downlink(mut sv, label, cid, move via, Option.None)
-    }
-    if d.kind == artery.wire.KIND_BYE {
-        let sid = artery.sess.bye_stream(d)
-        close_stream_sess(mut sv, mut mut_sess, sid)
-        sess_put(mut sv, mut_sess)
-        return reply_with_downlink(mut sv, label, cid, move via, Option.None)
-    }
-    sess_put(mut sv, mut_sess)
-    reply_with_downlink(mut sv, label, cid, move via, Option.None)
-}
-
-fn seq_inc_u32(x: u32) -> u32 {
-    ((x.to_u64() + 1) % 4294967296).to_u32()
-}
-
-/// Creates or refreshes a session for an accepted HELLO. Returns false (and
-/// sends NO ack) for replays: stale timestamps against a live session, or
-/// timestamps not newer than the watermark of a garbage-collected session.
-/// Enforces max_sessions by evicting the least recently active session.
-fn ensure_session(mut sv: Server, label: str, move keys: artery.cryptoutil.SessionKeys, start_ms: u64, now: u64, hello_seq: u32, down_hint: u64) -> bool needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
-    let wm = wm_get(sv, label)
-    let got = sess_take(mut sv, label)
-    match got {
-        .Some(mut_sess) => {
-            if start_ms <= mut_sess.start_ms {
-                // Replayed HELLO against a LIVE session: drop, do not ack.
-                sess_put(mut sv, mut_sess)
-                return false
-            }
-            // Accepted re-HELLO: resync the receive window right after the HELLO's
-            // seq (stream reassembly is preserved); the send state continues, so
-            // the HELLO_ACK's alloc_seq keeps client windows consistent.
-            mut_sess.recv = artery.sess.resync_recv_keep_streams(move mut_sess.recv, hello_seq)
-            mut_sess.start_ms = start_ms
-            mut_sess.last_ns = now
-            mut_sess.down_hint = down_hint
-            sess_put(mut sv, mut_sess)
-            wm_put(mut sv, label, WmRec { max_ts: start_ms, max_data_seq: wm.max_data_seq, next_ack_seq: wm.next_ack_seq })
-            true
-        },
-        .None => {
-            // Fresh session (possibly after GC): the timestamp must be strictly
-            // newer than anything seen for this cid.
-            if wm.max_ts > 0 && start_ms <= wm.max_ts {
-                return false
-            }
-            // Cap enforcement: evict the least recently active (N-02: the
-            // decision is unconditional — the log line inside evict_oldest is
-            // what gets gated by the log level, never the drop itself).
-            if eviction_due(sv.pool.items.len(), sv.cfg.max_sessions) {
-                evict_oldest(mut sv)
-            }
-            let fresh = Sess {
-                label: label.clone(),
-                keys: keys,
-                recv: artery.sess.new_recv_after(hello_seq),
-                send: new_downlink(sv.cfg),
-                streams: Map.new(),
-                pending: Map.new(),
-                start_ms: start_ms,
-                last_ns: now,
-                down_hint: down_hint,
-                conns: Vec.new(),
-                ctrl_q: Vec.new(),
-            }
-            let mut_fresh = fresh
-            // Prime the send sequence from the watermark so a recreated session's
-            // HELLO_ACK nonce can never repeat an earlier epoch's.
-            if wm.next_ack_seq > 1 {
-                mut_fresh.send.next_seq = wm.next_ack_seq
-            }
-            sess_put(mut sv, mut_fresh)
-            wm_put(mut sv, label, WmRec { max_ts: start_ms, max_data_seq: wm.max_data_seq, next_ack_seq: wm.next_ack_seq })
-            true
-        },
-    }
-}
-
-/// Evicts the least recently active session.
-///
-/// N-02: the cap must be enforced UNCONDITIONALLY — v2.1 gated the whole
-/// block (including `sess_drop`) behind `log.enabled("info", ...)", so
-/// `log_level: "quiet"/"error"` silently disabled max_sessions and let
-/// unauthenticated session growth run away. Only the log line is gated now.
-fn evict_oldest(mut sv: Server) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
-    let n = sv.pool.items.len()
-    if n == 0 {
-        return ()
-    }
-    let stamps = Vec.with_capacity<u64>(n)
-    let items = sv.pool.items.view_linear()
-    for i in 0..n {
-        stamps.push(items[i].last_ns)
-    }
-    let mut_oldest = oldest_index(stamps.view_of())
-    // Read the victim's label through a linear view: sessions hold upstream
-    // fds, so they must never be get()-copied out of the vec.
-    let victim_label = items[mut_oldest].label.clone()
-    if victim_label.len() > 0 {
-        if artery.log.enabled("info", sv.cfg.log_level) {
-            artery.log.info("max_sessions reached: evicting session ${victim_label}")
-        }
-        sess_drop(mut sv, victim_label)
-    }
-}
-
-/// Pure policy core for N-02: is cap eviction due at `n_sessions` live
-/// sessions? Takes NO log level by design — the v2.1 bug nested `sess_drop`
-/// inside the info-log gate, which silently disabled max_sessions under
-/// `log_level: "quiet"/"error"`. The log line may be gated; the drop may not.
-fn eviction_due(n_sessions: u64, max_sessions: u64) -> bool {
-    n_sessions >= max_sessions
-}
-
-/// Pure victim pick for eviction: index of the least recently active session
-/// (ties resolve to the earliest index). Empty input returns 0 (caller checks
-/// for an empty pool first).
-fn oldest_index(last_ns: [u64]) -> u64 {
-    let mut_oldest: u64 = 0
-    let mut_oldest_ns: u64 = std.u64.MAX
-    for i in 0..last_ns.len() {
-        if last_ns[i] < mut_oldest_ns {
-            mut_oldest_ns = last_ns[i]
-            mut_oldest = i
-        }
-    }
-    mut_oldest
-}
-
-test "max_sessions eviction is independent of the log level (N-02)" {
-    // log_level "error" suppresses info lines but must NOT disable the cap:
-    // the eviction decision never consults the log level.
-    assert !artery.log.enabled("info", "error")
-    assert !artery.log.enabled("info", "quiet")
-    assert eviction_due(3, 2)
-    assert eviction_due(2, 2)
-    assert !eviction_due(1, 2)
-    // The least recently active session is the victim, not the newest.
-    let stamps = [900u64, 300, 1200, 5].to_vec()
-    assert oldest_index(stamps.view_of()) == 3
-    assert oldest_index([7u64, 7, 7].to_vec().view_of()) == 0
-}
-
-test "v6 CONNECT target dials the textual address, not 0.0.0.0 (N-03)" {
-    // Server dial path: IpAddr.parse(t.host) — a parse failure used to fall
-    // back to stub_ip() = 0.0.0.0 and dial the server itself on the client's
-    // port (localhost SSRF), while target_allowed("") bypassed the filter.
-    let hdr = std.bytes.Bytes.with_capacity(19)
-    hdr.push_byte(artery.socks5.ATYP_V6)
-    for i in 0..16 {
-        hdr.push_byte([0x20u8, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1][i])
-    }
-    hdr.push_u16_be(443)
-    let assert .Some(t) = artery.socks5.decode_target(hdr.view_of())
-    // The dial target parses to the requested v6, never the stub.
-    let ip = std.sys.IpAddr.parse(t.host) catch { std.Malformed { .. } => artery.config.stub_ip() }
-    assert std.sys.IpAddr.text(ip) == "2001:db8::1"
-    let dial = std.sys.SocketAddr.from_ip(ip, t.port)
-    assert std.sys.SocketAddr.text(dial) == "[2001:db8::1]:443"
-    // The egress filter now sees the real address text, never "".
-    assert !suffix_match(t.host, "example.com")
-    assert suffix_match(t.host, t.host)
-}
-
-fn close_stream_sess(mut sv: Server, mut sess: Sess, sid: u16) needs { std.sys.Net, std.sys.Poll } {
-    let found: u64 = std.u64.MAX
-    let items = sess.conns.view_linear()
-    for i in 0..items.len() {
-        if items[i].stream == sid {
-            found = i
-            break ()
-        }
-    }
-    if found != std.u64.MAX {
-        let removed: Option<UpConn> = try {
-            Option.Some(sess.conns.swap_remove(found)?)
-        } catch {
-            std.NotFound {} => Option.None
-        }
-        match removed {
-            .Some(c) => {
-                let mut_c = c
-                let raw = mut_c.fd.borrow().raw_fd().to_u64()
-                std.sys.Net.close_quiet(move mut_c.fd)
-                let _ = sv.up_idx.remove(raw)
-                drop_poll(mut sv, raw)
-            },
-            .None => (),
-        }
-    }
-    let _ = sess.pending.remove(sid)
-    let _ = sess.streams.remove(sid)
-    // C4 async dial: a stream closed (BYE) while its dial is still parked must
-    // cancel that dial, or the completion would wire a conn for a dead stream
-    // (the old synchronous path dialled inside the lock and could not race).
-    let dix = dial_index_for(mut sv, sess.label, sid)
-    if dix != std.u64.MAX {
-        let removed_d: Option<PendDial> = try {
-            Option.Some(sv.dials.swap_remove(dix)?)
-        } catch {
-            std.NotFound {} => Option.None
-        }
-        let pend = match removed_d {
-            .Some(v) => v,
-            .None => return (),
-        }
-        let PendDial { fd: pdfd, raw: praw, deadline_ns: _dl, label: _lb, sid: _s, head: _h, eof: _e } = pend
-        drop_poll(mut sv, praw)
-        std.sys.Net.close_quiet(move pdfd)
-    }
-}
-
-/// Whether `host` matches a domain-suffix list entry (case-insensitive, on
-/// label boundaries: "example.com" matches "a.example.com" and "example.com"
-/// but not "notexample.com").
-/// Byte-safe on purpose: the host comes from the client's CONNECT target and
-/// may be arbitrary UTF-8 — slicing `h[len-s..]` for comparison can land
-/// inside a multi-byte codepoint and TRAP (authenticated remote DoS). Both
-/// `ends_with` and `byte()` are pure byte operations and never trap.
-fn suffix_match(host: str, suffix: str) -> bool {
-    let h = to_lower(host)
-    let s = to_lower(suffix)
-    if s.len() == 0 || h.len() == 0 {
-        return false
-    }
-    if h == s {
-        return true
-    }
-    h.len() > s.len() + 1 && h.ends_with(s) && h.byte(h.len() - s.len() - 1) == 46u8
-}
-
-test "suffix match is byte-safe on multibyte hosts" {
-    // Hostile client targets: UTF-8 hostnames whose suffix window would land
-    // inside a codepoint. Must return false, never trap.
-    assert !suffix_match("üüa", "aa")
-    assert !suffix_match("münchen", "chenx")
-    assert suffix_match("a.example.com", "example.com")
-    assert suffix_match("example.com", "example.com")
-    assert !suffix_match("notexample.com", "example.com")
-    assert !suffix_match("ab", "example.com")
-}
-
-/// Server egress filter (config allow_targets / blocked_targets).
-fn target_allowed(sv: Server, host: str) -> bool {
-    for b in sv.cfg.blocked_targets.view_of() {
-        if suffix_match(host, b) {
-            return false
-        }
-    }
-    if sv.cfg.allow_targets.len() == 0 {
-        return true
-    }
-    for a in sv.cfg.allow_targets.view_of() {
-        if suffix_match(host, a) {
-            return true
-        }
-    }
-    false
-}
-
-/// Queues OPEN_OK for a stream whose upstream is connected.
-fn open_ok(mut sess: Sess, sid: u16) {
-    sess.ctrl_q.push(artery.wire.make_open_result(artery.wire.KIND_OPEN_OK, sid, 0))
-}
-
-/// Queues OPEN_ERR for a stream that cannot be opened. Control datagrams are
-/// fire-and-forget, so the refusal is ALSO put on the stream itself as an EOF:
-/// the downlink retransmits that until the client has it, and the app's
-/// connection closes instead of hanging when the OPEN_ERR reply is lost.
-fn open_failed(mut sess: Sess, sid: u16, reason: u8) {
-    sess.ctrl_q.push(artery.wire.make_open_result(artery.wire.KIND_OPEN_ERR, sid, reason))
-    mark_stream_eof(mut sess, sid)
-}
-
-/// Routes delivered stream bytes to the upstream socket (dialing on the first
-/// delivery of an unknown stream, buffering the target header across pieces).
-/// OPEN results are queued on the session (`open_ok` / `open_failed`) and ride
-/// out on the next query turn. Since C4 (audit O-01) a connect that is still
-/// `InProgress` parks in `sv.dials` (writable-registered, deadline-bounded) and
-/// queues its result when it finishes.
-fn upstream_feed(mut sv: Server, mut sess: Sess, sid: u16, data: [u8], eof: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Stdio } {
-    let found: u64 = std.u64.MAX
-    let items = sess.conns.view_linear()
-    for i in 0..items.len() {
-        if items[i].stream == sid {
-            found = i
-            break ()
-        }
-    }
-    if found == std.u64.MAX {
-        // Buffer the stream head across pieces before decoding the target.
-        let pend = sess.pending.remove(sid) ?? Vec.new()
-        let mut_pend = pend
-        for b in data {
-            mut_pend.push(b)
-        }
-        let target = artery.socks5.decode_target(mut_pend.view_of())
-        let t = match target {
-            .Some(v) => v,
-            .None => {
-                if mut_pend.len() >= TARGET_HEADER_MAX {
-                    let _ = sess.pending.remove(sid)
-                    return open_failed(mut sess, sid, 1)
-                }
-                sess.pending.insert(sid, mut_pend)
-                return ()
-            },
-        }
-        let rest_from: u64 = header_len(t.atyp, t.host.len())
-        if mut_pend.len() < rest_from {
-            // Header announces more than we buffered: keep waiting.
-            sess.pending.insert(sid, mut_pend)
-            return ()
-        }
-        if !target_allowed(sv, t.host) {
-            artery.log.info("egress blocked: ${t.host}")
-            return open_failed(mut sess, sid, 4)
-        }
-        // C4 (O-01): bytes arriving for a stream whose dial is still running
-        // are appended to the pending dial — one dial per stream, no dupes.
-        let pend_ix = dial_index_for(mut sv, sess.label.clone(), sid)
-        if pend_ix != std.u64.MAX {
-            dial_pend_append(mut sv, pend_ix, data, eof)
-            return ()
-        }
-        if !artery.dialq.can_admit(sv.dials.len(), artery.dialq.MAX_PENDING) {
-            // Cap enforcement is fail-closed: the normal dial-failure signal.
-            return open_failed(mut sess, sid, 2)
-        }
-        let addr = match dial_target_addr(mut sv, t) {
-            .Some(v) => v,
-            .None => return open_failed(mut sess, sid, 2),
-        }
-        let start = std.sys.Net.connect_start(addr) catch {
-            std.sys.IoError { .. } => return open_failed(mut sess, sid, 2)
-        }
-        match start {
-            .Connected { fd: fd } => {
-                // The dial already finished (loopback/fast LAN): the exact
-                // bytes and wiring of the old synchronous path.
-                std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => () }
-                let raw = fd.borrow().raw_fd().to_u64()
-                watch_fd(mut sv.poll, raw, raw + 16, false) catch { std.sys.IoError { .. } => () }
-                let mut_conn = UpConn { fd: fd, stream: sid, outbox: std.bytes.Bytes.new(), established: true, read_blocked: false, err_streak: 0 }
-                if mut_pend.len() > rest_from {
-                    let rest = mut_pend.slice(rest_from, mut_pend.len())
-                    mut_conn.outbox.push_bytes(rest.view_of())
-                }
-                flush_upconn(mut mut_conn)
-                sess.conns.push(mut_conn)
-                sv.up_idx.insert(raw, sess.label.clone())
-                if eof {
-                    mark_stream_eof(mut sess, sid)
-                }
-                return open_ok(mut sess, sid)
-            },
-            .InProgress { fd: fd } => {
-                // Park the fd: writable poll event completes the dial
-                // (connect_finish), the dial_timeout_ms deadline fails it.
-                let raw = fd.borrow().raw_fd().to_u64()
-                watch_fd(mut sv.poll, raw, raw + TOKEN_DIAL_BASE, true) catch { std.sys.IoError { .. } => () }
-                let mut_head = std.bytes.Bytes.new()
-                if mut_pend.len() > rest_from {
-                    let rest = mut_pend.slice(rest_from, mut_pend.len())
-                    mut_head.push_bytes(rest.view_of())
-                }
-                sv.dials.push(PendDial { fd: fd, raw: raw, deadline_ns: artery.dialq.deadline_ns(now_ns(), sv.cfg.dial_timeout_ms), label: sess.label.clone(), sid: sid, head: mut_head, eof: eof })
-                return ()
-            },
-        }
-    }
-    let removed: Option<UpConn> = try {
-        Option.Some(sess.conns.swap_remove(found)?)
-    } catch {
-        std.NotFound {} => Option.None
-    }
-    let c = match removed {
-        .Some(v) => v,
-        .None => return (),
-    }
-    let mut_c = c
-    let raw = mut_c.fd.borrow().raw_fd().to_u64()
-    mut_c.outbox.push_bytes(data)
-    if eof {
-        std.sys.Net.shutdown_write(mut_c.fd) catch { std.sys.IoError { .. } => () }
-    }
-    flush_upconn(mut mut_c)
-    let want_write = mut_c.outbox.len() > 0
-    sess.conns.push(mut_c)
-    watch_fd(mut sv.poll, raw, raw + 16, want_write) catch { std.sys.IoError { .. } => () }
-}
-
-/// Appends post-header stream bytes (and EOF) to a pending dial while its
-/// connect is still in flight, so nothing is lost or reordered.
-fn dial_pend_append(mut sv: Server, ix: u64, data: [u8], eof: bool) {
-    let removed: Option<PendDial> = try {
-        Option.Some(sv.dials.swap_remove(ix)?)
-    } catch {
-        std.NotFound {} => Option.None
-    }
-    let pend = match removed {
-        .Some(v) => v,
-        .None => return (),
-    }
-    let PendDial { fd: fd, raw: raw, deadline_ns: dl, label: label, sid: sid, head: head, eof: eof0 } = pend
-    let mut_head = head
-    mut_head.push_bytes(data)
-    sv.dials.push(PendDial { fd: fd, raw: raw, deadline_ns: dl, label: label, sid: sid, head: mut_head, eof: eof0 || eof })
-}
-
-/// Writable poll event on a pending dial fd: connect_finish completes the dial
-/// (SO_ERROR surfaces a refused/broken connect as IoError) and the stream is
-/// wired exactly like the old synchronous path; failure ships OPEN_ERR 2.
-fn dial_event(mut sv: Server, raw: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Stdio } {
-    let mut_found: u64 = std.u64.MAX
-    let items = sv.dials.view_linear()
-    for i in 0..items.len() {
-        if items[i].raw == raw {
-            mut_found = i
-            break ()
-        }
-    }
-    if mut_found == std.u64.MAX {
-        drop_poll(mut sv, raw)
-        return ()
-    }
-    let removed: Option<PendDial> = try {
-        Option.Some(sv.dials.swap_remove(mut_found)?)
-    } catch {
-        std.NotFound {} => Option.None
-    }
-    let pend = match removed {
-        .Some(v) => v,
-        .None => {
-            drop_poll(mut sv, raw)
-            return ()
-        },
-    }
-    let PendDial { fd: pfd, raw: praw, deadline_ns: _dl, label: label, sid: sid, head: head, eof: eof } = pend
-    let ok = try {
-        std.sys.Net.connect_finish(pfd)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    drop_poll(mut sv, praw)
-    if !ok {
-        std.sys.Net.close_quiet(move pfd)
-        fail_dial(mut sv, label, sid)
-        return ()
-    }
-    dial_complete(mut sv, praw, move pfd, move head, label, sid, eof)
-}
-
-/// Reports a refused or expired dial to the session that asked for it (a
-/// session that died meanwhile needs nothing).
-fn fail_dial(mut sv: Server, label: str, sid: u16) {
-    let got = sess_take(mut sv, label)
-    match got {
-        .Some(v) => {
-            let mut_sess = v
-            open_failed(mut mut_sess, sid, 2)
-            sess_put(mut sv, mut_sess)
-        },
-        .None => (),
-    }
-}
-
-/// Wires a finished dial fd into its session as an UpConn and queues OPEN_OK
-/// (the old dial-then-register tail of upstream_feed). A session that died
-/// while the dial ran just closes the fd.
-///
-/// NOTE: there is deliberately NO per-stream liveness check here. The stream
-/// entry in `sess.streams` is created lazily on the reply path
-/// (`read_upstream`/`mark_stream_eof`) — it does not exist yet for a fresh
-/// async dial, so a `streams.contains` guard could never pass (this exact
-/// guard regressed the e2e SOCKS path once already — see CHANGELOG). A stream
-/// closed by BYE while its dial was parked is handled by `close_stream_sess`
-/// cancelling the parked dial itself.
-fn dial_complete(mut sv: Server, raw: u64, move fd: std.os.Fd, move head: std.bytes.Bytes, label: str, sid: u16, eof: bool) needs { std.sys.Net, std.sys.Poll } {
-    let got = sess_take(mut sv, label)
-    let mut_sess = match got {
-        .Some(v) => v,
-        .None => {
-            std.sys.Net.close_quiet(move fd)
-            return ()
-        },
-    }
-    std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => () }
-    watch_fd(mut sv.poll, raw, raw + 16, false) catch { std.sys.IoError { .. } => () }
-    sv.up_idx.insert(raw, mut_sess.label.clone())
-    let mut_conn = UpConn { fd: fd, stream: sid, outbox: head, established: true, read_blocked: false, err_streak: 0 }
-    flush_upconn(mut mut_conn)
-    if eof {
-        mark_stream_eof(mut mut_sess, sid)
-    }
-    mut_sess.conns.push(mut_conn)
-    open_ok(mut mut_sess, sid)
-    sess_put(mut sv, mut_sess)
-}
-
-/// Pops and fails the OLDEST expired pending dial, if any; returns true when
-/// one was processed (the caller sweeps again — FIFO order, oldest first).
-/// A timed-out dial is indistinguishable from a refused connect to the app:
-/// OPEN_ERR 2 queued on the session (audit O-01 fix, roadmap C4).
-fn sweep_one_dial(mut sv: Server) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Stdio } {
-    let now = now_ns()
-    let mut_due: u64 = std.u64.MAX
-    let items = sv.dials.view_linear()
-    for i in 0..items.len() {
-        if artery.dialq.is_due(items[i].deadline_ns, now) {
-            mut_due = i
-            break ()
-        }
-    }
-    if mut_due == std.u64.MAX {
-        return false
-    }
-    let removed: Option<PendDial> = try {
-        Option.Some(sv.dials.swap_remove(mut_due)?)
-    } catch {
-        std.NotFound {} => Option.None
-    }
-    let pend = match removed {
-        .Some(v) => v,
-        .None => return false,
-    }
-    let PendDial { fd: pfd, raw: praw, deadline_ns: _dl, label: label, sid: sid, head: _h, eof: _e } = pend
-    drop_poll(mut sv, praw)
-    std.sys.Net.close_quiet(move pfd)
-    artery.log.info("upstream dial timed out (stream ${sid})")
-    fail_dial(mut sv, label, sid)
-    true
-}
-
-fn mark_stream_eof(mut sess: Sess, sid: u16) {
-    let got_st = sess.streams.remove(sid)
-    let st = match got_st {
-        .Some(v) => v,
-        .None => artery.sess.StreamSend { id: sid, buf: Vec.new(), base_off: 0, acked_to: 0, eof_pending: false, eof_sent: false, total_bytes: 0 },
-    }
-    let mut_st = st
-    mut_st.eof_pending = true
-    sess.streams.insert(sid, mut_st)
-}
-
-/// Writes an upstream connection's outbox until empty or back-pressured.
-fn flush_upconn(mut c: UpConn) needs { std.sys.Net } {
-    loop {
-        if c.outbox.len() == 0 {
-            break ()
-        }
-        let sent: Option<u64> = try {
-            Option.Some(std.sys.Net.send_from(c.fd, c.outbox, 0)?)
-        } catch {
-            std.sys.IoError { .. } => Option.Some<u64>(0)
-        }
-        let n = sent ?? 0
-        if n == 0 {
-            break ()
-        }
-        c.outbox.consume(n)
-    }
-}
-
-fn header_len(atyp: u8, host_len: u64) -> u64 {
-    if atyp == artery.socks5.ATYP_V4 {
-        7
-    } else if atyp == artery.socks5.ATYP_DOMAIN {
-        2 + host_len + 2
-    } else {
-        19
-    }
-}
-
-/// Resolves the upstream target address (direct: literal or remote resolve;
-/// tcp: the fixed target). IP literal targets are parsed directly and never
-/// hit the resolver. The CONNECT itself is non-blocking since C4 (audit O-01):
-/// the caller starts it with `std.sys.Net.connect_start` and parks the fd in
-/// `sv.dials` until writability or the dial deadline.
-/// REMAINING LIMITATION: `std.sys.Dns.resolve` for domain targets is still a
-/// blocking stdlib call (no async resolver in std.sys) — a slow DNS answer for
-/// a fresh domain target can still stall the loop for that one lookup. Every
-/// other dial stall (the connect itself) is now event-loop friendly.
-fn dial_target_addr(mut sv: Server, t: artery.socks5.Target) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
-    if sv.cfg.upstream.starts_with("tcp:") {
-        let spec = sv.cfg.upstream[4..sv.cfg.upstream.len()]
-        let pair = artery.config.parse_host_port(spec, 443)
-        if pair is .None {
-            return .None
-        }
-        let p = match pair {
-            .Some(v) => v,
-            .None => return .None,
-        }
-        return Option.Some(std.sys.SocketAddr.from_ip(p.0, p.1))
-    }
-    if t.atyp == artery.socks5.ATYP_V4 {
-        let ip = std.sys.IpAddr.parse(t.host) catch { std.Malformed { .. } => artery.config.stub_ip() }
-        return Option.Some(std.sys.SocketAddr.from_ip(ip, t.port))
-    }
-    if t.atyp == artery.socks5.ATYP_V6 {
-        let ip = std.sys.IpAddr.parse(t.host) catch { std.Malformed { .. } => artery.config.stub_ip() }
-        return Option.Some(std.sys.SocketAddr.from_ip(ip, t.port))
-    }
-    // Domain: resolve remotely (no DNS leaks toward the client's network).
-    let addrs = std.sys.Dns.resolve(t.host) catch { _ => Vec.new() }
-    if addrs.len() == 0 {
-        return .None
-    }
-    let first = addrs.get(0) ?? ""
-    let ip = std.sys.IpAddr.parse(first) catch { std.Malformed { .. } => artery.config.stub_ip() }
-    Option.Some(std.sys.SocketAddr.from_ip(ip, t.port))
-}
-
-/// Index of the pending dial for (label, sid), std.u64.MAX when none. One dial
-/// per stream: data arriving while the connect runs is appended to it.
-fn dial_index_for(mut sv: Server, label: str, sid: u16) -> u64 {
-    let mut_found: u64 = std.u64.MAX
-    let items = sv.dials.view_linear()
-    for i in 0..items.len() {
-        if items[i].sid == sid && items[i].label == label {
-            mut_found = i
-            break ()
-        }
-    }
-    mut_found
-}
-
-/// Reads upstream data into the session's downlink buffers, routed through the
-/// fd->session index (no more O(sessions) scans).
-fn read_upstream(mut sv: Server, raw: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
-    let label_opt = sv.up_idx.lookup(raw)
-    if label_opt is .None {
-        drop_poll(mut sv, raw)
-        return ()
-    }
-    let label = label_opt ?? ""
-    let got: Option<Sess> = sess_take(mut sv, label)
-    let sess = match got {
-        .Some(v) => v,
-        .None => {
-            let _ = sv.up_idx.remove(raw)
-            drop_poll(mut sv, raw)
-            return ()
-        },
-    }
-    let mut_sess = sess
-    let ix = upconn_index(mut_sess, raw)
-    if ix is .None {
-        let _ = sv.up_idx.remove(raw)
-        drop_poll(mut sv, raw)
-        sess_put(mut sv, mut_sess)
-        return ()
-    }
-    let removed: Option<UpConn> = try {
-        Option.Some(mut_sess.conns.swap_remove(ix ?? 0)?)
-    } catch {
-        std.NotFound {} => Option.None
-    }
-    let c = match removed {
-        .Some(v) => v,
-        .None => {
-            sess_put(mut sv, mut_sess)
-            return ()
-        },
-    }
-    let mut_c = c
-    if mut_c.read_blocked {
-        mut_sess.conns.push(mut_c)
-        sess_put(mut sv, mut_sess)
-        return ()
-    }
-    let got_st = mut_sess.streams.remove(mut_c.stream)
-    let st = match got_st {
-        .Some(v) => v,
-        .None => artery.sess.StreamSend { id: mut_c.stream, buf: Vec.new(), base_off: 0, acked_to: 0, eof_pending: false, eof_sent: false, total_bytes: 0 },
-    }
-    let mut_st = st
-    // 4 GiB per-stream limit: arm a graceful EOF and stop reading.
-    if mut_st.total_bytes > artery.sess.STREAM_BYTE_LIMIT {
-        mut_st.eof_pending = true
-        mut_c.read_blocked = true
-        mut_sess.streams.insert(mut_c.stream, mut_st)
-        mut_sess.conns.push(mut_c)
-        drop_poll(mut sv, raw)
-        sess_put(mut sv, mut_sess)
-        return ()
-    }
-    // Backpressure: stop reading while the downlink buffer is over its cap.
-    let mut_budget = if sv.cfg.down_payload < mut_sess.down_hint { sv.cfg.down_payload } else { mut_sess.down_hint }
-    if mut_budget < 1 {
-        mut_budget = 1
-    }
-    let cap = mut_sess.send.window * mut_budget * 2
-    if mut_st.buf.len() > cap {
-        mut_c.read_blocked = true
-        mut_sess.streams.insert(mut_c.stream, mut_st)
-        mut_sess.conns.push(mut_c)
-        drop_poll(mut sv, raw)
-        sess_put(mut sv, mut_sess)
-        return ()
-    }
-    let buf = std.bytes.Bytes.with_capacity(16384)
-    let n: Option<u64> = try {
-        Option.Some(std.sys.Net.recv_upto(mut_c.fd, mut buf, 16384)?)
-    } catch {
-        std.sys.IoError { .. } => Option.None
-    }
-    match n {
-        .Some(got_n) => {
-            if got_n == 0 && buf.len() == 0 {
-                // Upstream closed: EOF toward the client, drop the conn.
-                std.sys.Net.close_quiet(move mut_c.fd)
-                let _ = sv.up_idx.remove(raw)
-                drop_poll(mut sv, raw)
-                mut_st.eof_pending = true
-                mut_sess.streams.insert(mut_c.stream, mut_st)
-                sess_put(mut sv, mut_sess)
-                return ()
-            }
-            mut_c.err_streak = 0
-        },
-        .None => {
-            // IoError on a readable fd: treat as EAGAIN, hard-fail on repeats.
-            mut_c.err_streak = mut_c.err_streak + 1
-            if mut_c.err_streak >= 3 {
-                std.sys.Net.close_quiet(move mut_c.fd)
-                let _ = sv.up_idx.remove(raw)
-                drop_poll(mut sv, raw)
-                mut_st.eof_pending = true
-                mut_sess.streams.insert(mut_c.stream, mut_st)
-                sess_put(mut sv, mut_sess)
-                artery.log.error("upstream fd ${raw} hard error; closing stream")
-                return ()
-            }
-            mut_sess.streams.insert(mut_c.stream, mut_st)
-            mut_sess.conns.push(mut_c)
-            sess_put(mut sv, mut_sess)
-            return ()
-        },
-    }
-    mut_st.buf.push_bytes(buf.view_of())
-    sv.stats_down = sv.stats_down + buf.len()
-    // admin (Track D1): per-key_id byte counters for the stats op.
-    bump_psk_bytes(mut sv, key_id_from_label(label), 0, buf.len())
-    mut_sess.streams.insert(mut_c.stream, mut_st)
-    mut_sess.conns.push(mut_c)
-    watch_fd(mut sv.poll, raw, raw + 16, false) catch { std.sys.IoError { .. } => () }
-    sess_put(mut sv, mut_sess)
-}
-
-fn upconn_index(sess: Sess, raw: u64) -> Option<u64> {
-    let items = sess.conns.view_linear()
-    for i in 0..items.len() {
-        if items[i].fd.borrow().raw_fd().to_u64() == raw {
-            return .Some(i)
-        }
-    }
-    .None
-}
-
-fn flush_upstream(mut sv: Server, raw: u64) needs { std.sys.Net, std.sys.Poll } {
-    let label_opt = sv.up_idx.lookup(raw)
-    if label_opt is .None {
-        drop_poll(mut sv, raw)
-        return ()
-    }
-    let label = label_opt ?? ""
-    let got: Option<Sess> = sess_take(mut sv, label)
-    let sess = match got {
-        .Some(v) => v,
-        .None => {
-            let _ = sv.up_idx.remove(raw)
-            drop_poll(mut sv, raw)
-            return ()
-        },
-    }
-    let mut_sess = sess
-    let ix = upconn_index(mut_sess, raw)
-    if ix is .Some(i) {
-        let removed: Option<UpConn> = try {
-            Option.Some(mut_sess.conns.swap_remove(i)?)
-        } catch {
-            std.NotFound {} => Option.None
-        }
-        match removed {
-            .Some(c) => {
-                let mut_c = c
-                flush_upconn(mut mut_c)
-                let want_write = mut_c.outbox.len() > 0
-                mut_sess.conns.push(mut_c)
-                watch_fd(mut sv.poll, raw, raw + 16, want_write) catch { std.sys.IoError { .. } => () }
-            },
-            .None => (),
-        }
-    }
-    sess_put(mut sv, mut_sess)
-}
-
-/// Re-enables upstream reads once the downlink buffer drained below the
-/// backpressure threshold (called after downlink packetization).
-fn maybe_unblock_upstream(mut sv: Server, mut sess: Sess, sid: u16) needs { std.sys.Net, std.sys.Poll } {
-    let budget = if sv.cfg.down_payload < sess.down_hint { sv.cfg.down_payload } else { sess.down_hint }
-    let cap = sess.send.window * budget * 2
-    let items = sess.conns.view_linear()
-    for i in 0..items.len() {
-        if items[i].stream == sid && items[i].read_blocked {
-            let drained = match sess.streams.lookup(sid) {
-                .Some(st) => st.buf.len() <= cap / 2,
-                .None => true,
-            }
-            if drained {
-                let removed: Option<UpConn> = try {
-                    Option.Some(sess.conns.swap_remove(i)?)
-                } catch {
-                    std.NotFound {} => Option.None
-                }
-                match removed {
-                    .Some(c) => {
-                        let mut_c = c
-                        mut_c.read_blocked = false
-                        let raw = mut_c.fd.borrow().raw_fd().to_u64()
-                        sess.conns.push(mut_c)
-                        watch_fd(mut sv.poll, raw, raw + 16, false) catch { std.sys.IoError { .. } => () }
-                    },
-                    .None => (),
-                }
-            }
-            return ()
-        }
-    }
-}
-
-/// Encrypts one datagram and answers the query with it (TXT reply).
-fn send_downlink(mut sv: Server, mut via: ReplyPath, cid: [u8; 5], keys: artery.cryptoutil.SessionKeys, d: artery.wire.Datagram) needs { std.sys.Net } {
-    let body = artery.wire.encode(d)
-    let blob = artery.cryptoutil.seal_down(keys, cid, d.seq, body.view_of())
-    let txt = std.bytes.Bytes.with_capacity(4 + blob.len())
-    txt.push_u32_be(d.seq)
-    txt.push_bytes(blob.view_of())
-    sv.stats_up = sv.stats_up + blob.len()
-    // admin (Track D1): per-key_id byte counters for the stats op.
-    bump_psk_bytes(mut sv, via.key_id, blob.len(), 0)
-    answer_txt(mut sv, mut via, txt.view_of())
-}
-
-/// What one DATA datagram adds around its payload inside the TXT answer:
-/// seq(4) + datagram header(12) + GCM tag(16).
-pub const DATA_TXT_OVERHEAD: u64 = 32
-
-/// How many stream bytes the next DATA datagram may carry. Besides the
-/// configured and the client's own cap, the reply has to fit `limit` TOGETHER
-/// with the echoed question. The longest possible question is assumed, so a
-/// datagram that is retransmitted later fits whatever query it then answers
-/// (it cannot be cut down: its nonce is bound to its exact bytes).
-fn data_budget(edns: bool, limit: u64, down_payload: u64, down_hint: u64) -> u64 {
-    let room = artery.dnsauth.capacity_for(255 + 4, edns, limit)
-    let fits = if room > DATA_TXT_OVERHEAD { room - DATA_TXT_OVERHEAD } else { 0 }
-    std.num.min(fits, std.num.min(down_payload, down_hint))
-}
-
-test "a full DATA datagram fits the reply next to the longest question" {
-    for limit in [512u64, 1232, 1400, 4096] {
-        let n = data_budget(true, limit, 1100, 1100)
-        assert n > 0
-        // header + question + answer header + OPT + TXT strings
-        let txt = n + DATA_TXT_OVERHEAD
-        let size = 12 + 259 + 12 + artery.dnsauth.OPT_LEN + txt + (txt + 254) / 255
-        assert size <= limit
-    }
-    // The default 1100-byte payload used to be sent as it was: about 1430
-    // bytes with a long name, cut at 1232, and a cut datagram never decrypts.
-    assert data_budget(true, 1232, 1100, 1100) < 1100
-    assert data_budget(true, 65535, 1100, 1100) == 1100
-    assert data_budget(true, 65535, 1100, 400) == 400
-    assert data_budget(false, 300, 1100, 1100) == 0
-}
-
-/// Pops the oldest queued control datagram (FIFO).
-fn take_ctrl(mut sess: Sess) -> Option<artery.wire.Datagram> {
-    if sess.ctrl_q.len() == 0 {
-        return .None
-    }
-    let first = sess.ctrl_q.get(0) catch { std.NotFound {} => return .None }
-    sess.ctrl_q = sess.ctrl_q.slice(1, sess.ctrl_q.len())
-    .Some(first)
-}
-
-/// A session with no upstreams, for VM tests of the pure session helpers.
-priv fn test_sess() -> Sess {
-    Sess {
-        label: "ab00t3stcid0",
-        keys: stub_keys(),
-        recv: artery.sess.new_recv(),
-        send: artery.sess.new_send(16),
-        streams: Map.new(),
-        pending: Map.new(),
-        start_ms: 1,
-        last_ns: 1,
-        down_hint: 1100,
-        conns: Vec.new(),
-        ctrl_q: Vec.new(),
-    }
-}
-
-test "OPEN results queue one per query turn; a refusal also ends the stream" {
-    // A resolver forwards ONE reply per query. Two results arriving in the same
-    // turn used to be two replies to one query (the second was lost), and a
-    // late dial result answered a query that had already been answered.
-    let mut_s = test_sess()
-    open_ok(mut mut_s, 3)
-    open_failed(mut mut_s, 4, 2)
-    let assert .Some(a) = take_ctrl(mut mut_s)
-    assert a.kind == artery.wire.KIND_OPEN_OK
-    assert artery.wire.open_result_stream(a) == 3
-    let assert .Some(b) = take_ctrl(mut mut_s)
-    assert b.kind == artery.wire.KIND_OPEN_ERR
-    assert artery.wire.open_result_stream(b) == 4
-    assert artery.wire.open_result_reason(b) == 2
-    assert take_ctrl(mut mut_s) is .None
-    // OPEN_ERR is fire-and-forget; the EOF on stream 4 is what the ARQ
-    // retransmits, so the app's connection closes even if OPEN_ERR is lost.
-    let assert .Some(st) = mut_s.streams.lookup(4)
-    assert st.eof_pending
-    assert mut_s.streams.lookup(3) is .None
-    provide { std.sys.Net.Live } {
-        drain_sess_conns(mut_s)
-    }
-}
-
-/// Decides what a query turn answers (exactly one datagram per query), in
-/// priority order:
-///   0. a queued control datagram (OPEN_OK / OPEN_ERR)
-///   1. an explicit fast-retransmit candidate from duplicate ACKs
-///   2. the earliest RTO-due packet (v1 NEVER retransmitted downlink)
-///   3. fresh downlink data for any stream (budget = min(cfg, down_hint))
-///   4. a pure ACK
-fn reply_with_downlink(mut sv: Server, label: str, cid: [u8; 5], move via: ReplyPath, prefer: Option<artery.sess.OutPacket>) -> ReplyPath needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let got: Option<Sess> = sess_take(mut sv, label)
-    let mut_sess = match got {
-        .Some(v) => v,
-        .None => return via,
-    }
-    let now = now_ns()
-    let ctrl = take_ctrl(mut mut_sess)
-    if ctrl is .Some(cd) {
-        let mut_cd = cd
-        mut_cd.seq = artery.sess.alloc_ctrl_seq(mut mut_sess.send)
-        let sk = mut_sess.keys
-        sess_put(mut sv, mut_sess)
-        send_downlink(mut sv, mut via, cid, sk, mut_cd)
-        return via
-    }
-    match prefer {
-        .Some(p) => {
-            let dg = artery.sess.encode_packet(p)
-            let sk = mut_sess.keys
-            sess_put(mut sv, mut_sess)
-            send_downlink(mut sv, mut via, cid, sk, dg)
-            return via
-        },
-        .None => (),
-    }
-    let due = artery.sess.timed_out(mut mut_sess.send, now)
-    if due.len() > 0 {
-        let p_opt: Option<artery.sess.OutPacket> = try {
-            Option.Some(due.swap_remove(0)?)
-        } catch {
-            std.NotFound {} => Option.None
-        }
-        match p_opt {
-            .Some(p) => {
-                let dg = artery.sess.encode_packet(p)
-                let sk = mut_sess.keys
-                sess_put(mut sv, mut_sess)
-                send_downlink(mut sv, mut via, cid, sk, dg)
-                return via
-            },
-            .None => (),
-        }
-    }
-    let budget = data_budget(via.q.edns, via.limit, sv.cfg.down_payload, mut_sess.down_hint)
-    let ids = Vec.new<u16>()
-    if budget > 0 {
-        for sid in mut_sess.streams.keys_view() {
-            ids.push(sid)
-        }
-    }
-    let chosen: Option<artery.wire.Datagram> = Option.None
-    let mut_chosen_sid: u16 = 0
-    for sid in ids.view_of() {
-        if chosen is .Some(_) {
-            break ()
-        }
-        let st_got: Option<artery.sess.StreamSend> = mut_sess.streams.remove(sid)
-        let st = match st_got {
-            .Some(v) => v,
-            .None => artery.sess.StreamSend { id: sid, buf: Vec.new(), base_off: 0, acked_to: 0, eof_pending: false, eof_sent: false, total_bytes: 0 },
-        }
-        let mut_st = st
-        let made: Option<artery.wire.Datagram> = artery.sess.next_data_packet(mut mut_sess.send, mut mut_st, budget, now)
-        mut_sess.streams.insert(sid, mut_st)
-        if made is .Some(_) {
-            chosen = made
-            mut_chosen_sid = sid
-        }
-    }
-    match chosen {
-        .Some(d) => {
-            maybe_unblock_upstream(mut sv, mut mut_sess, mut_chosen_sid)
-            let sk = mut_sess.keys
-            sess_put(mut sv, mut_sess)
-            send_downlink(mut sv, mut via, cid, sk, d)
-            return via
-        },
-        .None => (),
-    }
-    maybe_unblock_upstream_all(mut sv, mut mut_sess)
-    let ack_state = artery.sess.recv_ack_state(mut_sess.recv)
-    let ack = artery.wire.make_ack(artery.sess.alloc_ctrl_seq(mut mut_sess.send), ack_state.0, ack_state.1)
-    let sk = mut_sess.keys
-    sess_put(mut sv, mut_sess)
-    send_downlink(mut sv, mut via, cid, sk, ack)
-    via
-}
-
-fn maybe_unblock_upstream_all(mut sv: Server, mut sess: Sess) needs { std.sys.Net, std.sys.Poll } {
-    let sids = Vec.new<u16>()
-    for sid in sess.streams.keys_view() {
-        sids.push(sid)
-    }
-    for sid in sids.view_of() {
-        maybe_unblock_upstream(mut sv, mut sess, sid)
-    }
-}
-
 fn gc_sessions(mut sv: Server) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let now = now_ns()
     if now < sv.last_gc_ns + GC_INTERVAL_NS {
         return ()
     }
     sv.last_gc_ns = now
-    let labels = Vec.new<str>()
-    for label in sv.pool.idx.keys_view() {
-        labels.push(label.clone())
-    }
-    for label in labels.view_of() {
-        let got: Option<Sess> = sess_take(mut sv, label.clone())
-        let s = match got {
-            .Some(v) => v,
-            .None => continue (),
-        }
-        let idle = artery.sess.ns_since(now, s.last_ns) > SESSION_IDLE_MS * 1_000_000
-        if idle {
-            // Put back then drop through the index-aware path so up_idx stays
-            // consistent.
-            sess_put(mut sv, s)
-            sess_drop(mut sv, label)
-        } else {
-            sess_put(mut sv, s)
+    let idle = Vec.new<str>()
+    for s in sv.pool.items.view_linear() {
+        if artery.sess.ns_since(now, s.last_ns) > SESSION_IDLE_MS * 1_000_000 {
+            idle.push(s.label.clone())
         }
     }
-    // TCP client connections idle past TCP_IDLE_MS are closed (ownership-safe:
-    // backwards walk with swap_remove; kept conns are pushed past the scan
-    // window and never re-visited).
-    loop (i: u64 = sv.tcp_conns.len()) {
-        if i == 0 {
-            break ()
+    for label in idle.view_of() {
+        sess_drop(mut sv, label)
+    }
+    loop {
+        let mut_at: u64 = std.u64.MAX
+        let items = sv.tcp_conns.view_linear()
+        for i in 0..items.len() {
+            if artery.sess.ns_since(now, items[i].last_ns) > TCP_IDLE_MS * 1_000_000 {
+                mut_at = i
+                break ()
+            }
         }
-        let ix = i - 1
-        let removed: Option<TcpClientConn> = try {
-            Option.Some(sv.tcp_conns.swap_remove(ix)?)
-        } catch {
-            std.NotFound {} => Option.None
+        match sv.tcp_conns.try_remove(mut_at) {
+            .Some(c) => tcp_close_conn(mut sv, move c),
+            .None => break (),
         }
-        match removed {
-            .Some(c) => {
-                if artery.sess.ns_since(now, c.last_ns) > TCP_IDLE_MS * 1_000_000 {
-                    let raw = c.raw
-                    std.sys.Net.close_quiet(move c.fd)
-                    drop_poll(mut sv, raw)
-                    let _ = sv.tcp_raws.remove(raw)
-                } else {
-                    sv.tcp_conns.push(c)
-                }
-            },
-            .None => (),
-        }
-        continue(ix)
     }
 }
 
@@ -2656,7 +1259,7 @@ fn admin_accept(mut sv: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio
         }
         std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => () }
         let raw = fd.borrow().raw_fd().to_u64()
-        watch_fd(mut sv.poll, raw, raw + 16, false) catch { std.sys.IoError { .. } => () }
+        artery.netio.watch(mut sv.poll, raw, raw + 16, true, false)
         // The previous slot holds a virtual placeholder when no client is
         // connected; close_quiet on it is a no-op.
         let old = std.mem.replace(mut sv.admin_client, fd)
@@ -2674,7 +1277,7 @@ fn admin_close_client(mut sv: Server) needs { std.sys.Net, std.sys.Poll, std.sys
         return ()
     }
     let raw = sv.admin_client.borrow().raw_fd().to_u64()
-    drop_poll(mut sv, raw)
+    artery.netio.unwatch(mut sv.poll, raw)
     let fresh = std.os.Fd.virtual(0) ?? die_fd("artery-server: internal fd error")
     let old = std.mem.replace(mut sv.admin_client, fresh)
     std.sys.Net.close_quiet(move old)

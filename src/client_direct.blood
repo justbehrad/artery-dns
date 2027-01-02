@@ -1,0 +1,252 @@
+/// Connections that do not go through the tunnel (split tunnelling).
+///
+/// Same namespace as client.blood. When the rules send a target "direct", the
+/// client connects to it itself and passes the bytes between the two sockets.
+/// Names are looked up by the worker tasks (lookup.blood) and sockets connect in
+/// the background (dialq.blood), so a dead direct target never stops the tunnel.
+/// Such names go to the SYSTEM's resolver: names a censor tampers with belong
+/// into the tunnel.
+namespace artery.client
+
+/// Bytes one direction may have waiting before reading pauses.
+pub const DIRECT_CAP: u64 = 262_144
+
+/// A direct connection on its way for the app behind socket `app`.
+pub struct DirectOpening {
+    pub app: u64
+    pub host: str
+    pub port: u16
+    /// Addresses still to try; unknown while `looking`.
+    pub addrs: Vec<std.sys.IpAddr>
+    pub looking: bool
+    pub deadline_ns: u64
+}
+
+pub struct DirectDial {
+    pub fd: std.os.Fd
+    pub raw: u64
+    pub until_ns: u64
+    pub open: DirectOpening
+}
+
+/// One relay: `a` is the app's socket, `b` the target's. Both are in the poll
+/// set under raw + TOKEN_DIRECT_BASE.
+pub struct DirectPair {
+    pub a_raw: u64
+    pub a_fd: std.os.Fd
+    pub b_raw: u64
+    pub b_fd: std.os.Fd
+    pub a_to_b: std.bytes.Bytes
+    pub b_to_a: std.bytes.Bytes
+    /// This side has finished sending.
+    pub a_eof: bool
+    pub b_eof: bool
+    /// We have shut down writing to this side.
+    pub a_shut: bool
+    pub b_shut: bool
+}
+
+/// Starts connecting an app to its target directly. The app's connection waits
+/// in phase Dialing; `direct_step` carries on.
+fn open_direct(mut cl: Client, mut c: Conn, t: artery.socks5.Target) needs { std.sys.Clock, std.sys.Stdio } {
+    let now = now_ns()
+    c.phase = Phase.Dialing
+    let o = DirectOpening { app: c.raw, host: t.host.clone(), port: t.port, addrs: Vec.new(), looking: false, deadline_ns: artery.dialq.deadline_ns(now, cl.cfg.dial_timeout_ms) }
+    if t.atyp == artery.socks5.ATYP_V6 {
+        o.addrs.push(std.sys.IpAddr.V6(std.sys.Ipv6Addr.from_octets(t.v6)))
+    } else if artery.rules.v4_from_dotted(t.host) is .Some(v4) {
+        o.addrs.push(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets(v4)))
+    } else if artery.lookup.recall(cl.names, t.host, now) is .Some(known) {
+        o.addrs = known
+    } else {
+        o.looking = true
+        if !cl.to_look_up.contains(t.host) {
+            cl.to_look_up.push(t.host.clone())
+        }
+    }
+    artery.log.info("split: ${t.host} -> direct")
+    cl.direct_opening.push(o)
+}
+
+/// Moves every direct connection that is being set up one step on.
+fn direct_step(mut cl: Client, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let mut_at: u64 = std.u64.MAX
+        for i in 0..cl.direct_opening.len() {
+            let o = cl.direct_opening.view_of()[i]
+            if !o.looking || now >= o.deadline_ns {
+                mut_at = i
+                break ()
+            }
+        }
+        match cl.direct_opening.try_remove(mut_at) {
+            .Some(o) => if o.looking { direct_failed(mut cl, o.app) } else { direct_next(mut cl, move o, now) },
+            .None => break (),
+        }
+    }
+    loop {
+        match take_dial(mut cl, |d: DirectDial| now >= d.until_ns) {
+            .Some(d) => direct_dialed(mut cl, move d, false, now),
+            .None => break (),
+        }
+    }
+}
+
+/// A name was looked up; whoever waits for it goes on in the next step.
+fn direct_name_found(mut cl: Client, f: artery.lookup.Found) needs { std.sys.Clock } {
+    let addrs = artery.lookup.note(mut cl.names, f, now_ns())
+    for i in 0..cl.direct_opening.len() {
+        let cell = cl.direct_opening.slice_mut(i, i + 1)
+        if cell[0].looking && cell[0].host == f.host {
+            cell[0].addrs = addrs.clone()
+            cell[0].looking = false
+        }
+    }
+}
+
+fn take_dial(mut cl: Client, want: |DirectDial| -> bool) -> Option<DirectDial> {
+    let items = cl.direct_dials.view_linear()
+    for i in 0..items.len() {
+        if want(items[i]) {
+            return cl.direct_dials.try_remove(i)
+        }
+    }
+    .None
+}
+
+fn direct_next(mut cl: Client, move o: DirectOpening, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match artery.dialq.start_next(mut o.addrs, o.port) {
+        .Connected { fd: fd } => direct_connected(mut cl, move fd, o.app),
+        .InProgress { fd: fd } => {
+            let raw = fd.borrow().raw_fd().to_u64()
+            artery.netio.watch(mut cl.poll, raw, raw + TOKEN_DIRECT_BASE, false, true)
+            cl.direct_dials.push(DirectDial { fd: fd, raw: raw, until_ns: artery.dialq.attempt_ns(now, o.deadline_ns, o.addrs.len()), open: o })
+        },
+        .Exhausted => direct_failed(mut cl, o.app),
+    }
+}
+
+/// A dial ended; on failure the next address gets its turn.
+fn direct_dialed(mut cl: Client, move d: DirectDial, ok: bool, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let DirectDial { fd: fd, raw: raw, until_ns: _until, open: o } = d
+    artery.netio.unwatch(mut cl.poll, raw)
+    if ok {
+        direct_connected(mut cl, move fd, o.app)
+    } else {
+        std.sys.Net.close_quiet(move fd)
+        direct_next(mut cl, move o, now)
+    }
+}
+
+fn direct_failed(mut cl: Client, app: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if take_conn_where(mut cl, |c: Conn| c.raw == app) is .Some(c) {
+        open_refused(mut c)
+        settle_app(mut cl, move c)
+    }
+}
+
+/// The target answered: tell the app, and from here on just pass bytes.
+fn direct_connected(mut cl: Client, move fd: std.os.Fd, app: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let c = match take_conn_where(mut cl, |x: Conn| x.raw == app) {
+        .Some(v) => v,
+        .None => {
+            std.sys.Net.close_quiet(move fd)
+            return ()
+        },
+    }
+    std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => () }
+    let forwarded = c.http && c.inbox.len() > 0
+    if !c.http {
+        let ok = artery.socks5.build_reply(true)
+        c.outbox.push_bytes(ok.view_of())
+    } else if !forwarded {
+        let ok = artery.httpproxy.build_connect_reply(true)
+        c.outbox.push_bytes(ok.view_of())
+    }
+    let Conn { raw: a_raw, fd: a_fd, inbox: inbox, outbox: outbox, .. } = c
+    let pair = DirectPair { a_raw: a_raw, a_fd: a_fd, b_raw: fd.borrow().raw_fd().to_u64(), b_fd: fd, a_to_b: inbox, b_to_a: outbox, a_eof: false, b_eof: false, a_shut: false, b_shut: false }
+    artery.hud.event(mut cl.hud_state, "split-direct", now_ns())
+    settle_direct(mut cl, move pair)
+}
+
+/// Readiness of a socket in the direct band: a dial that finished, or a relay.
+fn direct_event(mut cl: Client, raw: u64, readable: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if take_dial(mut cl, |d: DirectDial| d.raw == raw) is .Some(d) {
+        let ok = try {
+            std.sys.Net.connect_finish(d.fd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        direct_dialed(mut cl, move d, ok, now_ns())
+        return ()
+    }
+    let p = match take_pair(mut cl, raw) {
+        .Some(v) => v,
+        .None => {
+            artery.netio.unwatch(mut cl.poll, raw)
+            return ()
+        },
+    }
+    if readable {
+        let from_app = p.a_raw == raw
+        let got = if from_app { artery.netio.read_some(p.a_fd, mut p.a_to_b, READ_CHUNK) } else { artery.netio.read_some(p.b_fd, mut p.b_to_a, READ_CHUNK) }
+        let ended = match got {
+            .Got => false,
+            .Wait => false,
+            .Closed => true,
+            .Failed => true,
+        }
+        if ended && from_app {
+            p.a_eof = true
+        } else if ended {
+            p.b_eof = true
+        }
+    }
+    settle_direct(mut cl, move p)
+}
+
+fn take_pair(mut cl: Client, raw: u64) -> Option<DirectPair> {
+    let items = cl.directs.view_linear()
+    for i in 0..items.len() {
+        if items[i].a_raw == raw || items[i].b_raw == raw {
+            return cl.directs.try_remove(i)
+        }
+    }
+    .None
+}
+
+/// Writes what both sides are owed, passes a finished side on as a half-close,
+/// and closes the pair when both directions are done.
+fn settle_direct(mut cl: Client, move p: DirectPair) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if artery.netio.write_out(p.b_fd, mut p.a_to_b) is .Failed {
+        // The target reads no more; it may still have something to say.
+        p.a_to_b.clear()
+        p.a_eof = true
+        p.b_shut = true
+    }
+    let app_gone = artery.netio.write_out(p.a_fd, mut p.b_to_a) is .Failed
+    if p.a_eof && !p.b_shut && p.a_to_b.len() == 0 {
+        std.sys.Net.shutdown_write(p.b_fd) catch { std.sys.IoError { .. } => () }
+        p.b_shut = true
+    }
+    if p.b_eof && !p.a_shut && p.b_to_a.len() == 0 {
+        std.sys.Net.shutdown_write(p.a_fd) catch { std.sys.IoError { .. } => () }
+        p.a_shut = true
+    }
+    if app_gone || (p.a_shut && p.b_shut) {
+        artery.netio.unwatch(mut cl.poll, p.a_raw)
+        artery.netio.unwatch(mut cl.poll, p.b_raw)
+        close_pair(move p)
+        artery.hud.event(mut cl.hud_state, "stream-close", now_ns())
+        return ()
+    }
+    artery.netio.watch(mut cl.poll, p.a_raw, p.a_raw + TOKEN_DIRECT_BASE, !p.a_eof && p.a_to_b.len() < DIRECT_CAP, p.b_to_a.len() > 0)
+    artery.netio.watch(mut cl.poll, p.b_raw, p.b_raw + TOKEN_DIRECT_BASE, !p.b_eof && p.b_to_a.len() < DIRECT_CAP, p.a_to_b.len() > 0)
+    cl.directs.push(p)
+}
+
+fn close_pair(move p: DirectPair) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move p.a_fd)
+    std.sys.Net.close_quiet(move p.b_fd)
+}

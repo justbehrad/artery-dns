@@ -56,6 +56,7 @@ w, psk, domain = sys.argv[1:]
 json.dump({
     "listen": "127.0.0.1:53530", "domain": domain, "psk": psk,
     "ns_host": "ns.example.test", "log_level": "info",
+    "allow_private_targets": True,  # the origin listens on loopback
     "admin_listen": "127.0.0.1:19053", "control_token": "e2e-control-token-0123",
 }, open(f"{w}/server.json", "w"), indent=1)
 json.dump({
@@ -69,6 +70,7 @@ PY
 step "start origin, artery server and the resolvers"
 bg origin python3 tests/e2e/origin.py 127.0.0.1 18080 18081
 bg server "$ARTERY" server --config "$W/server.json"
+SERVER_PID="${PIDS[-1]}"
 
 if command -v unbound >/dev/null; then
   cat >"$W/unbound.conf" <<CONF
@@ -197,5 +199,45 @@ for i in 1 2 3; do
   done
 done
 ok "two clients share the server without disturbing each other"
+
+step "plain HTTP through the HTTP proxy"
+GOT=$(curl -fsS --max-time 15 -x http://127.0.0.1:11081 http://127.0.0.1:18080/host) || fail "HTTP proxy"
+[[ "$GOT" == "127.0.0.1:18080" ]] || fail "HTTP proxy: origin saw host '$GOT'"
+GOT=$(curl -fsS --max-time 15 http://127.0.0.1:11081/pac)
+[[ "$GOT" == *"SOCKS5 127.0.0.1:11080"* && "$GOT" != *"; DIRECT"* ]] || fail "PAC file: $GOT"
+ok "http:// requests and the PAC file"
+
+step "targets that cannot be reached close at once"
+S=$(date +%s%N)
+curl -sS --max-time 20 "${SOCKS[@]}" http://127.0.0.1:18099/ >/dev/null 2>&1 && fail "a closed port answered"
+curl -sS --max-time 20 "${SOCKS[@]}" http://no-such-host.invalid/ >/dev/null 2>&1 && fail "a bad name answered"
+MS=$((($(date +%s%N) - S) / 1000000))
+[[ $MS -lt 15000 ]] || fail "the app was left hanging for $MS ms"
+ok "a refused port and an unknown name end the connection ($MS ms)"
+
+step "the server restarts while clients are connected"
+kill "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null || true
+bg server2 "$ARTERY" server --config "$W/server.json"
+sleep 1
+for port in 11080 11090; do
+  GOT=$(curl -fsS --max-time 15 --socks5-hostname 127.0.0.1:$port http://127.0.0.1:18080/) || fail "port $port: no answer after the restart"
+  [[ "$GOT" == "hello from origin" ]] || fail "port $port after the restart: $GOT"
+done
+ok "the first request after a server restart just works"
+
+step "private targets are closed unless allowed"
+kill "${PIDS[-1]}"; wait "${PIDS[-1]}" 2>/dev/null || true
+python3 - "$W" <<'PY'
+import json, sys
+p = f"{sys.argv[1]}/server.json"
+c = json.load(open(p)); del c["allow_private_targets"]; json.dump(c, open(p, "w"), indent=1)
+PY
+bg server3 "$ARTERY" server --config "$W/server.json"
+sleep 1
+for target in 127.0.0.1:19053 localhost:18080 169.254.169.254; do
+  curl -sS --max-time 15 "${SOCKS[@]}" "http://$target/" >/dev/null 2>&1 && fail "a client reached $target on the server"
+done
+grep -q "egress blocked" "$W/server3.log" || fail "the server does not say that it blocked a target"
+ok "clients cannot reach the server's own services"
 
 printf '\nALL %d REAL-RESOLVER CHECKS PASSED\n' "$PASS"

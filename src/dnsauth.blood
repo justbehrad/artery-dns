@@ -473,6 +473,7 @@ test "fuzz: mutated queries parse or fail, never trap" {
     let r = std.rand.seeded(53053)
     let base = sample_query("abcdefgh.mzxw6ytb.t.example.com", 16, 1232)
     let zone = zone_wire("t.example.com")
+    let mut_parsed: u64 = 0
     for _ in 0..2000 {
         let m = std.bytes.Bytes.with_capacity(base.len())
         m.push_bytes(base.view_of())
@@ -488,6 +489,10 @@ test "fuzz: mutated queries parse or fail, never trap" {
             let neg = build_negative(q, 3, at, [], 1232)
             assert neg.len() > 12 + q.question.len()
             let _ = build_txt(q, [1u8], 1232)
+            mut_parsed = mut_parsed + 1
         }
     }
+    // Both kinds really occur.
+    assert mut_parsed > 100
+    assert mut_parsed < 1900
 }

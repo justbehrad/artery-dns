@@ -1,0 +1,139 @@
+/// When to ask the server for more.
+///
+/// The server can only speak when it is asked: every downlink packet rides on
+/// the answer to a query. Too few queries and a download crawls; too many and
+/// the resolvers start to throttle us, and an idle tunnel stands out.
+///
+///   - While data arrives, every answer that carried some raises the number of
+///     queries we keep in the air (`goal`) by one, and every empty answer or lost
+///     query lowers it by one. That doubles the rate per round trip at the start
+///     and settles at what the server and the path can take.
+///   - While connections are open but quiet, one query stays in the air, and the
+///     next one goes out when it comes back. The server holds on to a query for a
+///     while if it has nothing to say, so a message that arrives meanwhile is
+///     delivered at once. The longer it stays quiet, the longer the pauses
+///     between those queries: a tenth of the quiet time, two seconds at most.
+///   - Without connections there is only a rare keepalive.
+namespace artery.polling
+
+pub struct Poller {
+    pub goal: u64
+    pub max_goal: u64
+    /// Last time stream bytes moved, in either direction.
+    pub active_ns: u64
+    /// When the last query of any kind went out.
+    pub asked_ns: u64
+    pub idle_gap_ms: u64
+}
+
+pub fn new(max_goal: u64, idle_poll_ms: u64) -> Poller {
+    Poller { goal: 1, max_goal: std.num.max(max_goal, 1), active_ns: 0, asked_ns: 0, idle_gap_ms: std.num.max(idle_poll_ms, 1) }
+}
+
+/// An answer brought new stream bytes.
+pub fn on_data(mut p: Poller, now_ns: u64) {
+    p.goal = std.num.min(p.goal + 1, p.max_goal)
+    p.active_ns = now_ns
+}
+
+/// An answer brought nothing.
+pub fn on_empty(mut p: Poller) {
+    if p.goal > 1 {
+        p.goal = p.goal - 1
+    }
+}
+
+/// A query was lost. While fewer than half get lost the answers with data
+/// outweigh this; beyond that, asking less is the better idea.
+pub fn on_lost(mut p: Poller) {
+    on_empty(mut p)
+}
+
+/// Stream bytes went out, or a connection was opened: an answer is expected.
+pub fn on_activity(mut p: Poller, now_ns: u64, idle_poll_ms: u64) {
+    p.active_ns = now_ns
+    p.idle_gap_ms = std.num.max(idle_poll_ms, 1)
+}
+
+/// Any query went out.
+pub fn on_asked(mut p: Poller, now_ns: u64) {
+    p.asked_ns = now_ns
+}
+
+/// The pause before the next query while connections are open but quiet: none
+/// for the first second, then a tenth of the quiet time, up to 20 times the
+/// configured step `poll_ms`.
+pub fn quiet_gap_ms(p: Poller, poll_ms: u64, now_ns: u64) -> u64 {
+    let quiet_ms = artery.sess.ns_since(now_ns, p.active_ns) / 1_000_000
+    if quiet_ms < 1000 { 0 } else { std.num.min(quiet_ms / 10, 20 * poll_ms) }
+}
+
+/// How many polls to send now. `outstanding` counts queries still unanswered,
+/// whatever they carried.
+pub fn due(p: Poller, open: bool, outstanding: u64, poll_ms: u64, now_ns: u64) -> u64 {
+    if !open {
+        return if outstanding == 0 && now_ns >= p.asked_ns + p.idle_gap_ms * 1_000_000 { 1 } else { 0 }
+    }
+    if outstanding >= p.goal {
+        return 0
+    }
+    if p.goal > 1 {
+        return p.goal - outstanding
+    }
+    if now_ns >= p.asked_ns + quiet_gap_ms(p, poll_ms, now_ns) * 1_000_000 { 1 } else { 0 }
+}
+
+/// A keepalive went out without connections: the next one waits twice as long.
+pub fn back_off(mut p: Poller, max_ms: u64) {
+    p.idle_gap_ms = std.num.min(p.idle_gap_ms * 2, std.num.max(max_ms, 1))
+}
+
+test "the query rate follows the data" {
+    let p = new(32, 2000)
+    // Every answer with data is replaced and raises the goal: 1, 2, 4, 8 ...
+    for _ in 0..40 {
+        on_data(mut p, 1)
+    }
+    assert p.goal == 32
+    assert due(p, true, 20, 100, 1) == 12
+    assert due(p, true, 32, 100, 1) == 0
+    // The data ends; the empty answers bring it back down.
+    for _ in 0..40 {
+        on_empty(mut p)
+    }
+    assert p.goal == 1
+}
+
+test "a quiet connection asks without a pause at first, then ever more rarely" {
+    let ms: u64 = 1_000_000
+    let p = new(32, 2000)
+    on_activity(mut p, 100_000 * ms, 2000)
+    on_asked(mut p, 100_000 * ms)
+    assert due(p, true, 1, 100, 100_500 * ms) == 0 // one is in the air
+    on_empty(mut p)
+    assert due(p, true, 0, 100, 100_500 * ms) == 1 // it came back: ask again
+    for c in [(2_000u64, 200u64), (10_000, 1_000), (20_000, 2_000), (3_600_000, 2_000)] {
+        assert quiet_gap_ms(p, 100, (100_000 + c.0) * ms) == c.1
+    }
+    on_asked(mut p, 160_000 * ms)
+    assert due(p, true, 0, 100, 161_999 * ms) == 0
+    assert due(p, true, 0, 100, 162_000 * ms) == 1
+    // Typing into an SSH session brings it back to life.
+    on_activity(mut p, 162_000 * ms, 2000)
+    assert due(p, true, 0, 100, 162_001 * ms) == 1
+}
+
+test "without connections there is only a keepalive that backs off" {
+    let ms: u64 = 1_000_000
+    let p = new(32, 2000)
+    on_asked(mut p, 5000 * ms)
+    assert due(p, false, 0, 100, 6999 * ms) == 0
+    assert due(p, false, 0, 100, 7000 * ms) == 1
+    assert due(p, false, 1, 100, 9000 * ms) == 0
+    for _ in 0..10 {
+        back_off(mut p, 60_000)
+    }
+    assert p.idle_gap_ms == 60_000
+    on_activity(mut p, 1, 2000)
+    assert p.idle_gap_ms == 2000
+}

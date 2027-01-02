@@ -29,15 +29,15 @@ pub struct ServerConfig {
     pub max_sessions: u64 = 256
     pub down_payload: u64 = 1100   // max TXT payload bytes per reply
     pub edns_size: u16 = 1232      // advertised reply budget (client sends its own)
-    pub window: u64 = 16           // max in-flight downlink packets
+    pub window: u64 = 64           // most downlink packets in flight (the client's own window limits it too)
     pub initial_window: u64 = 4    // AIMD slow-start floor
     pub rto_min_ms: u64 = 300
     pub rto_max_ms: u64 = 3000
     pub max_qps_per_src: u64 = 20  // answers/s per source to queries that are NOT tunnel traffic; 0 = no limit
     pub pad_pow2: bool = true      // pad plaintexts to power-of-two sizes
     pub compress: bool = false     // deflate DATA payloads when it saves bytes
-    pub allow_targets: Vec<str> = Vec.new()      // egress filter (domain suffixes); empty = all
-    pub blocked_targets: Vec<str> = Vec.new()    // egress deny list
+    pub allow_targets: Vec<str> = Vec.new()      // where streams may go (domain suffixes, addresses, CIDR ranges); empty = anywhere public
+    pub blocked_targets: Vec<str> = Vec.new()    // where they may not, same syntax
     pub admin_listen: str = ""     // loopback admin/control listener, e.g. "127.0.0.1:9053"; empty = off
     pub control_token: str = ""    // shared admin token; required when admin_listen is set
     pub log_level: str = "info"    // quiet | error | info | debug
@@ -50,6 +50,9 @@ pub struct ServerConfig {
     /// record (e.g. "ns1.yourdomain.com"). Answered for NS queries on the
     /// tunnel domain; empty = no NS answer (the delegation still works).
     pub ns_host: str = ""
+    /// Lets clients reach loopback and private addresses from the server. Off:
+    /// the PSK opens the internet, not the server's own services.
+    pub allow_private_targets: bool = false
 }
 
 /// Client configuration (`client.json`).
@@ -284,68 +287,13 @@ pub fn sni_override_ok(s: str) -> bool {
     true
 }
 
-/// Wire length of the tunnel domain when encoded as DNS labels.
-pub fn domain_wire_len(domain: str) -> u64 {
-    let mut_dom: u64 = 0
-    for label in domain.split(".") {
-        if label.len() > 0 {
-            mut_dom = mut_dom + 1 + label.len()
-        }
-    }
-    mut_dom
-}
-
-/// The largest uplink PLAINTEXT payload that fits one DNS query for `domain`.
-///
-/// v2 accounting (exact, replaces the v1 estimate that silently destroyed
-/// payloads): framed = key_id(1) + seq(4) + ciphertext(=plaintext) + tag(16),
-/// so framing costs 21 bytes; base32 inflates by 8/5; labels split at 63 chars;
-/// the QNAME budget is 253 wire bytes total (cid label 9 incl. length byte,
-/// one separator before the domain, terminating zero).
-/// Max base32 chars c with c + ceil(c/63) <= budget (labels split at 63).
-pub fn budget_chars(budget: u64) -> u64 {
-    loop (c: u64 = budget) {
-        if c == 0 {
-            return 0
-        }
-        let labels = (c + 62) / 63
-        if c + labels <= budget {
-            return c
-        }
-        continue(c - 1)
-    }
-}
-
-/// Max framed bytes f with encoded_len(f) = (f*8+4)/5 <= c, minus the 21-byte
-/// v2 framing (key_id 1 + seq 4 + GCM tag 16). Returns the max PLAINTEXT bytes.
-pub fn chars_to_payload(c: u64) -> u64 {
-    let f_max = (c * 5) / 8
-    if f_max < 21 + 8 {
-        return 0
-    }
-    f_max - 21
-}
-
+/// The largest plaintext one query for `domain` carries.
 pub fn uplink_budget(domain: str) -> u64 {
-    let domwire = domain_wire_len(domain)
-    // QNAME wire: cid label(1+8) + payload labels(L + c, length-prefixed —
-    // no dots on the wire) + domain labels(domwire) + zero terminator(1) <= 253.
-    if 253 < 9 + domwire + 1 {
-        return 0
-    }
-    let budget = 253 - 9 - domwire - 1
-    if budget < 9 {
-        return 0
-    }
-    chars_to_payload(budget_chars(budget))
+    artery.frame.max_plaintext(domain)
 }
 
-/// Plaintext a DATA datagram needs besides its stream bytes: kind(1) seq(4)
-/// stream(2) offset(4) flags(1).
-pub const DATA_HEADER: u64 = 12
-
-/// The smallest plaintext budget the tunnel works with: a HELLO or an ACK is 17
-/// bytes, and DATA should carry at least as much as its own header.
+/// The smallest plaintext budget the tunnel works with: a HELLO or an ACK is 13
+/// bytes, and DATA should carry a good deal more than its own header.
 pub const MIN_PLAINTEXT: u64 = 32
 
 /// Stream bytes one uplink query may carry: the domain's budget, lowered by
@@ -353,28 +301,27 @@ pub const MIN_PLAINTEXT: u64 = 32
 pub fn uplink_mtu(domain: str, query_payload: u64) -> u64 {
     let budget = uplink_budget(domain)
     let plain = if query_payload == 0 || query_payload > budget { budget } else { query_payload }
-    if plain > DATA_HEADER { plain - DATA_HEADER } else { 0 }
+    if plain > artery.wire.DATA_HEADER { plain - artery.wire.DATA_HEADER } else { 0 }
 }
 
 test "a full DATA packet fits the query name for every domain" {
     // The header was not subtracted: 110 stream bytes made a 122-byte
     // plaintext and a 260-byte name for t.yourdomain.com. Names end at 255, so
     // every resolver dropped it, and no upload larger than one packet finished.
+    let keys = artery.cryptoutil.derive_keys([1u8; 32], [0u8; 5])?
     for domain in ["t.io", "t.example.com", "t.yourdomain.com", "tunnel.some-longer-name.example.co.uk"] {
         for query_payload in [0u64, 60, 110, 5000] {
             let mtu = uplink_mtu(domain, query_payload)
-            assert mtu >= MIN_PLAINTEXT - DATA_HEADER
-            // key_id(1) seq(4) plaintext tag(16), then base32, labels, domain.
-            let framed = Vec.filled<u8>(1 + 4 + DATA_HEADER + mtu + 16, 7u8)
-            let name = std.bytes.Bytes.new()
-            let used = artery.dnsmsg.push_qname(mut name, "abcdefgh", artery.b32.encode(framed.view_of()), domain, 253)
-            assert used <= 253
+            assert mtu >= MIN_PLAINTEXT - artery.wire.DATA_HEADER
+            let d = artery.wire.Datagram { kind: artery.wire.KIND_DATA, seq: 1, stream: 1, offset: 0, flags: 0, payload: Vec.filled<u8>(mtu, 7u8) }
+            let name = artery.frame.seal_query(keys, 1u8, [0u8; 5], d, artery.dnsauth.zone_wire(domain).view_of(), 0)
+            assert name.len() <= 253
             if query_payload == 0 {
-                assert used + 4 > 253 // and nothing is wasted
+                assert name.len() + 4 > 253 // and nothing is wasted
             }
         }
     }
-    assert uplink_mtu("t.example.com", 60) == 48
+    assert uplink_mtu("t.example.com", 60) == 52
 }
 
 /// Applies a named profile:
@@ -697,17 +644,10 @@ test "domain validation" {
     assert !domain_ok("space domain.com")
 }
 
-test "uplink budget is exact for the README domain" {
-    // t.yourdomain.com -> domwire 17 ("yourdomain" is 10 chars) -> budget 226
-    // -> c=222 -> f=138 -> 117 bytes. A 118-byte payload would NOT fit.
-    assert domain_wire_len("t.yourdomain.com") == 17
-    assert budget_chars(226) == 222
-    assert chars_to_payload(222) == 117
-    let b = uplink_budget("t.yourdomain.com")
-    assert b == 117
-    let b2 = uplink_budget("t.example.com")
-    assert b2 > b
-    assert uplink_budget("a.very.long.tunnel.subdomain.example.com") > 0
+test "uplink budget follows the domain" {
+    assert uplink_budget("t.yourdomain.com") == 118
+    assert uplink_budget("t.example.com") == 120
+    assert uplink_budget("a.very.long.tunnel.subdomain.example.com") > MIN_PLAINTEXT
 }
 
 test "parse_host_port handles v6 brackets and rejects garbage" {
@@ -909,7 +849,7 @@ pub fn default_server_cfg() -> ServerConfig {
         max_sessions: 256,
         down_payload: 1100,
         edns_size: 1232,
-        window: 16,
+        window: 64,
         initial_window: 4,
         rto_min_ms: 300,
         rto_max_ms: 3000,

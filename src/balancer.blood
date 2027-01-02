@@ -1,22 +1,27 @@
-/// Resolver pool: health tracking and packet-to-resolver selection strategies.
+/// Resolver pool: who works, who is fast, and who gets the next packet.
 ///
 /// The whole point of Artery is that one dead resolver must not take the tunnel
 /// down. Four strategies cover the failure modes seen during blackouts:
 ///
-///   failover   send everything to the best resolver; when the watchdog sees no
-///              reply for a while, rotate to the next one (default)
-///   roundrobin rotate one packet at a time across healthy resolvers, dodging
-///              per-resolver rate limits (the cursor advances after every send)
+///   failover   send everything to the best resolver; move on when it stops
+///              answering (default)
+///   roundrobin rotate one packet at a time across working resolvers, dodging
+///              per-resolver rate limits
 ///   mirror     send every packet to the top K resolvers at once; first reply
 ///              wins and duplicates are dropped by the session layer
-///   aggregate  spread the in-flight window across healthy resolvers with a
-///              per-resolver sub-window of about window/k; the packet counts
-///              outstanding per resolver and re-sends retry on the same resolver
-///              first (the caller keeps the assignment)
+///   aggregate  spread the in-flight window across working resolvers, always
+///              picking the one with the least outstanding traffic
+///
+/// A resolver is PROVEN once an answer from our own server came back through it
+/// (it decrypted). As long as any proven resolver is usable, data only goes to
+/// proven ones; the others are tried out in the background. A list of hundreds of
+/// addresses, most of them dead, therefore costs nothing once one works. Answers
+/// that do not decrypt never count in a resolver's favour: a resolver that lies
+/// quickly is worse than one that is silent.
 ///
 /// `pick` NEVER returns an empty list while the pool is non-empty: when every
-/// resolver is in cooldown/throttled it falls back to the least-bad one, so the
-/// tunnel never stalls to zero queries.
+/// resolver is in cooldown it falls back to the least-bad one, so the tunnel
+/// never stalls to zero queries.
 ///
 /// Pure logic: the layer feeds replies/timeouts in and asks for targets.
 namespace artery.balancer
@@ -26,702 +31,590 @@ pub const MODE_ROUNDROBIN: u8 = 1
 pub const MODE_MIRROR: u8 = 2
 pub const MODE_AGGREGATE: u8 = 3
 
-/// Consecutive watchdog timeouts before a resolver is skipped.
+/// Queries lost in complete silence before a resolver is skipped.
 pub const STRIKE_LIMIT: u64 = 3
 
 /// Cooldown for a struck-out resolver, milliseconds.
 pub const COOLDOWN_MS: u64 = 10_000
 
-/// Consecutive non-NOERROR rcodes from one resolver before it is struck hard.
-pub const BAD_RCODE_LIMIT: u64 = 3
+/// Useless answers in a row (error codes, foreign content) before a resolver is
+/// struck out.
+pub const BAD_LIMIT: u64 = 3
 
-/// How long a rate-limited resolver's share is halved (N13), milliseconds.
+/// How long a resolver that said "too much" (REFUSED) is left alone.
 pub const THROTTLE_MS: u64 = 3_000
+
+/// First pause between two tries of an unproven resolver; doubles per failure.
+pub const PROBE_RETRY_MS: u64 = 5_000
+pub const PROBE_RETRY_MAX_MS: u64 = 600_000
 
 pub struct ResolverHealth {
     pub addr: str
+    /// Smoothed round trip, 0 = not measured.
     pub rtt_ms: u64
     pub sent: u64
+    /// Answers that came from our server.
     pub replies: u64
+    pub lost: u64
+    /// Recent share of lost queries, per mille.
+    pub loss_pm: u64
     pub strikes: u64
+    pub bad: u64
     pub cooldown_until_ns: u64
+    pub throttle_until_ns: u64
+    /// Time of the last answer from our server.
     pub last_reply_ns: u64
     pub outstanding: u64
-    pub throttle_until_ns: u64
-    pub bad_rcodes: u64
+    pub proven: bool
+    /// Failed tries in a row, and when the last one started.
     pub probe_streak: u64
-    pub bytes_reply: u64
+    pub probed_ns: u64
 }
 
 pub struct Balancer {
     pub resolvers: Vec<ResolverHealth>
     pub mode: u8
     pub mirror_k: u64
-    pub rr_cursor: u64
     pub window: u64
+    /// Next position for roundrobin, and for the spread of opening HELLOs.
+    pub cursor: u64
+    pub opening: u64
+    /// The resolver failover mode is on.
+    pub current: u64
+}
+
+pub fn fresh(addr: str) -> ResolverHealth {
+    ResolverHealth { addr: addr.clone(), rtt_ms: 0, sent: 0, replies: 0, lost: 0, loss_pm: 0, strikes: 0, bad: 0, cooldown_until_ns: 0, throttle_until_ns: 0, last_reply_ns: 0, outstanding: 0, proven: false, probe_streak: 0, probed_ns: 0 }
 }
 
 pub fn new(addrs: Vec<str>, mode: u8, mirror_k: u64) -> Balancer {
     let resolvers = Vec.new<ResolverHealth>()
     for a in addrs.view_of() {
-        resolvers.push(ResolverHealth { addr: a.clone(), rtt_ms: 0, sent: 0, replies: 0, strikes: 0, cooldown_until_ns: 0, last_reply_ns: 0, outstanding: 0, throttle_until_ns: 0, bad_rcodes: 0, probe_streak: 0, bytes_reply: 0 })
+        resolvers.push(fresh(a))
     }
-    Balancer { resolvers: resolvers, mode: mode, mirror_k: mirror_k, rr_cursor: 0, window: 32 }
+    Balancer { resolvers: resolvers, mode: mode, mirror_k: std.num.max(mirror_k, 1), window: 32, cursor: 0, opening: 0, current: 0 }
 }
 
-/// Sets the in-flight window used to compute per-resolver sub-windows in
-/// aggregate mode (about window / healthy_resolvers).
+/// Sets the in-flight window that aggregate mode shares out.
 pub fn with_window(move b: Balancer, window: u64) -> Balancer {
     b.window = window
     b
 }
 
-fn cooled_out(r: ResolverHealth, now_ns: u64) -> bool {
-    now_ns < r.cooldown_until_ns
+/// Starts a resolver with what an earlier scan measured.
+pub fn seed(mut b: Balancer, i: u64, rtt_ms: u64, tunnel_ok: bool) {
+    let r = b.resolvers.slice_mut(i, i + 1)
+    if rtt_ms > 0 {
+        r[0].rtt_ms = rtt_ms
+    }
+    r[0].proven = tunnel_ok
+    r[0].probe_streak = if tunnel_ok { 0 } else { 1 }
 }
 
-fn throttled(r: ResolverHealth, now_ns: u64) -> bool {
-    now_ns < r.throttle_until_ns
+// ---- choosing ----
+
+/// Neither cooling down nor asked to slow down.
+pub fn usable(r: ResolverHealth, now_ns: u64) -> bool {
+    now_ns >= r.cooldown_until_ns && now_ns >= r.throttle_until_ns
 }
 
-/// Picks resolver indices for one outgoing packet.
-pub fn pick(b: Balancer, now_ns: u64) -> Vec<u64> {
-    let out = Vec.new<u64>()
-    let n = b.resolvers.len()
-    if n == 0 {
-        return out
+/// Lower is better: the round trip (1000 ms while unknown), made worse by
+/// recent loss and by strikes.
+fn score(r: ResolverHealth) -> u64 {
+    let rtt = if r.rtt_ms == 0 { 1000 } else { r.rtt_ms }
+    rtt * (1000 + 4 * r.loss_pm) / 1000 + (r.strikes + r.bad) * 500
+}
+
+/// Indices that may carry data now: proven ones while there are any.
+fn candidates(b: Balancer, now_ns: u64) -> Vec<u64> {
+    let proven = Vec.new<u64>()
+    let others = Vec.new<u64>()
+    for i in 0..b.resolvers.len() {
+        let r = b.resolvers.view_of()[i]
+        if usable(r, now_ns) {
+            if r.proven {
+                proven.push(i)
+            } else {
+                others.push(i)
+            }
+        }
     }
-    if b.mode == MODE_MIRROR {
-        // K healthiest, cooldown/throttle-skipping; falls back to the least-bad
-        // resolver when everything is cooled so mirror K never collapses to 0.
-        let mut_k = if b.mirror_k < 1 { 1 } else { b.mirror_k }
-        let chosen = Vec.new<u64>()
-        loop {
-            if chosen.len() >= mut_k || chosen.len() >= n {
-                break ()
-            }
-            let mut_best: u64 = 0
-            let mut_best_ms: u64 = std.u64.MAX
-            for i in 0..n {
-                if chosen.contains(i) {
-                    continue ()
-                }
-                let r = b.resolvers.get(i) ?? skip_marker()
-                if cooled_out(r, now_ns) || throttled(r, now_ns) {
-                    continue ()
-                }
-                let rtt = health_ms(b, i)
-                if rtt < mut_best_ms {
-                    mut_best_ms = rtt
-                    mut_best = i
-                }
-            }
-            if mut_best_ms == std.u64.MAX {
-                break ()
-            }
-            chosen.push(mut_best)
-        }
-        for c in chosen {
-            out.push(c)
-        }
-        if out.len() == 0 {
-            out.push(least_bad(b, now_ns))
-        }
-        return out
-    }
-    if b.mode == MODE_ROUNDROBIN {
-        // Rotate across resolvers that are not in cooldown: one packet per
-        // position; the caller advances the cursor after every send.
-        loop (k: u64 = 0) {
-            if k >= n {
-                break ()
-            }
-            let idx = (b.rr_cursor + k) % n
-            let r = b.resolvers.get(idx) ?? skip_marker()
-            if !cooled_out(r, now_ns) && !throttled(r, now_ns) {
-                out.push(idx)
-                break ()
-            }
-            continue(k + 1)
-        }
-        if out.len() == 0 {
-            out.push(least_bad(b, now_ns))
-        }
-        return out
-    }
-    if b.mode == MODE_AGGREGATE {
-        // Spread the window: healthy resolvers get a sub-window of about
-        // window/k; send to the one with the least outstanding traffic (ties by
-        // health). When all are saturated we still send to the least-loaded one
-        // (never stall to zero).
-        let mut_k: u64 = 0
-        for i in 0..n {
-            let r = b.resolvers.get(i) ?? skip_marker()
-            if !cooled_out(r, now_ns) && !throttled(r, now_ns) {
-                mut_k = mut_k + 1
-            }
-        }
-        let denom = if mut_k < 1 { 1 } else { mut_k }
-        let sub = std.num.max(std.num.min(b.window / denom, b.window), 1)
-        let mut_best: u64 = 0
-        let mut_best_score: u64 = std.u64.MAX
-        let mut_found: bool = false
-        for i in 0..n {
-            let r = b.resolvers.get(i) ?? skip_marker()
-            if cooled_out(r, now_ns) || throttled(r, now_ns) {
-                continue ()
-            }
-            if r.outstanding >= sub {
-                continue ()
-            }
-            let score = r.outstanding * 10000 + health_ms(b, i)
-            if !mut_found || score < mut_best_score {
-                mut_best_score = score
-                mut_best = i
-                mut_found = true
-            }
-        }
-        if mut_found {
-            out.push(mut_best)
-            return out
-        }
-        // Everything cooled/throttled/saturated: least-bad wins.
-        out.push(least_bad(b, now_ns))
-        return out
-    }
-    // FAILOVER: healthiest non-cooled resolver; least-bad when all are cooled.
-    let mut_best: u64 = 0
-    let mut_best_ms: u64 = std.u64.MAX
-    for i in 0..n {
-        let r = b.resolvers.get(i) ?? skip_marker()
-        if cooled_out(r, now_ns) || throttled(r, now_ns) {
-            continue ()
-        }
-        let ms = health_ms(b, i)
-        if ms < mut_best_ms {
-            mut_best_ms = ms
+    if proven.len() > 0 { proven } else { others }
+}
+
+fn best_of(b: Balancer, among: [u64]) -> u64 {
+    let mut_best = among[0]
+    for i in among {
+        if score(b.resolvers.view_of()[i]) < score(b.resolvers.view_of()[mut_best]) {
             mut_best = i
-        }
-    }
-    if mut_best_ms != std.u64.MAX {
-        out.push(mut_best)
-    } else {
-        out.push(least_bad(b, now_ns))
-    }
-    out
-}
-
-/// The resolver closest to being usable again: soonest cooldown expiry, then
-/// fewest strikes, then best health. Used when every resolver is otherwise
-/// excluded so the pool never returns an empty pick.
-fn least_bad(b: Balancer, now_ns: u64) -> u64 {
-    let n = b.resolvers.len()
-    let mut_best: u64 = 0
-    let mut_best_cooldown: u64 = std.u64.MAX
-    let mut_best_strikes: u64 = std.u64.MAX
-    let mut_best_ms: u64 = std.u64.MAX
-    for i in 0..n {
-        let r = b.resolvers.get(i) ?? skip_marker()
-        let cd = if cooled_out(r, now_ns) { r.cooldown_until_ns } else { 0 }
-        if cd < mut_best_cooldown {
-            mut_best_cooldown = cd
-            mut_best_strikes = r.strikes
-            mut_best_ms = health_ms(b, i)
-            mut_best = i
-        } else if cd == mut_best_cooldown {
-            if r.strikes < mut_best_strikes || (r.strikes == mut_best_strikes && health_ms(b, i) < mut_best_ms) {
-                mut_best_strikes = r.strikes
-                mut_best_ms = health_ms(b, i)
-                mut_best = i
-            }
         }
     }
     mut_best
 }
 
-fn skip_marker() -> ResolverHealth {
-    ResolverHealth { addr: "", rtt_ms: 0, sent: 0, replies: 0, strikes: 0, cooldown_until_ns: 0, last_reply_ns: 0, outstanding: 0, throttle_until_ns: 0, bad_rcodes: 0, probe_streak: 0, bytes_reply: 0 }
-}
-
-/// Throughput bonus (A2) in score-milliseconds for a resolver that has moved
-/// `bytes` of reply payload: bucket = floor(log2(bytes + 1)), 10 ms off the
-/// score per bucket, capped at 300 ms. The cap keeps the bonus a TIE-BREAKER:
-/// a byte leader only wins when RTTs are close (within the bonus), never ahead
-/// of a genuinely faster resolver. Deterministic and integer-only.
-fn bytes_bonus_ms(bytes: u64) -> u64 {
-    let mut_bucket: u64 = 0
-    let mut_v = bytes
-    loop {
-        if mut_v < 2 {
-            break ()
+/// Picks resolver indices for one outgoing packet.
+pub fn pick(mut b: Balancer, now_ns: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if b.resolvers.len() == 0 {
+        return out
+    }
+    let among = candidates(b, now_ns)
+    if among.len() == 0 {
+        out.push(least_bad(b, now_ns))
+        return out
+    }
+    if b.mode == MODE_MIRROR {
+        let left = among
+        while out.len() < b.mirror_k && left.len() > 0 {
+            let best = best_of(b, left.view_of())
+            out.push(best)
+            left.retain(|i| i != best)
         }
-        mut_v = mut_v / 2
-        mut_bucket = mut_bucket + 1
-    }
-    let bonus = mut_bucket * 10
-    if bonus > 300 {
-        300
+    } else if b.mode == MODE_ROUNDROBIN {
+        // The first candidate at or after the cursor.
+        let mut_next = among[0]
+        for i in among.view_of() {
+            if i >= b.cursor {
+                mut_next = i
+                break ()
+            }
+        }
+        b.cursor = (mut_next + 1) % b.resolvers.len()
+        out.push(mut_next)
+    } else if b.mode == MODE_AGGREGATE {
+        // Fill every resolver's share of the window evenly; among equals the
+        // better one first. When all shares are full the emptiest one takes it.
+        let mut_best = among[0]
+        for i in among.view_of() {
+            let r = b.resolvers.view_of()[i]
+            let c = b.resolvers.view_of()[mut_best]
+            if r.outstanding < c.outstanding || (r.outstanding == c.outstanding && score(r) < score(c)) {
+                mut_best = i
+            }
+        }
+        out.push(mut_best)
     } else {
-        bonus
+        // Failover: stay unless another one is clearly better. Changing on
+        // every small difference would only reorder packets.
+        let best = best_of(b, among.view_of())
+        let stay = among.contains(b.current) && score(b.resolvers.view_of()[b.current]) <= score(b.resolvers.view_of()[best]) * 5 / 4 + 20
+        if !stay {
+            b.current = best
+        }
+        out.push(b.current)
     }
+    out
 }
 
-/// Selection score: measured RTT, or 1000ms for resolvers with no samples, plus
-/// strike penalties and end-to-end probe demotion penalties, minus the small
-/// throughput bonus for reply bytes actually moved (see `bytes_bonus_ms` — at
-/// most 300 ms, so it only breaks near-ties). Lower is better.
-fn health_ms(b: Balancer, i: u64) -> u64 {
-    let r = b.resolvers.get(i) ?? skip_marker()
-    let base = if r.rtt_ms == 0 { 1000 } else { r.rtt_ms }
-    let probe_pen = if r.probe_streak > 5 { 4000 } else { r.probe_streak * 800 }
-    let score = base + r.strikes * 500 + probe_pen
-    let bonus = bytes_bonus_ms(r.bytes_reply)
-    if score > bonus {
-        score - bonus
-    } else {
-        0
-    }
-}
-
-/// Records that a packet was actually handed to resolver `i` (attribution for
-/// watchdog strikes and for aggregate-mode sub-windows).
-pub fn on_send(mut b: Balancer, i: u64) {
-    let n = b.resolvers.len()
-    if i >= n {
-        return ()
-    }
-    let got = b.resolvers.get(i) ?? skip_marker()
-    let mut_r = got
-    mut_r.sent = mut_r.sent + 1
-    mut_r.outstanding = mut_r.outstanding + 1
-    b.resolvers.set(i, mut_r) catch { std.NotFound {} => () }
-}
-
-/// Records a reply from resolver `i`, healing strikes, learning RTT and clearing
-/// throttles. `rtt_hint_ms` is the measured query->reply time (0 = unknown).
-pub fn on_reply(mut b: Balancer, i: u64, rtt_hint_ms: u64, now_ns: u64) {
-    let n = b.resolvers.len()
-    if i >= n {
-        return ()
-    }
-    let got = b.resolvers.get(i) ?? skip_marker()
-    let mut_r = got
-    mut_r.replies = mut_r.replies + 1
-    mut_r.strikes = 0
-    mut_r.cooldown_until_ns = 0
-    mut_r.throttle_until_ns = 0
-    mut_r.bad_rcodes = 0
-    mut_r.last_reply_ns = now_ns
-    if mut_r.outstanding > 0 {
-        mut_r.outstanding = mut_r.outstanding - 1
-    }
-    if rtt_hint_ms > 0 {
-        mut_r.rtt_ms = if mut_r.rtt_ms == 0 { rtt_hint_ms } else { (3 * mut_r.rtt_ms + rtt_hint_ms) / 4 }
-    }
-    b.resolvers.set(i, mut_r) catch { std.NotFound {} => () }
-}
-
-/// Records `bytes` of reply payload received from resolver `i` (A2 throughput
-/// accounting). Purely cumulative: the health score reads it through
-/// `bytes_bonus_ms`, so resolvers that demonstrably move more data rank better
-/// when RTTs are close.
-pub fn on_reply_bytes(mut b: Balancer, i: u64, bytes: u64) {
-    let n = b.resolvers.len()
-    if i >= n {
-        return ()
-    }
-    let got = b.resolvers.get(i) ?? skip_marker()
-    let mut_r = got
-    mut_r.bytes_reply = mut_r.bytes_reply + bytes
-    b.resolvers.set(i, mut_r) catch { std.NotFound {} => () }
-}
-
-/// Best healthy resolver by selection score (RTT-led) for routing
-/// retransmissions (A6): skips cooldown/throttle exactly like `pick`, and falls
-/// back to the least-bad resolver so a non-empty pool always yields a valid
-/// index. Mode-independent — retransmits go to the fastest path regardless of
-/// the spread strategy used for first tries. Empty pool returns 0.
-pub fn pick_fastest(b: Balancer, now_ns: u64) -> u64 {
-    let n = b.resolvers.len()
-    if n == 0 {
-        return 0
-    }
+/// The resolver closest to being usable again. Used when every resolver is
+/// otherwise excluded so the pool never returns an empty pick.
+fn least_bad(b: Balancer, now_ns: u64) -> u64 {
     let mut_best: u64 = 0
-    let mut_best_ms: u64 = std.u64.MAX
-    for i in 0..n {
-        let r = b.resolvers.get(i) ?? skip_marker()
-        if cooled_out(r, now_ns) || throttled(r, now_ns) {
-            continue ()
-        }
-        let ms = health_ms(b, i)
-        if ms < mut_best_ms {
-            mut_best_ms = ms
+    for i in 1..b.resolvers.len() {
+        let r = b.resolvers.view_of()[i]
+        let c = b.resolvers.view_of()[mut_best]
+        let back_r = std.num.max(r.cooldown_until_ns, r.throttle_until_ns)
+        let back_c = std.num.max(c.cooldown_until_ns, c.throttle_until_ns)
+        if back_r < back_c || (back_r == back_c && score(r) < score(c)) {
             mut_best = i
         }
     }
-    if mut_best_ms != std.u64.MAX {
-        mut_best
-    } else {
-        least_bad(b, now_ns)
-    }
+    let _ = now_ns
+    mut_best
 }
 
-/// Records a watchdog timeout for resolver `i`. The caller must only strike
-/// resolvers it actually sent to since the last valid reply (outstanding > 0),
-/// so a silent mirror partner is not punished for the others' silence.
-/// Returns the next target index (or the same one when the pool has a single member).
-pub fn on_timeout(mut b: Balancer, i: u64, now_ns: u64) {
-    let n = b.resolvers.len()
-    if i >= n {
-        return ()
-    }
-    let got = b.resolvers.get(i) ?? skip_marker()
-    let mut_r = got
-    if mut_r.outstanding > 0 {
-        mut_r.outstanding = mut_r.outstanding - 1
-    }
-    mut_r.strikes = mut_r.strikes + 1
-    if mut_r.strikes >= STRIKE_LIMIT {
-        mut_r.cooldown_until_ns = now_ns + COOLDOWN_MS * 1_000_000
-        mut_r.strikes = 0
-    }
-    b.resolvers.set(i, mut_r) catch { std.NotFound {} => () }
-}
-
-/// Non-NOERROR rcode from resolver `i` (P1-9): count the streak; the caller
-/// decides when to strike hard.
-pub fn note_bad_rcode(mut b: Balancer, i: u64) {
-    let n = b.resolvers.len()
-    if i >= n {
-        return ()
-    }
-    let got = b.resolvers.get(i) ?? skip_marker()
-    let mut_r = got
-    mut_r.bad_rcodes = mut_r.bad_rcodes + 1
-    b.resolvers.set(i, mut_r) catch { std.NotFound {} => () }
-}
-
-/// Strike a resolver hard (>= 3 consecutive bad rcodes / TC truncation): goes
-/// straight to cooldown, with the strike counter reset like a normal cooldown.
-pub fn strike_hard(mut b: Balancer, i: u64, now_ns: u64) {
-    let n = b.resolvers.len()
-    if i >= n {
-        return ()
-    }
-    let got = b.resolvers.get(i) ?? skip_marker()
-    let mut_r = got
-    mut_r.cooldown_until_ns = now_ns + COOLDOWN_MS * 1_000_000
-    mut_r.strikes = 0
-    mut_r.bad_rcodes = 0
-    if mut_r.outstanding > 0 {
-        mut_r.outstanding = mut_r.outstanding - 1
-    }
-    b.resolvers.set(i, mut_r) catch { std.NotFound {} => () }
-}
-
-/// Resolver answered with the TC bit set (it truncates replies): one strike.
-pub fn on_truncated(mut b: Balancer, i: u64, now_ns: u64) {
-    on_timeout(mut b, i, now_ns)
-}
-
-/// Resolver sent a rate-limit signal (REFUSED or similar): briefly halve its
-/// allowed in-flight share by excluding it from picks for THROTTLE_MS.
-pub fn on_rate_limited(mut b: Balancer, i: u64, now_ns: u64) {
-    let n = b.resolvers.len()
-    if i >= n {
-        return ()
-    }
-    let got = b.resolvers.get(i) ?? skip_marker()
-    let mut_r = got
-    mut_r.throttle_until_ns = now_ns + THROTTLE_MS * 1_000_000
-    if mut_r.outstanding > 0 {
-        mut_r.outstanding = mut_r.outstanding - 1
-    }
-    b.resolvers.set(i, mut_r) catch { std.NotFound {} => () }
-}
-
-/// Background e2e probe succeeded: clear the demotion streak.
-pub fn on_probe_ok(mut b: Balancer, i: u64) {
-    let n = b.resolvers.len()
-    if i >= n {
-        return ()
-    }
-    let got = b.resolvers.get(i) ?? skip_marker()
-    let mut_r = got
-    mut_r.probe_streak = 0
-    b.resolvers.set(i, mut_r) catch { std.NotFound {} => () }
-}
-
-/// Background e2e probe failed while plain DNS works (whitelist/redirect
-/// signature): demote the resolver's selection score.
-pub fn on_probe_fail(mut b: Balancer, i: u64) {
-    let n = b.resolvers.len()
-    if i >= n {
-        return ()
-    }
-    let got = b.resolvers.get(i) ?? skip_marker()
-    let mut_r = got
-    if mut_r.probe_streak < 8 {
-        mut_r.probe_streak = mut_r.probe_streak + 1
-    }
-    b.resolvers.set(i, mut_r) catch { std.NotFound {} => () }
-}
-
-/// How many packets are currently attributed to resolver `i` (sent, no reply
-/// yet). The watchdog only strikes resolvers with outstanding > 0.
-pub fn outstanding_of(b: Balancer, i: u64) -> u64 {
-    let n = b.resolvers.len()
-    if i >= n {
+/// The fastest working resolver, for packets that are already late. Independent
+/// of the mode. An empty pool returns 0.
+pub fn pick_fastest(b: Balancer, now_ns: u64) -> u64 {
+    if b.resolvers.len() == 0 {
         return 0
     }
-    let r = b.resolvers.get(i) ?? skip_marker()
-    r.outstanding
+    let among = candidates(b, now_ns)
+    if among.len() == 0 { least_bad(b, now_ns) } else { best_of(b, among.view_of()) }
 }
 
-/// Advances the round-robin cursor after a send (called once per packet).
-pub fn advance_rr(mut b: Balancer) {
-    b.rr_cursor = (b.rr_cursor + 1) % std.num.max(b.resolvers.len(), 1)
+/// Resolvers for one opening HELLO: the best known one plus the next ones in
+/// line, up to `k`. Nobody has answered yet when this matters, so asking several
+/// at once finds a working one quickly; every attempt moves on through the list.
+pub fn pick_opening(mut b: Balancer, k: u64, now_ns: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let n = b.resolvers.len()
+    if n == 0 {
+        return out
+    }
+    out.push(pick_fastest(b, now_ns))
+    let from = b.opening
+    for step in 0..n {
+        if out.len() >= k {
+            break ()
+        }
+        let i = (from + step) % n
+        if usable(b.resolvers.view_of()[i], now_ns) && !out.contains(i) {
+            out.push(i)
+            b.opening = (i + 1) % n
+        }
+    }
+    out
 }
 
-/// One-line health summary for the stats log / HUD.
-pub fn summary(b: Balancer, now_ns: u64) -> str {
-    let s = ""
-    let mut_s = s
+/// The resolver to try next, if one is due: an unproven one whose pause is over,
+/// or (with `recheck_ms` > 0) a proven one that has not been used for that long.
+pub fn next_probe(b: Balancer, now_ns: u64, recheck_ms: u64) -> Option<u64> {
+    let mut_best: Option<u64> = Option.None
     for i in 0..b.resolvers.len() {
-        let r = b.resolvers.get(i) ?? skip_marker()
-        let state = if cooled_out(r, now_ns) {
-            "down"
-        } else if throttled(r, now_ns) {
-            "throttle"
-        } else if r.outstanding > 0 {
-            "busy"
-        } else {
-            "ok"
+        let r = b.resolvers.view_of()[i]
+        if !usable(r, now_ns) {
+            continue ()
         }
-        let rtt = if r.rtt_ms == 0 { "-" } else { std.text.show<u64>(r.rtt_ms) }
-        if i > 0 {
-            mut_s.push(" ")
+        if r.proven && r.probe_streak == 0 && (recheck_ms == 0 || now_ns < r.last_reply_ns + recheck_ms * 1_000_000) {
+            continue ()
         }
-        mut_s.push("${r.addr}:${state}/${rtt}ms")
+        let wait_ms = std.num.min(PROBE_RETRY_MS << std.num.min(r.probe_streak, 10).to_u32(), PROBE_RETRY_MAX_MS)
+        if r.probed_ns != 0 && now_ns < r.probed_ns + wait_ms * 1_000_000 {
+            continue ()
+        }
+        let sooner = match mut_best {
+            .Some(c) => r.probed_ns < b.resolvers.view_of()[c].probed_ns,
+            .None => true,
+        }
+        if sooner {
+            mut_best = Option.Some(i)
+        }
+    }
+    mut_best
+}
+
+// ---- learning ----
+
+/// A query was handed to resolver `i`.
+pub fn on_send(mut b: Balancer, i: u64) {
+    let r = b.resolvers.slice_mut(i, i + 1)
+    r[0].sent = r[0].sent + 1
+    r[0].outstanding = r[0].outstanding + 1
+}
+
+/// The query is settled, whatever became of it.
+fn settle(mut r: ResolverHealth) {
+    if r.outstanding > 0 {
+        r.outstanding = r.outstanding - 1
+    }
+}
+
+/// An answer from our own server came back through resolver `i`. `rtt_ms` is
+/// the measured round trip, 0 when it says nothing about the path (the server
+/// held the query).
+pub fn on_reply(mut b: Balancer, i: u64, rtt_ms: u64, now_ns: u64) {
+    let r = b.resolvers.slice_mut(i, i + 1)
+    settle(mut r[0])
+    r[0].replies = r[0].replies + 1
+    r[0].loss_pm = r[0].loss_pm * 15 / 16
+    r[0].strikes = 0
+    r[0].bad = 0
+    r[0].cooldown_until_ns = 0
+    r[0].throttle_until_ns = 0
+    r[0].last_reply_ns = now_ns
+    r[0].proven = true
+    r[0].probe_streak = 0
+    if rtt_ms > 0 {
+        r[0].rtt_ms = if r[0].rtt_ms == 0 { rtt_ms } else { (3 * r[0].rtt_ms + rtt_ms) / 4 }
+    }
+}
+
+/// A query to resolver `i`, sent at `sent_ns`, was never answered. It is a
+/// strike only if nothing else came back since: on a lossy path single losses
+/// are normal and not a reason to leave. Returns true when this struck the
+/// resolver out.
+pub fn on_lost(mut b: Balancer, i: u64, sent_ns: u64, now_ns: u64) -> bool {
+    let r = b.resolvers.slice_mut(i, i + 1)
+    settle(mut r[0])
+    r[0].lost = r[0].lost + 1
+    r[0].loss_pm = r[0].loss_pm * 15 / 16 + 62
+    if r[0].last_reply_ns >= sent_ns || now_ns < r[0].cooldown_until_ns {
+        return false
+    }
+    r[0].strikes = r[0].strikes + 1
+    if r[0].strikes < STRIKE_LIMIT {
+        return false
+    }
+    strike_out(mut r[0], now_ns)
+    true
+}
+
+/// Resolver `i` answered, but not with anything from our server (an error code,
+/// or content that does not decrypt). Returns true when this struck it out.
+pub fn on_bad(mut b: Balancer, i: u64, now_ns: u64) -> bool {
+    let r = b.resolvers.slice_mut(i, i + 1)
+    settle(mut r[0])
+    r[0].bad = r[0].bad + 1
+    if r[0].bad < BAD_LIMIT || now_ns < r[0].cooldown_until_ns {
+        return false
+    }
+    strike_out(mut r[0], now_ns)
+    true
+}
+
+/// Out of the rotation, and it has to prove itself again.
+fn strike_out(mut r: ResolverHealth, now_ns: u64) {
+    r.cooldown_until_ns = now_ns + COOLDOWN_MS * 1_000_000
+    r.strikes = 0
+    r.bad = 0
+    r.proven = false
+    r.probe_streak = r.probe_streak + 1
+    r.probed_ns = now_ns
+}
+
+/// Resolver sent a rate-limit signal (REFUSED): leave it alone for a moment.
+pub fn on_rate_limited(mut b: Balancer, i: u64, now_ns: u64) {
+    let r = b.resolvers.slice_mut(i, i + 1)
+    settle(mut r[0])
+    r[0].throttle_until_ns = now_ns + THROTTLE_MS * 1_000_000
+}
+
+/// A try of an unproven resolver starts.
+pub fn on_probe_sent(mut b: Balancer, i: u64, now_ns: u64) {
+    let r = b.resolvers.slice_mut(i, i + 1)
+    r[0].probed_ns = now_ns
+}
+
+/// ... and was not answered by our server. (Success is an `on_reply`.) A proven
+/// resolver loses its standing only after several in a row: packets get lost.
+pub fn on_probe_fail(mut b: Balancer, i: u64) {
+    let r = b.resolvers.slice_mut(i, i + 1)
+    r[0].probe_streak = std.num.min(r[0].probe_streak + 1, 16)
+    if r[0].probe_streak >= STRIKE_LIMIT {
+        r[0].proven = false
+    }
+}
+
+/// One-line health summary for the stats log / HUD: working resolvers first,
+/// at most eight, then how many more there are.
+pub fn summary(b: Balancer, now_ns: u64) -> str {
+    let mut_s = ""
+    let mut_shown: u64 = 0
+    for want in [true, false] {
+        for r in b.resolvers.view_of() {
+            if r.proven == want && mut_shown < 8 {
+                let state = if now_ns < r.cooldown_until_ns {
+                    "down"
+                } else if now_ns < r.throttle_until_ns {
+                    "throttle"
+                } else if r.proven {
+                    "ok"
+                } else {
+                    "untested"
+                }
+                let rtt = if r.rtt_ms == 0 { "-" } else { std.text.show<u64>(r.rtt_ms) }
+                mut_s.push(if mut_shown > 0 { " " } else { "" })
+                mut_s.push("${r.addr}:${state}/${rtt}ms")
+                mut_shown = mut_shown + 1
+            }
+        }
+    }
+    if b.resolvers.len() > mut_shown {
+        mut_s.push(" (+${b.resolvers.len() - mut_shown} more)")
     }
     mut_s
 }
 
-test "failover picks healthiest and penalizes strikes" {
-    let addrs = ["8.8.8.8", "1.1.1.1"]
-    let b = new(addrs.to_vec(), MODE_FAILOVER, 1)
-    let picks = pick(b, 0)
-    assert picks.len() == 1
-    assert picks[0] == 0
-    // Strikes push the first resolver behind the second.
-    on_timeout(mut b, 0, 0)
-    on_timeout(mut b, 0, 0)
-    on_timeout(mut b, 0, 0)
-    let picks2 = pick(b, 0)
-    assert picks2[0] == 1
-    // Cooldown expires and the first resolver returns.
-    let picks3 = pick(b, 11_000_000_000)
-    assert picks3[0] == 0
+// ---- tests ----
+
+priv fn pool(n: u64, mode: u8) -> Balancer {
+    let addrs = Vec.new<str>()
+    for i in 0..n {
+        addrs.push("192.0.2.${i}")
+    }
+    new(addrs, mode, 2)
 }
 
-test "replies heal and learn rtt" {
-    let addrs = ["8.8.8.8", "1.1.1.1"]
-    let b = new(addrs.to_vec(), MODE_FAILOVER, 1)
-    on_reply(mut b, 1, 40, 0)
-    let picks = pick(b, 0)
-    assert picks[0] == 1
+test "data goes to proven resolvers only, as long as one works" {
+    let b = pool(4, MODE_ROUNDROBIN)
+    // Nothing known yet: everybody is tried in turn.
+    assert pick(mut b, 0) == [0u64].to_vec()
+    assert pick(mut b, 0) == [1u64].to_vec()
+    on_reply(mut b, 2, 50, 0)
+    on_reply(mut b, 3, 90, 0)
+    for want in [2u64, 3, 2, 3] {
+        assert pick(mut b, 1) == [want].to_vec()
+    }
 }
 
-test "roundrobin rotates across healthy resolvers" {
-    let addrs = ["8.8.8.8", "1.1.1.1", "9.9.9.9"]
-    let b = new(addrs.to_vec(), MODE_ROUNDROBIN, 1)
-    let p1 = pick(b, 0)
-    assert p1[0] == 0
-    advance_rr(mut b)
-    let p2 = pick(b, 0)
-    assert p2[0] == 1
-    advance_rr(mut b)
-    let p3 = pick(b, 0)
-    assert p3[0] == 2
+test "failover takes the best and does not flap" {
+    let b = pool(3, MODE_FAILOVER)
+    on_reply(mut b, 0, 100, 0)
+    on_reply(mut b, 1, 90, 0)
+    assert pick(mut b, 1)[0] == 0 // 100 vs 90 is not worth a change
+    on_reply(mut b, 2, 30, 0)
+    assert pick(mut b, 1)[0] == 2
+    // Loss counts against a fast resolver.
+    for _ in 0..60 {
+        let _ = on_lost(mut b, 2, 0, 1)
+    }
+    assert b.resolvers[2].proven // answers kept coming: no strike ...
+    assert pick(mut b, 1)[0] != 2 // ... but the others do better
 }
 
-test "roundrobin skips cooled resolvers and never returns empty" {
-    let addrs = ["8.8.8.8", "1.1.1.1"]
-    let mut_b = new(addrs.to_vec(), MODE_ROUNDROBIN, 1)
-    // Cool both out: pick must still return the least-bad, not empty.
-    strike_hard(mut mut_b, 0, 0)
-    strike_hard(mut mut_b, 1, 0)
-    let p = pick(mut_b, 0)
-    assert p.len() == 1
+test "silence strikes a resolver out, single losses do not" {
+    let b = pool(2, MODE_FAILOVER)
+    on_reply(mut b, 0, 20, 1_000)
+    on_reply(mut b, 1, 900, 1_000)
+    // Queries sent before the last answer: ordinary loss.
+    for _ in 0..50 {
+        assert !on_lost(mut b, 0, 900, 2_000)
+    }
+    on_reply(mut b, 0, 20, 2_500)
+    // Queries sent after it: silence.
+    assert !on_lost(mut b, 0, 3_000, 4_000)
+    assert !on_lost(mut b, 0, 3_001, 4_001)
+    assert on_lost(mut b, 0, 3_002, 4_002)
+    assert pick(mut b, 5_000)[0] == 1
+    assert !on_lost(mut b, 0, 3_003, 5_000) // reported once
+    // After the cooldown it has to prove itself before it gets data again.
+    let later = 20_000_000_000
+    assert pick(mut b, later)[0] == 1
+    assert next_probe(b, later, 0) == Option.Some(0)
+    on_reply(mut b, 0, 20, later)
+    assert pick(mut b, later)[0] == 0
 }
 
-test "mirror sends to k resolvers" {
-    let addrs = ["8.8.8.8", "1.1.1.1", "9.9.9.9"]
-    let b = new(addrs.to_vec(), MODE_MIRROR, 2)
-    let picks = pick(b, 0)
-    assert picks.len() == 2
+test "answers that are not ours count against a resolver" {
+    // A resolver that answers everything itself (block page, rewritten TXT)
+    // used to look perfectly healthy and kept the tunnel in failover mode
+    // pinned to it.
+    let b = pool(2, MODE_FAILOVER)
+    on_reply(mut b, 0, 5, 0)
+    on_reply(mut b, 1, 90, 0)
+    assert pick(mut b, 1)[0] == 0
+    assert !on_bad(mut b, 0, 1)
+    assert !on_bad(mut b, 0, 1)
+    assert on_bad(mut b, 0, 1)
+    assert pick(mut b, 1)[0] == 1
+    // A good answer in between starts the count again.
+    let c = pool(1, MODE_FAILOVER)
+    for _ in 0..5 {
+        assert !on_bad(mut c, 0, 1)
+        assert !on_bad(mut c, 0, 1)
+        on_reply(mut c, 0, 5, 1)
+    }
 }
 
-test "mirror falls back to least-bad when all cooled" {
-    let addrs = ["8.8.8.8", "1.1.1.1"]
-    let mut_b = new(addrs.to_vec(), MODE_MIRROR, 2)
-    strike_hard(mut mut_b, 0, 0)
-    strike_hard(mut mut_b, 1, 0)
-    let picks = pick(mut_b, 0)
-    assert picks.len() == 1
+test "a pool that is completely down still gets a target" {
+    for mode in [MODE_FAILOVER, MODE_ROUNDROBIN, MODE_MIRROR, MODE_AGGREGATE] {
+        let b = pool(2, mode)
+        for t in 0..3 {
+            let _ = on_lost(mut b, 1, 1, 5)
+        }
+        for t in 0..3 {
+            let _ = on_lost(mut b, 0, 1, 9)
+        }
+        assert pick(mut b, 10) == [1u64].to_vec() // the first to come back
+        assert pick_fastest(b, 10) == 1
+    }
+    let empty = pool(0, MODE_FAILOVER)
+    assert pick(mut empty, 0).len() == 0
+    assert pick_opening(mut empty, 4, 0).len() == 0
+    assert pick_fastest(empty, 0) == 0
 }
 
-test "aggregate spreads by outstanding within a sub-window" {
-    let addrs = ["a", "b", "c", "d"]
-    let mut_b = with_window(new(addrs.to_vec(), MODE_AGGREGATE, 1), 8)
-    // window 8 / 4 healthy = sub-window 2 per resolver.
-    on_send(mut mut_b, 0)
-    on_send(mut mut_b, 0)
-    let p1 = pick(mut_b, 0)
-    assert p1[0] == 1 // resolver 0 saturated at its sub-window
-    on_send(mut mut_b, 1)
-    on_send(mut mut_b, 1)
-    let p2 = pick(mut_b, 0)
-    assert p2[0] == 2
-    // Replies free the sub-window again: resolver 2 becomes eligible and wins
-    // (least outstanding, then health).
-    on_reply(mut mut_b, 2, 20, 0)
-    on_reply(mut mut_b, 2, 20, 0)
-    let p3 = pick(mut_b, 0)
-    assert p3[0] == 2
+test "mirror picks the k best, aggregate the emptiest" {
+    let m = pool(3, MODE_MIRROR)
+    for i in 0..3 {
+        on_reply(mut m, i, 100 - i * 20, 0)
+    }
+    assert pick(mut m, 1) == [2u64, 1].to_vec()
+    let a = pool(3, MODE_AGGREGATE)
+    for i in 0..3 {
+        on_reply(mut a, i, 50, 0)
+    }
+    let mut_hits = [0u64, 0, 0]
+    for _ in 0..30 {
+        let t = pick(mut a, 1)[0]
+        on_send(mut a, t)
+        mut_hits[t] = mut_hits[t] + 1
+    }
+    assert mut_hits == [10u64, 10, 10]
+    // The one that answers gets more.
+    for _ in 0..5 {
+        on_reply(mut a, 1, 50, 2)
+    }
+    for _ in 0..5 {
+        let t = pick(mut a, 3)[0]
+        assert t == 1
+        on_send(mut a, t)
+    }
 }
 
-test "watchdog only strikes resolvers actually sent to" {
-    let addrs = ["8.8.8.8", "1.1.1.1"]
-    let b = new(addrs.to_vec(), MODE_FAILOVER, 1)
-    // Only resolver 0 has outstanding packets.
-    on_send(mut b, 0)
-    // The caller checks outstanding before striking; resolver 1 must be untouched.
-    assert outstanding_of(b, 0) == 1
-    assert outstanding_of(b, 1) == 0
-    on_timeout(mut b, 0, 0)
-    assert outstanding_of(b, 0) == 0
-    let r1 = b.resolvers.get(1) ?? skip_marker()
-    assert r1.strikes == 0
+test "opening HELLOs walk through a long list, several at a time" {
+    let b = pool(20, MODE_FAILOVER)
+    let seen = Vec.filled<bool>(20, false)
+    for _ in 0..7 {
+        let t = pick_opening(mut b, 4, 1)
+        assert t.len() == 4
+        for i in t.view_of() {
+            seen.set(i, true) catch { std.NotFound {} => () }
+        }
+    }
+    assert seen.count(|s| s) == 20
+    // Once one is proven it is always among them.
+    on_reply(mut b, 13, 80, 1)
+    assert pick_opening(mut b, 3, 2)[0] == 13
+    let one = pool(1, MODE_FAILOVER)
+    assert pick_opening(mut one, 4, 1) == [0u64].to_vec()
 }
 
-test "rate limit signal throttles briefly then recovers" {
-    let addrs = ["8.8.8.8", "1.1.1.1"]
-    let mut_b = new(addrs.to_vec(), MODE_FAILOVER, 1)
-    on_send(mut mut_b, 0)
-    on_rate_limited(mut mut_b, 0, 0)
-    let p1 = pick(mut_b, 0)
-    assert p1[0] == 1 // throttled out of the pick
-    let p2 = pick(mut_b, 4_000_000_000)
-    assert p2[0] == 0 // throttle expired
+test "unproven resolvers are tried again, ever more rarely" {
+    let sec: u64 = 1_000_000_000
+    let b = pool(3, MODE_FAILOVER)
+    on_reply(mut b, 1, 10, sec)
+    assert next_probe(b, sec, 0) == Option.Some(0)
+    on_probe_sent(mut b, 0, sec)
+    assert next_probe(b, sec, 0) == Option.Some(2)
+    on_probe_sent(mut b, 2, sec)
+    assert next_probe(b, sec, 0) is .None
+    on_probe_fail(mut b, 0)
+    on_probe_fail(mut b, 2)
+    assert next_probe(b, 10 * sec, 0) is .None
+    assert next_probe(b, 11 * sec, 0) is .Some
+    for _ in 0..30 {
+        on_probe_fail(mut b, 0)
+        on_probe_fail(mut b, 2)
+    }
+    assert next_probe(b, 600 * sec, 0) is .None
+    assert next_probe(b, 601 * sec, 0) is .Some
 }
 
-test "bad rcodes accumulate then strike hard" {
-    let addrs = ["8.8.8.8", "1.1.1.1"]
-    let mut_b = new(addrs.to_vec(), MODE_FAILOVER, 1)
-    note_bad_rcode(mut mut_b, 0)
-    note_bad_rcode(mut mut_b, 0)
-    let p1 = pick(mut_b, 0)
-    assert p1[0] == 0 // below the limit: still preferred
-    strike_hard(mut mut_b, 0, 0)
-    let p2 = pick(mut_b, 0)
-    assert p2[0] == 1
-    let p3 = pick(mut_b, 11_000_000_000)
-    assert p3[0] == 0 // cooldown expired
+test "idle resolvers are checked now and then" {
+    let sec: u64 = 1_000_000_000
+    let b = pool(1, MODE_FAILOVER)
+    on_reply(mut b, 0, 10, sec)
+    assert next_probe(b, 100 * sec, 0) is .None
+    assert next_probe(b, 60 * sec, 60_000) is .None
+    assert next_probe(b, 61 * sec, 60_000) is .Some
+    // One lost probe proves nothing, but asks for another one soon.
+    on_probe_sent(mut b, 0, 61 * sec)
+    on_probe_fail(mut b, 0)
+    assert b.resolvers[0].proven
+    assert next_probe(b, 70 * sec, 60_000) is .None
+    assert next_probe(b, 71 * sec, 60_000) is .Some
+    on_probe_fail(mut b, 0)
+    on_probe_fail(mut b, 0)
+    assert !b.resolvers[0].proven
 }
 
-test "probe failures demote but do not exclude" {
-    let addrs = ["8.8.8.8", "1.1.1.1"]
-    let mut_b = new(addrs.to_vec(), MODE_FAILOVER, 1)
-    on_probe_fail(mut mut_b, 0)
-    on_reply(mut mut_b, 0, 10, 0)
-    on_probe_fail(mut mut_b, 0)
-    on_probe_fail(mut mut_b, 0)
-    // Streak penalty (3 * 800) pushes resolver 0 behind the unprobed 1000ms one.
-    let p = pick(mut_b, 0)
-    assert p[0] == 1
-    on_probe_ok(mut mut_b, 0)
-    let p2 = pick(mut_b, 0)
-    assert p2[0] == 0
+test "a rate-limit signal is respected briefly" {
+    let b = pool(2, MODE_FAILOVER)
+    on_reply(mut b, 0, 10, 0)
+    on_reply(mut b, 1, 500, 0)
+    on_rate_limited(mut b, 0, 1)
+    assert pick(mut b, 2)[0] == 1
+    assert pick(mut b, 4_000_000_000)[0] == 0
 }
 
-test "summary renders one entry per resolver" {
-    let addrs = ["8.8.8.8"]
-    let b = new(addrs.to_vec(), MODE_FAILOVER, 1)
+test "a saved scan seeds the pool; the summary stays short" {
+    let b = pool(12, MODE_FAILOVER)
+    seed(mut b, 7, 42, true)
+    seed(mut b, 3, 0, false)
+    assert pick(mut b, 0)[0] == 7
     let s = summary(b, 0)
-    assert s.contains("8.8.8.8")
-}
-
-test "byte leader wins an rtt tie" {
-    let addrs = ["8.8.8.8", "1.1.1.1"]
-    let mut_b = new(addrs.to_vec(), MODE_FAILOVER, 1)
-    // No RTT samples: both score 1000. Resolver 0 has actually moved bytes,
-    // resolver 1 has not — the throughput bonus breaks the tie.
-    on_reply_bytes(mut mut_b, 0, 1024)
-    let p = pick(mut_b, 0)
-    assert p[0] == 0
-    assert pick_fastest(mut_b, 0) == 0
-    // Bonus is capped at 300 ms: it can never beat a genuinely faster resolver.
-    let mut_b2 = new(addrs.to_vec(), MODE_FAILOVER, 1)
-    on_reply_bytes(mut mut_b2, 0, 4_000_000_000) // bucket 31 -> capped 300 ms
-    on_reply(mut mut_b2, 1, 100, 0) // rtt 100 beats 1000 - 300
-    let p2 = pick(mut_b2, 0)
-    assert p2[0] == 1
-    // A near-tie flips: 1000-300=700 < 990 (rtt 990, no bytes).
-    let mut_b3 = new(addrs.to_vec(), MODE_FAILOVER, 1)
-    on_reply_bytes(mut mut_b3, 0, 4_000_000_000)
-    on_reply(mut mut_b3, 1, 990, 0)
-    let p3 = pick(mut_b3, 0)
-    assert p3[0] == 0
-}
-
-test "fresh pool keeps pre-bytes ordering" {
-    let addrs = ["8.8.8.8", "1.1.1.1", "9.9.9.9"]
-    let mut_b = new(addrs.to_vec(), MODE_FAILOVER, 1)
-    // Zero bytes everywhere: score is exactly the pre-A2 formula.
-    let p1 = pick(mut_b, 0)
-    assert p1[0] == 0
-    on_reply(mut mut_b, 1, 40, 0)
-    let p2 = pick(mut_b, 0)
-    assert p2[0] == 1
-    // Three timeouts cool resolver 1 out; with rtt on 2 the pick moves there
-    // (same behavior as before the bytes bonus existed).
-    on_timeout(mut mut_b, 1, 0)
-    on_timeout(mut mut_b, 1, 0)
-    on_timeout(mut mut_b, 1, 0)
-    on_reply(mut mut_b, 2, 60, 0)
-    let p3 = pick(mut_b, 0)
-    assert p3[0] == 2
-}
-
-test "pick_fastest routes by rtt and skips cooldown" {
-    let addrs = ["8.8.8.8", "1.1.1.1", "9.9.9.9"]
-    let mut_b = new(addrs.to_vec(), MODE_FAILOVER, 1)
-    on_reply(mut mut_b, 2, 20, 0)
-    on_reply(mut mut_b, 1, 80, 0)
-    // Fastest measured resolver wins.
-    assert pick_fastest(mut_b, 0) == 2
-    // Cooldown on the fastest: the next best takes over.
-    strike_hard(mut mut_b, 2, 0)
-    assert pick_fastest(mut_b, 0) == 1
-    // Everything cooled: least-bad fallback, still a valid index.
-    strike_hard(mut mut_b, 1, 0)
-    strike_hard(mut mut_b, 0, 0)
-    let fb = pick_fastest(mut_b, 0)
-    assert fb == 0 || fb == 1 || fb == 2
-    // Throttle also excludes.
-    let mut_b4 = new(addrs.to_vec(), MODE_FAILOVER, 1)
-    on_reply(mut mut_b4, 0, 10, 0)
-    on_rate_limited(mut mut_b4, 0, 0)
-    assert pick_fastest(mut_b4, 0) != 0
-}
-
-test "bytes bonus is deterministic and saturating" {
-    assert bytes_bonus_ms(0) == 0
-    assert bytes_bonus_ms(1) == 0
-    assert bytes_bonus_ms(3) == 10
-    assert bytes_bonus_ms(1023) == 90
-    assert bytes_bonus_ms(1024) == 100
-    assert bytes_bonus_ms(4_000_000_000) == 300
-    assert bytes_bonus_ms(std.u64.MAX) == 300
+    assert s.starts_with("192.0.2.7:ok/42ms")
+    assert s.contains("(+4 more)")
 }

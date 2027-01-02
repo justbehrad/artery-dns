@@ -1,0 +1,136 @@
+/// Which DNS queries are still waiting for their answer.
+///
+/// Every query carries a random id. The answer must bring the same id back FROM
+/// THE RESOLVER IT WAS SENT TO, and only the first such answer counts. That
+/// gives each resolver an exact round-trip time, and it tells a lost query from
+/// a quiet tunnel: nothing is overdue when nothing was asked.
+namespace artery.queries
+
+/// What a query is for.
+@derive(Copy)
+pub enum Purpose {
+    /// Carries something the server answers at once (stream data, a HELLO).
+    Prompt
+    /// Asks for more; the server may hold it until there is something to say.
+    Poll
+    /// Tries out a resolver, independent of the session.
+    Probe
+}
+
+pub struct Asked {
+    pub resolver: u64
+    pub sent_ns: u64
+    pub purpose: Purpose
+}
+
+pub struct Ledger {
+    pub open: Map<u16, Asked>
+}
+
+/// An overdue query, as reported by `expire`.
+pub struct Overdue {
+    pub id: u16
+    pub resolver: u64
+    pub sent_ns: u64
+    pub purpose: Purpose
+}
+
+pub fn new() -> Ledger {
+    Ledger { open: Map.new() }
+}
+
+/// A free query id, starting from a random one.
+pub fn pick_id(l: Ledger, random: u16) -> u16 {
+    let mut_id = random
+    for _ in 0..65536 {
+        if !l.open.contains(mut_id) {
+            return mut_id
+        }
+        mut_id = ((mut_id.to_u64() + 1) % 65536).to_u16()
+    }
+    random
+}
+
+pub fn ask(mut l: Ledger, id: u16, resolver: u64, purpose: Purpose, now_ns: u64) {
+    l.open.insert(id, Asked { resolver: resolver, sent_ns: now_ns, purpose: purpose })
+}
+
+/// Settles the query `id` if it was sent to `resolver`; .None for answers
+/// nobody is waiting for (late, repeated, forged from another address).
+pub fn answered(mut l: Ledger, id: u16, resolver: u64) -> Option<Asked> {
+    let ours = match l.open.get_view(id) {
+        .Some(a) => a.resolver == resolver,
+        .None => false,
+    }
+    if ours { l.open.remove(id) } else { .None }
+}
+
+/// Gives up on queries older than `timeout_ns` (polls get `hold_ns` more) and
+/// returns them, oldest first.
+pub fn expire(mut l: Ledger, timeout_ns: u64, hold_ns: u64, now_ns: u64) -> Vec<Overdue> {
+    let late = Vec.new<Overdue>()
+    let ids = Vec.new<u16>()
+    for i in 0..l.open.len() {
+        let a = l.open.values_view()[i]
+        let limit = if a.purpose is .Poll { timeout_ns + hold_ns } else { timeout_ns }
+        if now_ns >= a.sent_ns + limit {
+            ids.push(l.open.keys_view()[i])
+            late.push(Overdue { id: l.open.keys_view()[i], resolver: a.resolver, sent_ns: a.sent_ns, purpose: a.purpose })
+        }
+    }
+    for id in ids.view_of() {
+        let _ = l.open.remove(id)
+    }
+    late.sort_by(|a, b| a.sent_ns.cmp(b.sent_ns))
+    late
+}
+
+/// Session queries (not probes) sent within the last `age_ns` and not answered
+/// yet. An answer may still come for older ones, but on a lossy path most of them
+/// are lost, and waiting for them would leave the tunnel idle.
+pub fn fresh(l: Ledger, now_ns: u64, age_ns: u64) -> u64 {
+    let mut_n: u64 = 0
+    for a in l.open.values_view() {
+        if !(a.purpose is .Probe) && artery.sess.ns_since(now_ns, a.sent_ns) <= age_ns {
+            mut_n = mut_n + 1
+        }
+    }
+    mut_n
+}
+
+test "only the right resolver can settle a query, once" {
+    let l = new()
+    ask(mut l, 7, 2, .Prompt, 100)
+    assert answered(mut l, 7, 3) is .None // same id, other address: forged
+    assert answered(mut l, 8, 2) is .None
+    let assert .Some(a) = answered(mut l, 7, 2)
+    assert a.sent_ns == 100
+    assert answered(mut l, 7, 2) is .None
+    assert fresh(l, 0, std.u64.MAX) == 0
+}
+
+test "ids in use are never handed out again" {
+    let l = new()
+    ask(mut l, 65535, 0, .Prompt, 0)
+    ask(mut l, 0, 0, .Probe, 0)
+    assert pick_id(l, 65535) == 1
+    assert pick_id(l, 500) == 500
+    assert fresh(l, 0, std.u64.MAX) == 1 // the probe is not the session's
+}
+
+test "expiry reports the overdue ones and leaves held polls alone" {
+    let l = new()
+    ask(mut l, 1, 0, .Prompt, 2_000)
+    ask(mut l, 2, 1, .Probe, 1_000)
+    ask(mut l, 3, 0, .Poll, 1_000)
+    assert expire(mut l, 5_000, 4_000, 5_999).len() == 0
+    assert fresh(l, 5_500, 4_000) == 1 // only the one sent at 2000
+    assert fresh(l, 5_500, 9_000) == 2
+    let late = expire(mut l, 5_000, 4_000, 7_000)
+    assert late.len() == 2
+    assert late[0].resolver == 1
+    assert late[1].resolver == 0
+    assert fresh(l, 0, std.u64.MAX) == 1
+    assert expire(mut l, 5_000, 4_000, 10_000).len() == 1
+    assert fresh(l, 0, std.u64.MAX) == 0
+}

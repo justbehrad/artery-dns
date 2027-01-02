@@ -1,0 +1,1103 @@
+/// The server side of a session: what one query does to it, what goes back,
+/// and the upstream connections behind its streams.
+///
+/// Same namespace as server.blood, which owns the sockets, the event loop and
+/// the DNS front; everything in here starts from an authenticated datagram.
+///
+/// Rules that hold for every query:
+///   - exactly one datagram goes back (`choose_reply`), because a resolver
+///     forwards one reply per query;
+///   - a session exists only because of a HELLO. Anything else that arrives for
+///     an unknown session is answered with RESET, so a client whose session is
+///     gone (server restarted, idle too long, evicted) starts a new one at once
+///     instead of talking into the void.
+namespace artery.server
+
+/// Streams one session may have open at once, dialing ones included.
+pub const MAX_STREAMS: u64 = 512
+
+/// Bytes that may wait for a target that does not read them, however often the
+/// client was asked to pause; then the stream is ended.
+pub const MAX_UP_OUTBOX: u64 = 4_194_304
+
+/// Bytes read from a target in one go.
+pub const READ_CHUNK: u64 = 16384
+
+/// After this many queries in a row that were too small for an overdue packet,
+/// the resolver is told to repeat its query over TCP.
+pub const MISFIT_LIMIT: u64 = 6
+
+/// A query that finds nothing to say waits for something, at most this long. Some
+/// resolvers give up after two seconds. Others ask again much sooner (Unbound
+/// after little more than the usual round trip), so the time adapts to what the
+/// session's resolvers put up with.
+pub const HOLD_NS: u64 = 500_000_000
+pub const HOLD_START_NS: u64 = 200_000_000
+pub const HOLD_MIN_NS: u64 = 20_000_000
+
+/// Answers kept per session for resolvers that ask the same thing again, and
+/// for how long.
+pub const ANSWERS_KEPT: u64 = 48
+pub const ANSWER_KEEP_NS: u64 = 3_000_000_000
+
+/// Bytes waiting for a target that does not keep up: above the first the client
+/// is asked to pause the stream, below the second to go on.
+pub const UP_PAUSE: u64 = 262_144
+pub const UP_RESUME: u64 = 65_536
+
+/// Remembered HELLO timestamps (replay protection for sessions that are gone).
+pub const HELLO_SEEN_CAP: u64 = 4096
+
+pub fn wall_ms() -> u64 needs { std.sys.Clock } {
+    (std.time.wall_ns() / 1_000_000).to_u64()
+}
+
+// ---- opening a session ----
+
+/// Where a new session's downlink numbers start: (DATA slots, control counter).
+///
+/// The keys depend only on the PSK and the client's session id. After a restart
+/// the server has forgotten which numbers it used with an id, and the client may
+/// still be using that id, so counting from 1 again would repeat nonces. Starting
+/// at the clock instead gives every millisecond its own starting point; a session
+/// would have to average over 1000 packets per second to reach a later one's.
+fn seq_start(wall: u64) -> (u32, u32) {
+    ((1 + wall % 1_073_741_824).to_u32(), (wall % 268_435_456).to_u32())
+}
+
+test "a session opened later never reuses an earlier one's numbers" {
+    let t0 = 1_798_893_468_000
+    let a = seq_start(t0)
+    let b = seq_start(t0 + 60_000)
+    // A minute at 900 packets per second stays below the later start.
+    assert artery.sess.seq_lt(a.0 + 54_000, b.0)
+    assert a.1 + 54_000 < b.1
+    // Both bands leave room before they end.
+    let last = seq_start(1_073_741_823)
+    assert artery.sess.SEQ_LIMIT - last.0 > 1_000_000_000
+    assert last.1 < artery.sess.CTRL_LIMIT / 2
+}
+
+/// Whether a HELLO's timestamp is close enough to our clock, in either
+/// direction: a client whose clock runs ahead is as legitimate as one behind.
+fn clock_close(ts: u64, wall: u64) -> bool {
+    let off = if wall >= ts { wall - ts } else { ts - wall }
+    off < artery.wire.HELLO_FRESHNESS_MS
+}
+
+test "clock skew is tolerated both ways" {
+    let now = 1_798_893_468_000
+    assert clock_close(now, now)
+    assert clock_close(now - 119_000, now)
+    // This one used to be rejected: any clock that was a little fast meant no
+    // connection at all, without a word in any log.
+    assert clock_close(now + 500, now)
+    assert clock_close(now + 119_000, now)
+    assert !clock_close(now + 121_000, now)
+    assert !clock_close(now - 121_000, now)
+}
+
+fn open_session(cfg: artery.config.ServerConfig, label: str, cid: [u8; 5], move keys: artery.cryptoutil.SessionKeys, hello_seq: u32, wall: u64, now: u64) -> Sess {
+    let start = seq_start(wall)
+    let send = artery.sess.with_start(new_downlink(cfg), start.0, start.1)
+    let ack = artery.sess.put_in_flight(mut send, artery.wire.make_hello_ack(wall), now)
+    Sess {
+        label: label.clone(),
+        cid: cid,
+        keys: keys,
+        recv: artery.sess.new_recv_after(hello_seq),
+        send: send,
+        streams: Map.new(),
+        rr: 0,
+        heads: Map.new(),
+        hello_ts: 0,
+        hello_ack: ack,
+        last_ns: now,
+        down_hint: cfg.down_payload,
+        misfits: 0,
+        conns: Vec.new(),
+        ctrl_q: Vec.new(),
+        held: Option.None,
+        hold_ns: HOLD_START_NS,
+        answered: Vec.new(),
+    }
+}
+
+/// A HELLO opens a session, or finds the one it opened before: the client keeps
+/// sending HELLOs until an answer gets through. Every one of them is answered
+/// with the same HELLO_ACK, byte for byte.
+fn hello_turn(mut sv: Server, label: str, cid: [u8; 5], move keys: artery.cryptoutil.SessionKeys, d: artery.wire.Datagram, move via: ReplyPath) -> ReplyPath needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if artery.wire.hello_version(d) != artery.wire.PROTOCOL_VERSION {
+        return via
+    }
+    let ts = artery.wire.hello_ts_ms(d)
+    let wall = wall_ms()
+    let probe = artery.wire.hello_flags(d) & artery.wire.HELLO_FLAG_PROBE != 0
+    if probe || !clock_close(ts, wall) {
+        // Nothing is created. The answer carries our clock, so a client whose
+        // own clock is wrong can correct for it and try again.
+        return answer_stateless(mut sv, move via, cid, keys, artery.wire.make_clock_ack(ts, wall))
+    }
+    let now = now_ns()
+    let found = sess_take(mut sv, label)
+    let mut_sess = match found {
+        .Some(v) => v,
+        .None => {
+            if ts <= (sv.hello_seen.lookup(label) ?? 0) {
+                // The HELLO of a session that is gone: a replay, or a very late
+                // repeat. Either way it must not open anything.
+                return answer_stateless(mut sv, move via, cid, keys, artery.wire.make_reset())
+            }
+            if eviction_due(sv.pool.items.len(), sv.cfg.max_sessions) {
+                evict_oldest(mut sv)
+            }
+            open_session(sv.cfg, label, cid, move keys, d.seq, wall, now)
+        },
+    }
+    mut_sess.last_ns = now
+    if ts > mut_sess.hello_ts {
+        mut_sess.hello_ts = ts
+        mut_sess.down_hint = hint_for(sv.cfg, artery.wire.hello_down_hint(d))
+        remember_hello(mut sv.hello_seen, label, ts)
+    }
+    if d.seq < artery.wire.CTRL_BAND {
+        artery.sess.open_at(mut mut_sess.recv, d.seq)
+    }
+    let ack = mut_sess.hello_ack.clone()
+    let sk = mut_sess.keys
+    sess_put(mut sv, mut_sess)
+    let _ = send_downlink(mut sv, mut via, cid, sk, ack)
+    via
+}
+
+fn remember_hello(mut seen: Map<str, u64>, label: str, ts: u64) {
+    seen.insert(label.clone(), ts)
+    if seen.len() > HELLO_SEEN_CAP {
+        let oldest = seen.keys_view()[0].clone()
+        let _ = seen.shift_remove(oldest)
+    }
+}
+
+/// Downlink budget for a session: the client's down_hint clamps the configured
+/// one (N3); hints below 300 are ignored as unset.
+fn hint_for(cfg: artery.config.ServerConfig, hint: u16) -> u64 {
+    let h = hint.to_u64()
+    if h >= 300 && h < cfg.down_payload { h } else { cfg.down_payload }
+}
+
+/// Answers without a session. The number comes from one counter for the whole
+/// server that starts at the clock, so no nonce repeats, whatever the client
+/// sends again or replays.
+fn answer_stateless(mut sv: Server, move via: ReplyPath, cid: [u8; 5], keys: artery.cryptoutil.SessionKeys, move d: artery.wire.Datagram) -> ReplyPath needs { std.sys.Net } {
+    d.seq = stateless_seq(sv.stateless)
+    sv.stateless = sv.stateless + 1
+    let _ = send_downlink(mut sv, mut via, cid, keys, d)
+    via
+}
+
+fn stateless_seq(counter: u64) -> u32 {
+    artery.wire.STATELESS_BAND | (counter % 268_435_456).to_u32()
+}
+
+test "stateless answers have their own numbers" {
+    assert stateless_seq(0) == 0xB0000000u32
+    assert stateless_seq(268_435_455) == 0xBFFFFFFFu32
+    assert stateless_seq(268_435_456) == 0xB0000000u32
+    // The session counters end before this band begins.
+    assert (artery.sess.CTRL_LIMIT | artery.wire.CTRL_BAND) < artery.wire.STATELESS_BAND
+}
+
+// ---- one query ----
+
+/// One full turn: apply the datagram, then answer with the most useful thing.
+fn session_turn(mut sv: Server, label: str, cid: [u8; 5], move keys: artery.cryptoutil.SessionKeys, move d: artery.wire.Datagram, move via: ReplyPath) -> ReplyPath needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if d.kind == artery.wire.KIND_HELLO {
+        return hello_turn(mut sv, label, cid, move keys, d, move via)
+    }
+    if d.kind == artery.wire.KIND_PING {
+        // Stateless echo: the scanner measures the path with it.
+        let pong = artery.wire.Datagram { kind: artery.wire.KIND_PONG, seq: 0, stream: 0, offset: 0, flags: 0, payload: d.payload }
+        return answer_stateless(mut sv, move via, cid, keys, pong)
+    }
+    let found = sess_take(mut sv, label)
+    let mut_sess = match found {
+        .Some(v) => v,
+        .None => return answer_stateless(mut sv, move via, cid, keys, artery.wire.make_reset()),
+    }
+    let now = now_ns()
+    mut_sess.last_ns = now
+    // The same question again means that the resolver did not get our answer, or
+    // gave up waiting for it. It gets that very answer once more: whatever was in
+    // it would otherwise be missing until the client noticed.
+    if answer_again(mut_sess, via.q.question.view_of(), now) is .Some(before) {
+        mut_sess.hold_ns = shorter_hold(mut_sess.hold_ns, artery.sess.ns_since(now, before.at_ns))
+        sess_put(mut sv, mut_sess)
+        answer_txt(mut sv, mut via, before.txt.view_of())
+        return via
+    }
+    if d.kind == artery.wire.KIND_ACK {
+        artery.sess.note_paused(mut mut_sess.send, d.seq, artery.wire.ack_paused(d))
+        if artery.sess.on_ack(mut mut_sess.send, artery.wire.ack_base(d), artery.wire.ack_mask(d), now) > 0 {
+            artery.sess.retire_streams(mut mut_sess.streams, mut_sess.send)
+        }
+    } else if d.kind == artery.wire.KIND_DATA {
+        artery.sess.owe_ack(mut mut_sess.recv, now)
+        let out = artery.sess.recv_datagram(mut mut_sess.recv, artery.sess.maybe_decompress(artery.sess.strip_pad(move d)))
+        for del in out.deliveries.view_of() {
+            upstream_feed(mut sv, mut mut_sess, del.stream, del.data.view_of(), del.eof)
+        }
+    } else if d.kind == artery.wire.KIND_BYE {
+        close_stream_sess(mut sv, mut mut_sess, artery.sess.bye_stream(d))
+    }
+    if artery.sess.exhausted(mut_sess.send) {
+        sess_put(mut sv, mut_sess)
+        sess_drop(mut sv, label)
+        return answer_stateless(mut sv, move via, cid, keys, artery.wire.make_reset())
+    }
+    // The query that has been waiting goes first.
+    let mut_until = now + mut_sess.hold_ns
+    if take_held(mut mut_sess) is .Some(older) {
+        if is_repeat(older.via, via) {
+            mut_sess.hold_ns = shorter_hold(mut_sess.hold_ns, artery.sess.ns_since(now, older.since_ns))
+            mut_until = older.until_ns
+        } else {
+            answer(mut sv, mut mut_sess, mut older.via, now)
+        }
+    }
+    let mut_back = new_via(false, 0, zero_addr())
+    if via.via_tcp || has_news(mut_sess, now) {
+        answer(mut sv, mut mut_sess, mut via, now)
+        mut_back = via
+    } else {
+        mut_sess.held = Option.Some(Held { via: via, since_ns: now, until_ns: mut_until })
+    }
+    unblock_upstreams(mut sv, mut mut_sess)
+    sess_put(mut sv, mut_sess)
+    mut_back
+}
+
+/// The kept answer to this question, if it was given a moment ago.
+fn answer_again(sess: Sess, question: [u8], now: u64) -> Option<Answered> {
+    for a in sess.answered.view_of() {
+        if now < a.at_ns + ANSWER_KEEP_NS && a.question.view_of() == question {
+            return .Some(a.clone())
+        }
+    }
+    .None
+}
+
+fn keep_answer(mut sess: Sess, question: [u8], txt: std.bytes.Bytes, now: u64) {
+    if sess.answered.len() >= ANSWERS_KEPT {
+        sess.answered.drop_front(1)
+    }
+    sess.answered.push(Answered { question: question.to_vec(), txt: txt.clone(), at_ns: now })
+}
+
+/// A resolver asked again `after` this long: hold less than that from now on.
+fn shorter_hold(hold: u64, after: u64) -> u64 {
+    std.num.clamp(after * 3 / 4, HOLD_MIN_NS, hold)
+}
+
+/// A query was held to the end and nobody asked again: dare a little more.
+fn longer_hold(hold: u64) -> u64 {
+    std.num.min(hold + hold / 16, HOLD_NS)
+}
+
+test "the hold time settles below the resolver's patience" {
+    // A resolver that asks again after 90 ms.
+    let mut_hold = HOLD_START_NS
+    let mut_repeats: u64 = 0
+    for _ in 0..200 {
+        if mut_hold > 90_000_000 {
+            mut_hold = shorter_hold(mut_hold, 90_000_000)
+            mut_repeats = mut_repeats + 1
+        } else {
+            mut_hold = longer_hold(mut_hold)
+        }
+    }
+    assert mut_hold <= 95_000_000
+    assert mut_repeats < 40
+    // One that never does.
+    for _ in 0..100 {
+        mut_hold = longer_hold(mut_hold)
+    }
+    assert mut_hold == HOLD_NS
+    assert shorter_hold(HOLD_NS, 1) == HOLD_MIN_NS
+}
+
+fn take_held(mut sess: Sess) -> Option<Held> {
+    std.mem.replace(mut sess.held, Option.None)
+}
+
+/// The resolver asked the same thing again: it has given up on its first query,
+/// so answering that one would only lose the answer.
+fn is_repeat(older: ReplyPath, newer: ReplyPath) -> bool {
+    addr_key(older.addr) == addr_key(newer.addr) && older.q.question.view_of() == newer.q.question.view_of()
+}
+
+/// Whether there is anything to tell the client right now.
+fn has_news(sess: Sess, now: u64) -> bool {
+    sess.recv.owed > 0 || sess.recv.announce > 0 || sess.ctrl_q.len() > 0 || artery.sess.any_due(sess.send, now) || artery.sess.has_new(sess.send, sess.streams)
+}
+
+/// Answers one query with the most useful thing there is.
+fn answer(mut sv: Server, mut sess: Sess, mut via: ReplyPath, now: u64) needs { std.sys.Net } {
+    let room = reply_room(via.q, via.limit, sv.cfg.down_payload, sess.down_hint)
+    match choose_reply(mut sess, room, now) {
+        .Send(dg) => {
+            let txt = send_downlink(mut sv, mut via, sess.cid, sess.keys, dg)
+            keep_answer(mut sess, via.q.question.view_of(), txt, now)
+        },
+        .Truncate => {
+            let resp = artery.dnsauth.build_truncated(via.q, sv.cfg.edns_size)
+            ship_reply(mut sv, mut via, resp.view_of())
+        },
+    }
+}
+
+/// Answers the waiting query if there is something to say by now, or if it
+/// `must` go out because its time is up.
+fn release_held(mut sv: Server, mut sess: Sess, must: bool) needs { std.sys.Net, std.sys.Clock } {
+    let now = now_ns()
+    if sess.held is .None || !(must || has_news(sess, now)) {
+        return ()
+    }
+    if take_held(mut sess) is .Some(h) {
+        if must {
+            sess.hold_ns = longer_hold(sess.hold_ns)
+        }
+        answer(mut sv, mut sess, mut h.via, now)
+    }
+}
+
+/// Ends the waiting of queries whose time is up, or whose session has to repeat
+/// a lost packet.
+fn sweep_held(mut sv: Server, now: u64) needs { std.sys.Net, std.sys.Clock } {
+    let due = Vec.new<(str, bool)>()
+    let items = sv.pool.items.view_linear()
+    for i in 0..items.len() {
+        if items[i].held is .Some(h) {
+            if now >= h.until_ns || artery.sess.any_due(items[i].send, now) {
+                due.push((items[i].label.clone(), now >= h.until_ns))
+            }
+        }
+    }
+    for d in due.view_of() {
+        if sess_take(mut sv, d.0) is .Some(sess) {
+            release_held(mut sv, mut sess, d.1)
+            sess_put(mut sv, sess)
+        }
+    }
+}
+
+pub enum Reply {
+    Send(artery.wire.Datagram)
+    /// Empty answer with TC set: repeat this query over TCP.
+    Truncate
+}
+
+/// What this query brings back: exactly one datagram. `room` is the largest
+/// DATA payload that fits the reply. In order:
+///   1. an ACK the client is waiting for (`sess.ack_due`)
+///   2. a queued control datagram (OPEN_ERR)
+///   3. a packet that got lost
+///   4. new stream data, the streams taking turns
+///   5. an ACK
+fn choose_reply(mut sess: Sess, room: u64, now: u64) -> Reply {
+    if artery.sess.ack_due(sess.recv, now) {
+        return .Send(artery.sess.make_ack(mut sess.recv, mut sess.send))
+    }
+    if take_ctrl(mut sess) is .Some(cd) {
+        cd.seq = artery.sess.alloc_ctrl_seq(mut sess.send)
+        return .Send(cd)
+    }
+    if artery.sess.next_due(mut sess.send, room, now) is .Some(again) {
+        sess.misfits = 0
+        return .Send(again.dg)
+    }
+    if artery.sess.any_due(sess.send, now) {
+        // Lost packets cannot shrink. Usually the next poll (a short name) has
+        // the room; if none does, this resolver's UDP limit is the problem.
+        sess.misfits = sess.misfits + 1
+        if sess.misfits >= MISFIT_LIMIT {
+            sess.misfits = 0
+            return .Truncate
+        }
+    }
+    if artery.sess.next_stream_packet(mut sess.send, mut sess.streams, mut sess.rr, room, now) is .Some(fresh) {
+        return .Send(fresh)
+    }
+    .Send(artery.sess.make_ack(mut sess.recv, mut sess.send))
+}
+
+/// What one DATA datagram adds around its payload inside the TXT answer.
+pub const DATA_TXT_OVERHEAD: u64 = artery.frame.DOWN_OVERHEAD + artery.wire.DATA_HEADER
+
+/// How many stream bytes fit into the reply to this query, next to its echoed
+/// question, and within the configured and the client's own limit.
+fn reply_room(q: artery.dnsauth.Query, limit: u64, down_payload: u64, down_hint: u64) -> u64 {
+    let cap = artery.dnsauth.txt_capacity(q, limit)
+    let fits = if cap > DATA_TXT_OVERHEAD { cap - DATA_TXT_OVERHEAD } else { 0 }
+    std.num.min(fits, std.num.min(down_payload, down_hint))
+}
+
+test "a full DATA datagram fits the reply, whatever the question" {
+    for question_len in [30u64, 100, 259] {
+        for limit in [512u64, 1232, 1400, 4096] {
+            let q = artery.dnsauth.no_query()
+            q.question = Vec.filled<u8>(question_len, 0u8)
+            q.edns = true
+            let n = reply_room(q, limit, 1100, 1100)
+            assert n > 0
+            // header + question + answer header + OPT + TXT strings
+            let txt = n + DATA_TXT_OVERHEAD
+            let size = 12 + question_len + 12 + artery.dnsauth.OPT_LEN + txt + (txt + 254) / 255
+            assert size <= limit
+        }
+    }
+    // The default 1100-byte payload used to be sent as it was: about 1430
+    // bytes with a long name, cut at 1232, and a cut datagram never decrypts.
+    let long = artery.dnsauth.no_query()
+    long.question = Vec.filled<u8>(259, 0u8)
+    assert reply_room(long, 1232, 1100, 1100) < 1100
+    assert reply_room(long, 65535, 1100, 1100) == 1100
+    assert reply_room(long, 65535, 1100, 400) == 400
+    assert reply_room(long, 300, 1100, 1100) == 0
+}
+
+/// Pops the oldest queued control datagram (FIFO).
+fn take_ctrl(mut sess: Sess) -> Option<artery.wire.Datagram> {
+    sess.ctrl_q.try_remove(0)
+}
+
+/// Seals one datagram and answers the query with it. Returns the TXT content.
+fn send_downlink(mut sv: Server, mut via: ReplyPath, cid: [u8; 5], keys: artery.cryptoutil.SessionKeys, d: artery.wire.Datagram) -> std.bytes.Bytes needs { std.sys.Net } {
+    let txt = artery.frame.seal_answer(keys, cid, d)
+    sv.stats_up = sv.stats_up + txt.len()
+    // admin (Track D1): per-key_id byte counters for the stats op.
+    bump_psk_bytes(mut sv, via.key_id, txt.len(), 0)
+    answer_txt(mut sv, mut via, txt.view_of())
+    txt
+}
+
+/// A session with no upstreams, for VM tests of the pure session helpers.
+priv fn test_sess() -> Sess {
+    open_session(artery.config.default_server_cfg(), "ab00t3stcid0", [1u8, 2, 3, 4, 5], stub_keys(), 41, 1_798_893_468_000, 1)
+}
+
+priv fn sent_kind(r: Reply) -> u8 {
+    match r {
+        .Send(d) => d.kind,
+        .Truncate => 0,
+    }
+}
+
+test "OPEN results queue one per query turn; a refusal also ends the stream" {
+    // A resolver forwards ONE reply per query. Two results arriving in the same
+    // turn used to be two replies to one query (the second was lost), and a
+    // late dial result answered a query that had already been answered.
+    let mut_s = test_sess()
+    open_failed(mut mut_s, 3, 1)
+    open_failed(mut mut_s, 4, 2)
+    let assert .Send(a) = choose_reply(mut mut_s, 900, 2)
+    assert a.kind == artery.wire.KIND_OPEN_ERR
+    assert artery.wire.open_result_stream(a) == 3
+    let assert .Send(b) = choose_reply(mut mut_s, 900, 2)
+    assert b.kind == artery.wire.KIND_OPEN_ERR
+    assert artery.wire.open_result_stream(b) == 4
+    assert artery.wire.open_result_reason(b) == 2
+    assert a.seq != b.seq
+    // OPEN_ERR is fire-and-forget; the EOF on the stream is what gets
+    // retransmitted, so the app's connection closes even if OPEN_ERR is lost.
+    for want in [3u16, 4] {
+        let assert .Send(c) = choose_reply(mut mut_s, 900, 2)
+        assert c.kind == artery.wire.KIND_DATA
+        assert c.stream == want
+        assert c.flags == artery.wire.DATA_FLAG_EOF
+    }
+    // Late bytes for the refused stream go nowhere.
+    assert artery.sess.is_done(mut_s.recv, 4)
+    assert sent_kind(choose_reply(mut mut_s, 900, 2)) == artery.wire.KIND_ACK
+    provide { std.sys.Net.Live } {
+        drain_sess_conns(mut_s)
+    }
+}
+
+test "a busy download still acknowledges the upload" {
+    // With data always waiting, the ACK at the end of the list was never
+    // reached: the client repeated its packets and its uploads stalled.
+    let mut_s = test_sess()
+    let st = artery.sess.new_stream(1)
+    st.buf = Vec.filled<u8>(500_000, 1u8)
+    mut_s.streams.insert(1, st)
+    mut_s.send.cwnd = 32
+    let mut_acks: u64 = 0
+    for i in 0..20 {
+        artery.sess.owe_ack(mut mut_s.recv, 1_000_000 * i)
+        if sent_kind(choose_reply(mut mut_s, 900, 1_000_000 * i)) == artery.wire.KIND_ACK {
+            mut_acks = mut_acks + 1
+        }
+    }
+    assert mut_acks == 10
+    provide { std.sys.Net.Live } {
+        drain_sess_conns(mut_s)
+    }
+}
+
+test "a lost packet that fits no query asks for TCP, not forever" {
+    let mut_s = test_sess()
+    let st = artery.sess.new_stream(1)
+    st.buf = Vec.filled<u8>(1000, 1u8)
+    mut_s.streams.insert(1, st)
+    assert sent_kind(choose_reply(mut mut_s, 1000, 2)) == artery.wire.KIND_DATA
+    // The HELLO_ACK is acknowledged, the DATA packet is lost, and every query
+    // from now on has room for 400 bytes only.
+    let base = mut_s.hello_ack.seq + 1
+    assert artery.sess.on_ack(mut mut_s.send, base, 0, 3) == 1
+    let late = 9_000_000_000
+    let mut_turns: u64 = 0
+    loop {
+        mut_turns = mut_turns + 1
+        if choose_reply(mut mut_s, 400, late) is .Truncate {
+            break ()
+        }
+        assert mut_turns < 100
+    }
+    assert mut_turns == MISFIT_LIMIT
+    // Over TCP there is room.
+    assert sent_kind(choose_reply(mut mut_s, 1000, late)) == artery.wire.KIND_DATA
+    provide { std.sys.Net.Live } {
+        drain_sess_conns(mut_s)
+    }
+}
+
+// ---- making room for sessions ----
+
+/// Evicts the least recently active session.
+///
+/// N-02: the cap must be enforced UNCONDITIONALLY — v2.1 gated the whole
+/// block (including `sess_drop`) behind `log.enabled("info", ...)", so
+/// `log_level: "quiet"/"error"` silently disabled max_sessions and let
+/// unauthenticated session growth run away. Only the log line is gated now.
+fn evict_oldest(mut sv: Server) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    let n = sv.pool.items.len()
+    if n == 0 {
+        return ()
+    }
+    let stamps = Vec.with_capacity<u64>(n)
+    let items = sv.pool.items.view_linear()
+    for i in 0..n {
+        stamps.push(items[i].last_ns)
+    }
+    let mut_oldest = oldest_index(stamps.view_of())
+    // Read the victim's label through a linear view: sessions hold upstream
+    // fds, so they must never be get()-copied out of the vec.
+    let victim_label = items[mut_oldest].label.clone()
+    if victim_label.len() > 0 {
+        if artery.log.enabled("info", sv.cfg.log_level) {
+            artery.log.info("max_sessions reached: evicting session ${victim_label}")
+        }
+        sess_drop(mut sv, victim_label)
+    }
+}
+
+/// Pure policy core for N-02: is cap eviction due at `n_sessions` live
+/// sessions? Takes NO log level by design — the v2.1 bug nested `sess_drop`
+/// inside the info-log gate, which silently disabled max_sessions under
+/// `log_level: "quiet"/"error"`. The log line may be gated; the drop may not.
+fn eviction_due(n_sessions: u64, max_sessions: u64) -> bool {
+    n_sessions >= max_sessions
+}
+
+/// Pure victim pick for eviction: index of the least recently active session
+/// (ties resolve to the earliest index). Empty input returns 0 (caller checks
+/// for an empty pool first).
+fn oldest_index(last_ns: [u64]) -> u64 {
+    let mut_oldest: u64 = 0
+    let mut_oldest_ns: u64 = std.u64.MAX
+    for i in 0..last_ns.len() {
+        if last_ns[i] < mut_oldest_ns {
+            mut_oldest_ns = last_ns[i]
+            mut_oldest = i
+        }
+    }
+    mut_oldest
+}
+
+test "max_sessions eviction is independent of the log level (N-02)" {
+    // log_level "error" suppresses info lines but must NOT disable the cap:
+    // the eviction decision never consults the log level.
+    assert !artery.log.enabled("info", "error")
+    assert !artery.log.enabled("info", "quiet")
+    assert eviction_due(3, 2)
+    assert eviction_due(2, 2)
+    assert !eviction_due(1, 2)
+    // The least recently active session is the victim, not the newest.
+    let stamps = [900u64, 300, 1200, 5].to_vec()
+    assert oldest_index(stamps.view_of()) == 3
+    assert oldest_index([7u64, 7, 7].to_vec().view_of()) == 0
+}
+
+// ---- streams and their upstream connections ----
+
+/// Queues OPEN_ERR for a stream that cannot be opened. Control datagrams are
+/// fire-and-forget, so the refusal is ALSO put on the stream itself as an EOF:
+/// the downlink retransmits that until the client has it, and the app's
+/// connection closes instead of hanging when the OPEN_ERR reply is lost.
+fn open_failed(mut sess: Sess, sid: u16, reason: u8) {
+    sess.ctrl_q.push(artery.wire.make_open_result(artery.wire.KIND_OPEN_ERR, sid, reason))
+    end_stream(mut sess, sid)
+}
+
+/// No more bytes will come from this stream's target: EOF toward the client,
+/// and whatever the client still sends for it is ignored.
+fn end_stream(mut sess: Sess, sid: u16) {
+    let at = sess.streams.ensure(sid, artery.sess.new_stream(sid))
+    let cells = sess.streams.values_view_mut()
+    cells[at].eof_pending = true
+    artery.sess.mark_done(mut sess.recv, sid)
+}
+
+/// Hands delivered stream bytes to the stream's target. A new stream starts
+/// with a target header (it may arrive in pieces); then the target is dialed,
+/// and bytes that arrive meanwhile wait with the dial.
+fn upstream_feed(mut sv: Server, mut sess: Sess, sid: u16, data: [u8], eof: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if take_upconn(mut sess, |c: UpConn| c.stream == sid) is .Some(c) {
+        c.outbox.push_bytes(data)
+        c.eof_after_flush = c.eof_after_flush || eof
+        settle_conn(mut sv, mut sess, move c)
+        return ()
+    }
+    // A target that is still being looked up or connected owns everything after
+    // the header. This check comes BEFORE looking for a header: the app's first
+    // bytes used to be read as a second target header and were lost whenever
+    // they arrived during the dial.
+    if opening_append(mut sv, sess.label, sid, data, eof) {
+        return ()
+    }
+    let head = sess.heads.remove(sid) ?? Vec.new()
+    head.push_bytes(data)
+    let need = artery.socks5.target_len(head.view_of()) ?? TARGET_HEADER_MAX
+    if need == 0 {
+        open_failed(mut sess, sid, artery.wire.REASON_BAD_TARGET)
+        return ()
+    }
+    if head.len() < need {
+        if eof {
+            open_failed(mut sess, sid, artery.wire.REASON_BAD_TARGET)
+        } else {
+            sess.heads.insert(sid, head)
+        }
+        return ()
+    }
+    let t = match artery.socks5.decode_target(head.view_of()) {
+        .Some(v) => v,
+        .None => {
+            open_failed(mut sess, sid, artery.wire.REASON_BAD_TARGET)
+            return ()
+        },
+    }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(head.view_of()[need..head.len()])
+    let o = Opening { label: sess.label.clone(), sid: sid, head: rest, eof: eof, host: t.host.clone(), port: t.port, addrs: Vec.new(), refused: false, deadline_ns: artery.dialq.deadline_ns(now_ns(), sv.cfg.dial_timeout_ms) }
+    open_target(mut sv, mut sess, move o)
+}
+
+/// Starts a stream's way to its target: is it allowed, does its name have to be
+/// looked up first, and then the addresses in turn.
+fn open_target(mut sv: Server, mut sess: Sess, move o: Opening) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let sid = o.sid
+    if sess.conns.len() >= MAX_STREAMS || sv.dials.len() + sv.lookups.len() >= artery.dialq.MAX_PENDING {
+        open_failed(mut sess, sid, artery.wire.REASON_STREAM_LIMIT)
+        return ()
+    }
+    if sv.cfg.upstream.starts_with("tcp:") {
+        // One fixed target chosen by the operator; the list of allowed names
+        // still applies to what the client asked for, the address does not.
+        if !artery.egress.host_allowed(sv.egress, o.host) {
+            egress_refused(mut sess, o)
+            return ()
+        }
+        if artery.config.parse_host_port(sv.cfg.upstream[4..sv.cfg.upstream.len()], 443) is .Some(p) {
+            o.addrs.push(p.0)
+            o.port = p.1
+        }
+        try_next(mut sv, mut sess, move o)
+        return ()
+    }
+    if !artery.egress.host_allowed(sv.egress, o.host) {
+        egress_refused(mut sess, o)
+        return ()
+    }
+    let literal: Option<std.sys.IpAddr> = try { Option.Some(std.sys.IpAddr.parse(o.host)?) } catch { std.Malformed { .. } => Option.None }
+    if literal is .Some(ip) {
+        if !artery.egress.ip_allowed(sv.egress, o.host, ip) {
+            egress_refused(mut sess, o)
+            return ()
+        }
+        o.addrs.push(ip)
+        try_next(mut sv, mut sess, move o)
+        return ()
+    }
+    // Names are looked up here, not by the client: nothing about them shows on
+    // the client's network.
+    match artery.lookup.recall(sv.names, o.host, now_ns()) {
+        .Some(addrs) => {
+            set_addrs(sv.egress, mut o, addrs)
+            try_next(mut sv, mut sess, move o)
+        },
+        .None => {
+            if !sv.to_look_up.contains(o.host) && !sv.lookups.any(|l| l.host == o.host) {
+                sv.to_look_up.push(o.host.clone())
+            }
+            sv.lookups.push(o)
+        },
+    }
+}
+
+fn egress_refused(mut sess: Sess, o: Opening) needs { std.sys.Stdio } {
+    artery.log.info("egress blocked: ${o.host}")
+    open_failed(mut sess, o.sid, artery.wire.REASON_EGRESS_BLOCKED)
+}
+
+/// Keeps the addresses streams may go to.
+fn set_addrs(p: artery.egress.Policy, mut o: Opening, addrs: Vec<std.sys.IpAddr>) {
+    for ip in addrs.view_of() {
+        if artery.egress.ip_allowed(p, o.host, ip) {
+            o.addrs.push(ip)
+        } else {
+            o.refused = true
+        }
+    }
+}
+
+/// Connects to the next address of an opening stream. What connects at once is
+/// wired right away; otherwise the socket waits in `sv.dials` until it is
+/// writable (connected or refused) or its time is up.
+fn try_next(mut sv: Server, mut sess: Sess, move o: Opening) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match artery.dialq.start_next(mut o.addrs, o.port) {
+        .Connected { fd: fd } => attach_upstream(mut sv, mut sess, move fd, move o),
+        .InProgress { fd: fd } => {
+            let raw = fd.borrow().raw_fd().to_u64()
+            artery.netio.watch(mut sv.poll, raw, raw + TOKEN_DIAL_BASE, false, true)
+            sv.dials.push(PendDial { fd: fd, raw: raw, until_ns: artery.dialq.attempt_ns(now_ns(), o.deadline_ns, o.addrs.len()), open: o })
+        },
+        .Exhausted => open_failed(mut sess, o.sid, if o.refused { artery.wire.REASON_EGRESS_BLOCKED } else { artery.wire.REASON_DIAL_FAIL }),
+    }
+}
+
+/// A finished name lookup: every stream that waited for it goes on.
+fn name_found(mut sv: Server, f: artery.lookup.Found) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let addrs = artery.lookup.note(mut sv.names, f, now_ns())
+    loop {
+        let mut_at: u64 = std.u64.MAX
+        for i in 0..sv.lookups.len() {
+            if sv.lookups.view_of()[i].host == f.host {
+                mut_at = i
+                break ()
+            }
+        }
+        let o = match sv.lookups.try_remove(mut_at) {
+            .Some(v) => v,
+            .None => return (),
+        }
+        set_addrs(sv.egress, mut o, addrs)
+        // A session that is gone by now needs nothing.
+        if sess_take(mut sv, o.label) is .Some(sess) {
+            try_next(mut sv, mut sess, move o)
+            release_held(mut sv, mut sess, false)
+            sess_put(mut sv, sess)
+        }
+    }
+}
+
+/// Wires a connected socket to its stream and sends what waited for it.
+fn attach_upstream(mut sv: Server, mut sess: Sess, move fd: std.os.Fd, move o: Opening) needs { std.sys.Net, std.sys.Poll } {
+    std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => () }
+    sv.up_idx.insert(fd.borrow().raw_fd().to_u64(), sess.label.clone())
+    settle_conn(mut sv, mut sess, UpConn { fd: fd, stream: o.sid, outbox: o.head, read_blocked: false, eof_after_flush: o.eof, shut: false })
+}
+
+/// Writes what an upstream connection owes, closes its write side once the
+/// client has finished and everything is out, and puts it back with the right
+/// poll interest.
+fn settle_conn(mut sv: Server, mut sess: Sess, move c: UpConn) needs { std.sys.Net, std.sys.Poll } {
+    match artery.netio.write_out(c.fd, mut c.outbox) {
+        .Drained => {
+            if c.eof_after_flush && !c.shut {
+                // Only now: shutting down earlier cut off bytes still queued.
+                std.sys.Net.shutdown_write(c.fd) catch { std.sys.IoError { .. } => () }
+                c.shut = true
+            }
+        },
+        .Blocked => (),
+        .Failed => {
+            // The target stopped reading. It may have answered before that, so
+            // keep the connection until the read side says it is over.
+            c.outbox.clear()
+            c.shut = true
+        },
+    }
+    if c.outbox.len() > MAX_UP_OUTBOX {
+        end_upstream(mut sv, mut sess, move c)
+        return ()
+    }
+    artery.sess.hold_stream(mut sess.recv, c.stream, c.outbox.len(), UP_PAUSE, UP_RESUME)
+    let raw = c.fd.borrow().raw_fd().to_u64()
+    artery.netio.watch(mut sv.poll, raw, raw + 16, !c.read_blocked, c.outbox.len() > 0)
+    sess.conns.push(c)
+}
+
+/// Closes an upstream socket and forgets it.
+fn close_upstream(mut sv: Server, move c: UpConn) needs { std.sys.Net, std.sys.Poll } {
+    let raw = c.fd.borrow().raw_fd().to_u64()
+    artery.netio.unwatch(mut sv.poll, raw)
+    let _ = sv.up_idx.remove(raw)
+    std.sys.Net.close_quiet(move c.fd)
+}
+
+/// The target is done (or gone): close the socket and end the stream.
+fn end_upstream(mut sv: Server, mut sess: Sess, move c: UpConn) needs { std.sys.Net, std.sys.Poll } {
+    end_stream(mut sess, c.stream)
+    close_upstream(mut sv, move c)
+}
+
+/// Takes the first connection `want` accepts out of the session.
+fn take_upconn(mut sess: Sess, want: |UpConn| -> bool) -> Option<UpConn> {
+    let items = sess.conns.view_linear()
+    for i in 0..items.len() {
+        if want(items[i]) {
+            return sess.conns.try_remove(i)
+        }
+    }
+    .None
+}
+
+/// The client closed a stream (BYE): drop everything that belongs to it.
+fn close_stream_sess(mut sv: Server, mut sess: Sess, sid: u16) needs { std.sys.Net, std.sys.Poll } {
+    if take_upconn(mut sess, |c: UpConn| c.stream == sid) is .Some(c) {
+        close_upstream(mut sv, move c)
+    }
+    let label = sess.label
+    let at = dial_index(sv, |p: PendDial| p.open.sid == sid && p.open.label == label)
+    match sv.dials.try_remove(at) {
+        .Some(p) => {
+            let PendDial { fd: fd, raw: raw, .. } = p
+            artery.netio.unwatch(mut sv.poll, raw)
+            std.sys.Net.close_quiet(move fd)
+        },
+        .None => (),
+    }
+    sv.lookups.retain(|o| !(o.sid == sid && o.label == label))
+    let _ = sess.heads.remove(sid)
+    let _ = sess.streams.remove(sid)
+    artery.sess.mark_done(mut sess.recv, sid)
+}
+
+/// Keeps stream bytes (and EOF) for a target that is not connected yet. False
+/// when this stream is not being opened.
+fn opening_append(mut sv: Server, label: str, sid: u16, data: [u8], eof: bool) -> bool {
+    for i in 0..sv.lookups.len() {
+        let cell = sv.lookups.slice_mut(i, i + 1)
+        if cell[0].sid == sid && cell[0].label == label {
+            cell[0].head.push_bytes(data)
+            cell[0].eof = cell[0].eof || eof
+            return true
+        }
+    }
+    match sv.dials.try_remove(dial_index(sv, |p: PendDial| p.open.sid == sid && p.open.label == label)) {
+        .Some(p) => {
+            p.open.head.push_bytes(data)
+            p.open.eof = p.open.eof || eof
+            sv.dials.push(p)
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Index of the first pending dial `want` accepts, std.u64.MAX when none.
+fn dial_index(sv: Server, want: |PendDial| -> bool) -> u64 {
+    let items = sv.dials.view_linear()
+    for i in 0..items.len() {
+        if want(items[i]) {
+            return i
+        }
+    }
+    std.u64.MAX
+}
+
+/// Writable poll event on a pending dial: connected, or refused.
+fn dial_event(mut sv: Server, raw: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let p = match sv.dials.try_remove(dial_index(sv, |d: PendDial| d.raw == raw)) {
+        .Some(v) => v,
+        .None => {
+            artery.netio.unwatch(mut sv.poll, raw)
+            return ()
+        },
+    }
+    let ok = try {
+        std.sys.Net.connect_finish(p.fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    finish_dial(mut sv, move p, ok)
+}
+
+/// Gives up on dials and lookups whose time is over. To the app that looks like
+/// a refused connection.
+fn sweep_openings(mut sv: Server, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    loop {
+        match sv.dials.try_remove(dial_index(sv, |d: PendDial| now >= d.until_ns)) {
+            .Some(p) => finish_dial(mut sv, move p, false),
+            .None => break (),
+        }
+    }
+    let n = sv.lookups.len()
+    for k in 0..n {
+        let i = n - 1 - k
+        if now < sv.lookups.view_of()[i].deadline_ns {
+            continue ()
+        }
+        if sv.lookups.try_remove(i) is .Some(o) {
+            artery.log.info("name lookup timed out: ${o.host}")
+            if sess_take(mut sv, o.label) is .Some(sess) {
+                open_failed(mut sess, o.sid, artery.wire.REASON_DIAL_FAIL)
+                release_held(mut sv, mut sess, false)
+                sess_put(mut sv, sess)
+            }
+        }
+    }
+}
+
+/// A dial ended: wire it up, or go on with the next address. A session that is
+/// gone by now only gets its socket closed.
+fn finish_dial(mut sv: Server, move p: PendDial, ok: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let PendDial { fd: fd, raw: raw, until_ns: _until, open: o } = p
+    artery.netio.unwatch(mut sv.poll, raw)
+    match sess_take(mut sv, o.label) {
+        .Some(sess) => {
+            if ok {
+                attach_upstream(mut sv, mut sess, move fd, move o)
+            } else {
+                std.sys.Net.close_quiet(move fd)
+                try_next(mut sv, mut sess, move o)
+            }
+            release_held(mut sv, mut sess, false)
+            sess_put(mut sv, sess)
+        },
+        .None => std.sys.Net.close_quiet(move fd),
+    }
+}
+
+/// How much target data may wait for the tunnel before reading pauses.
+fn downlink_cap(sess: Sess) -> u64 {
+    sess.send.window * std.num.max(sess.down_hint, 1) * 2
+}
+
+/// An upstream socket has something for us.
+fn read_upstream(mut sv: Server, raw: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let label = sv.up_idx.lookup(raw) ?? ""
+    let sess = match sess_take(mut sv, label) {
+        .Some(v) => v,
+        .None => {
+            let _ = sv.up_idx.remove(raw)
+            artery.netio.unwatch(mut sv.poll, raw)
+            return ()
+        },
+    }
+    if take_upconn(mut sess, |c: UpConn| c.fd.borrow().raw_fd().to_u64() == raw) is .Some(c) {
+        let sid = c.stream
+        let cap = downlink_cap(sess)
+        let at = sess.streams.ensure(sid, artery.sess.new_stream(sid))
+        let cells = sess.streams.values_view_mut()
+        if cells[at].buf.len() > cap {
+            c.read_blocked = true
+            settle_conn(mut sv, mut sess, move c)
+        } else {
+            let buf = std.bytes.Bytes.with_capacity(READ_CHUNK)
+            match artery.netio.read_some(c.fd, mut buf, READ_CHUNK) {
+                .Got => {
+                    cells[at].buf.push_bytes(buf.view_of())
+                    let full = artery.sess.stream_full(cells[at])
+                    sv.stats_down = sv.stats_down + buf.len()
+                    // admin (Track D1): per-key_id byte counters for the stats op.
+                    bump_psk_bytes(mut sv, key_id_from_label(label), 0, buf.len())
+                    if full {
+                        end_upstream(mut sv, mut sess, move c)
+                    } else {
+                        settle_conn(mut sv, mut sess, move c)
+                    }
+                },
+                .Wait => settle_conn(mut sv, mut sess, move c),
+                .Closed => end_upstream(mut sv, mut sess, move c),
+                .Failed => end_upstream(mut sv, mut sess, move c),
+            }
+        }
+    } else {
+        let _ = sv.up_idx.remove(raw)
+        artery.netio.unwatch(mut sv.poll, raw)
+    }
+    release_held(mut sv, mut sess, false)
+    sess_put(mut sv, sess)
+}
+
+/// An upstream socket can take more.
+fn flush_upstream(mut sv: Server, raw: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let label = sv.up_idx.lookup(raw) ?? ""
+    if sess_take(mut sv, label) is .Some(sess) {
+        if take_upconn(mut sess, |c: UpConn| c.fd.borrow().raw_fd().to_u64() == raw) is .Some(c) {
+            settle_conn(mut sv, mut sess, move c)
+        }
+        release_held(mut sv, mut sess, false)
+        sess_put(mut sv, sess)
+    }
+}
+
+/// Resumes reading from targets whose data the tunnel has caught up with.
+fn unblock_upstreams(mut sv: Server, mut sess: Sess) needs { std.sys.Net, std.sys.Poll } {
+    let low = downlink_cap(sess) / 2
+    loop {
+        let mut_sid: u16 = 0
+        let items = sess.conns.view_linear()
+        for i in 0..items.len() {
+            if items[i].read_blocked {
+                let waiting = match sess.streams.get_view(items[i].stream) {
+                    .Some(st) => st.buf.len(),
+                    .None => 0,
+                }
+                if waiting <= low {
+                    mut_sid = items[i].stream
+                    break ()
+                }
+            }
+        }
+        if mut_sid == 0 {
+            return ()
+        }
+        let sid = mut_sid
+        if take_upconn(mut sess, |c: UpConn| c.stream == sid) is .Some(c) {
+            c.read_blocked = false
+            settle_conn(mut sv, mut sess, move c)
+        }
+    }
+}
+
+test "v6 CONNECT target dials the textual address, not 0.0.0.0 (N-03)" {
+    // Server dial path: IpAddr.parse(t.host) — a parse failure used to fall
+    // back to stub_ip() = 0.0.0.0 and dial the server itself on the client's
+    // port (localhost SSRF), while the empty host slipped past the filter.
+    let hdr = std.bytes.Bytes.with_capacity(19)
+    hdr.push_byte(artery.socks5.ATYP_V6)
+    for i in 0..16 {
+        hdr.push_byte([0x20u8, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1][i])
+    }
+    hdr.push_u16_be(443)
+    let assert .Some(t) = artery.socks5.decode_target(hdr.view_of())
+    // The dial target parses to the requested v6, never the stub.
+    let ip = std.sys.IpAddr.parse(t.host) catch { std.Malformed { .. } => artery.config.stub_ip() }
+    assert std.sys.IpAddr.text(ip) == "2001:db8::1"
+    let dial = std.sys.SocketAddr.from_ip(ip, t.port)
+    assert std.sys.SocketAddr.text(dial) == "[2001:db8::1]:443"
+}

@@ -128,10 +128,6 @@ fn dead_row() -> ResolverJson {
     ResolverJson {}
 }
 
-fn dead_health() -> artery.balancer.ResolverHealth {
-    artery.balancer.ResolverHealth { addr: "", rtt_ms: 0, sent: 0, replies: 0, strikes: 0, cooldown_until_ns: 0, last_reply_ns: 0, outstanding: 0, throttle_until_ns: 0, bad_rcodes: 0, probe_streak: 0, bytes_reply: 0 }
-}
-
 /// Most recent per-second deltas as the live rates (0/0 before the first
 /// full second of the session).
 pub fn last_rates(hud: artery.hud.HudState) -> RateJson {
@@ -158,52 +154,33 @@ pub fn capped_samples(hud: artery.hud.HudState) -> Vec<SampleJson> {
 }
 
 /// Maps the HUD event ring onto snapshot events (newest last, capped at
-/// EVENTS_CAP) with a saturating wall-age in seconds per event.
-pub fn capped_events(hud: artery.hud.HudState, now_ns: u64) -> Vec<EventJson> {
+/// EVENTS_CAP). The rings run on the monotonic clock; `at_ns` is given as the
+/// wall time that corresponds to it.
+pub fn capped_events(hud: artery.hud.HudState, now_ns: u64, wall_ns: u64) -> Vec<EventJson> {
     let out = Vec.new<EventJson>()
     let n = hud.events.len()
     let start = if n > EVENTS_CAP { n - EVENTS_CAP } else { 0 }
     for i in start..n {
         let e = hud.events.get(i) catch { std.NotFound {} => dead_event() }
-        let age_s = artery.sess.ns_since(now_ns, e.at_ns) / 1_000_000_000
-        out.push(EventJson { kind: e.kind.clone(), at_ns: e.at_ns, age_s: age_s })
+        let age_ns = artery.sess.ns_since(now_ns, e.at_ns)
+        out.push(EventJson { kind: e.kind.clone(), at_ns: artery.sess.ns_since(wall_ns, age_ns), age_s: age_ns / 1_000_000_000 })
     }
     out
 }
 
-/// A row is alive when the pool would still pick it right now: neither in
-/// cooldown nor throttled (the same two gates `balancer.pick` applies; a
-/// resolver that has not been tried yet is alive — it is pickable).
-fn resolver_alive(r: artery.balancer.ResolverHealth, now_ns: u64) -> bool {
-    if now_ns < r.cooldown_until_ns {
-        return false
-    }
-    if now_ns < r.throttle_until_ns {
-        return false
-    }
-    true
-}
-
-/// A row's tunnel probe is OK when its e2e-probe failure streak is below the
-/// strike limit (a >= 3 streak means the timestamp-echo probe keeps failing —
-/// whitelist/redirect interference — and the balancer demoted the row).
-fn tunnel_ok_of(r: artery.balancer.ResolverHealth) -> bool {
-    r.probe_streak < artery.balancer.STRIKE_LIMIT
-}
-
 /// Maps balancer health onto snapshot resolver rows (pool order preserved).
+/// `alive`: neither cooling down nor throttled, so the pool may use it.
+/// `tunnel_ok`: answers from our own server have come back through it.
 pub fn resolver_rows(bal: artery.balancer.Balancer, now_ns: u64) -> Vec<ResolverJson> {
     let out = Vec.new<ResolverJson>()
-    let n = bal.resolvers.len()
-    for i in 0..n {
-        let r = bal.resolvers.get(i) catch { std.NotFound {} => dead_health() }
+    for r in bal.resolvers.view_of() {
         out.push(ResolverJson {
             addr: r.addr.clone()
             rtt_ms: r.rtt_ms
             rcode: 0
-            tunnel_ok: tunnel_ok_of(r)
+            tunnel_ok: r.proven
             max_query: 0
-            alive: resolver_alive(r, now_ns)
+            alive: artery.balancer.usable(r, now_ns)
         })
     }
     out
@@ -397,15 +374,17 @@ test "rings are capped at 120 samples and 8 events, newest last" {
     let last_s = snaps.get(119) ?? SampleJson {}
     assert last_s.up_bps == 100
     assert last_s.down_bps == 200
-    let evs = capped_events(mut_h, 200_000_000_000)
+    let evs = capped_events(mut_h, 200_000_000_000, 1_700_000_000_000_000_000)
     assert evs.len() == 8
     let last_e = evs.get(7) ?? EventJson {}
     assert last_e.kind == "failover"
-    assert last_e.at_ns == 11
+    // Event 11 happened 200 s minus 11 ns ago.
+    assert last_e.age_s == 199
+    assert last_e.at_ns == 1_700_000_000_000_000_000 - (200_000_000_000 - 11)
     // Empty HUD -> empty rings and zero rates (never traps).
     let fresh = artery.hud.new_state()
     assert capped_samples(fresh).len() == 0
-    assert capped_events(fresh, 0).len() == 0
+    assert capped_events(fresh, 0, 0).len() == 0
     let zero = last_rates(fresh)
     assert zero.up_bps == 0
     assert zero.down_bps == 0
@@ -425,30 +404,23 @@ test "resolver rows report pool health honestly" {
     let now: u64 = 1_000_000_000_000
     let rows = resolver_rows(bal, now)
     assert rows.len() == 2
-    let r0 = rows.get(0) ?? ResolverJson {}
-    assert r0.addr == "8.8.8.8:53"
-    assert r0.alive
-    assert r0.tunnel_ok
-    assert r0.rcode == 0
-    assert r0.max_query == 0
-    // Three timeouts -> cooldown -> not alive; the untouched peer stays alive.
-    let mut_bal = bal
-    artery.balancer.on_timeout(mut mut_bal, 0, now)
-    artery.balancer.on_timeout(mut mut_bal, 0, now)
-    artery.balancer.on_timeout(mut mut_bal, 0, now)
-    let cooled = resolver_rows(mut_bal, now)
-    let c0 = cooled.get(0) ?? ResolverJson {}
-    assert !c0.alive
-    let c1 = cooled.get(1) ?? ResolverJson {}
-    assert c1.alive
-    // Three failed e2e probes -> demoted -> tunnel_ok false.
-    artery.balancer.on_probe_fail(mut mut_bal, 1)
-    artery.balancer.on_probe_fail(mut mut_bal, 1)
-    artery.balancer.on_probe_fail(mut mut_bal, 1)
-    let demoted = resolver_rows(mut_bal, now)
-    let d1 = demoted.get(1) ?? ResolverJson {}
-    assert d1.alive
-    assert !d1.tunnel_ok
+    assert rows[0].addr == "8.8.8.8:53"
+    assert rows[0].alive
+    // Nothing has come back through it yet, so nothing is claimed.
+    assert !rows[0].tunnel_ok
+    artery.balancer.on_reply(mut bal, 0, 38, now)
+    artery.balancer.on_reply(mut bal, 1, 50, now)
+    assert resolver_rows(bal, now)[0].tunnel_ok
+    assert resolver_rows(bal, now)[0].rtt_ms == 38
+    // Three queries lost in silence: cooling down. The other one is untouched.
+    for _ in 0..3 {
+        let _ = artery.balancer.on_lost(mut bal, 0, now + 1, now + 2)
+    }
+    let after = resolver_rows(bal, now + 2)
+    assert !after[0].alive
+    assert !after[0].tunnel_ok
+    assert after[1].alive
+    assert after[1].tunnel_ok
 }
 
 test "listener rows follow the configured listeners" {

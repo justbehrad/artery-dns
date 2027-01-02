@@ -1,0 +1,534 @@
+/// The app side of the client: local SOCKS5 and HTTP proxy connections.
+///
+/// Same namespace as client.blood. A connection says where it wants to go
+/// (SOCKS5 request, HTTP CONNECT, or a plain http:// request), and is then
+/// either a tunnel stream or, when the split rules say so, a direct connection
+/// (client_direct.blood).
+///
+/// Success is reported to the app at once, before the server has reached the
+/// target: waiting for it would cost every connection one more round trip
+/// through the DNS. A target that cannot be reached shows as a connection that
+/// closes right away.
+///
+/// Every path through this file ends in `settle_app`, which writes what the app
+/// is owed, closes what is finished, and sets the poll interest.
+namespace artery.client
+
+/// An app has this long to say where it wants to go, and this many bytes.
+pub const HANDSHAKE_NS: u64 = 30_000_000_000
+pub const HANDSHAKE_BYTES: u64 = 65_536
+
+/// A finished connection waits this long for the app to close its side.
+pub const LINGER_NS: u64 = 2_000_000_000
+
+/// App connections at once.
+pub const MAX_CONNS: u64 = 1024
+
+/// Bytes waiting for an app that does not read: above the first the server is
+/// asked to pause the stream, below the second to go on. At the limit the app
+/// is disconnected.
+pub const APP_PAUSE: u64 = 1_048_576
+pub const APP_RESUME: u64 = 262_144
+pub const APP_LIMIT: u64 = 33_554_432
+
+/// Bytes read from an app in one go.
+pub const READ_CHUNK: u64 = 16_384
+
+// SOCKS5 reply codes (RFC 1928).
+const SOCKS_FAILED: u8 = 1
+const SOCKS_REFUSED: u8 = 5
+const SOCKS_BAD_COMMAND: u8 = 7
+const SOCKS_BAD_ADDRESS: u8 = 8
+
+/// Where an app connection is in its life.
+@derive(Copy, std.Eq)
+pub enum Phase {
+    /// SOCKS5: waiting for the greeting, the password, the request.
+    Greeting
+    Password
+    Request
+    /// HTTP: waiting for a complete request head.
+    Head
+    /// Waiting for a direct connection to its target.
+    Dialing
+    /// Bytes flow through tunnel stream `stream`.
+    Relay
+    /// Everything was said: write what is left, then close.
+    Closing
+}
+
+pub struct Conn {
+    pub raw: u64
+    pub fd: std.os.Fd
+    pub http: bool
+    pub phase: Phase
+    /// When the phase with a time limit began.
+    pub since_ns: u64
+    pub inbox: std.bytes.Bytes
+    pub outbox: std.bytes.Bytes
+    /// Tunnel stream, 0 = none.
+    pub stream: u16
+    /// The app has finished sending.
+    pub read_closed: bool
+    /// Reading is paused: the tunnel has enough of this stream to send.
+    pub read_blocked: bool
+    /// Our last byte went out and the write side is shut.
+    pub shut: bool
+}
+
+// ---- taking connections ----
+
+/// Accepts everything that waits on the SOCKS or the HTTP listener.
+fn accept_apps(mut cl: Client, http: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let fd = try {
+            if http { std.sys.Net.accept_nonblocking(cl.http_listener)? } else { std.sys.Net.accept_nonblocking(cl.listener)? }
+        } catch {
+            std.sys.IoError { .. } => return ()
+        }
+        if cl.conns.len() >= MAX_CONNS {
+            std.sys.Net.close_quiet(move fd)
+            continue ()
+        }
+        std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => () }
+        let raw = fd.borrow().raw_fd().to_u64()
+        let c = Conn { raw: raw, fd: fd, http: http, phase: if http { Phase.Head } else { Phase.Greeting }, since_ns: now_ns(), inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), stream: 0, read_closed: false, read_blocked: false, shut: false }
+        settle_app(mut cl, move c)
+    }
+}
+
+/// Takes the first connection `want` accepts out of the table.
+fn take_conn_where(mut cl: Client, want: |Conn| -> bool) -> Option<Conn> {
+    let items = cl.conns.view_linear()
+    for i in 0..items.len() {
+        if want(items[i]) {
+            return cl.conns.try_remove(i)
+        }
+    }
+    .None
+}
+
+/// Readiness of an app socket.
+fn app_event(mut cl: Client, raw: u64, readable: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let c = match take_conn_where(mut cl, |x: Conn| x.raw == raw) {
+        .Some(v) => v,
+        .None => {
+            artery.netio.unwatch(mut cl.poll, raw)
+            return ()
+        },
+    }
+    if readable && !c.read_closed {
+        if c.phase == Phase.Relay && stream_waiting(cl, c.stream) > stream_cap(cl) {
+            c.read_blocked = true
+        } else {
+            match artery.netio.read_some(c.fd, mut c.inbox, READ_CHUNK) {
+                .Got => app_bytes(mut cl, mut c),
+                .Closed => {
+                    c.read_closed = true
+                    app_finished(mut cl, mut c)
+                },
+                .Wait => (),
+                .Failed => {
+                    close_app(mut cl, move c)
+                    return ()
+                },
+            }
+        }
+    }
+    settle_app(mut cl, move c)
+}
+
+/// Bytes arrived from the app: a step of the handshake, or stream data.
+fn app_bytes(mut cl: Client, mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    loop {
+        let before = c.phase
+        match c.phase {
+            .Greeting => socks_greeting(cl, mut c),
+            .Password => socks_password(cl, mut c),
+            .Request => socks_request(mut cl, mut c),
+            .Head => http_head(mut cl, mut c),
+            .Relay => app_to_stream(mut cl, mut c),
+            .Closing => c.inbox.clear(),
+            .Dialing => (), // not read, so nothing to do
+        }
+        if c.phase == before {
+            break ()
+        }
+    }
+    let waiting = c.phase != Phase.Relay && c.phase != Phase.Dialing && c.phase != Phase.Closing
+    if waiting && c.inbox.len() > HANDSHAKE_BYTES {
+        finish(mut c)
+    }
+}
+
+/// The app closed its sending side.
+fn app_finished(mut cl: Client, mut c: Conn) {
+    if c.phase == Phase.Relay {
+        // Not the end: the target may still have a lot to say.
+        if cl.streams.contains(c.stream) {
+            let at = cl.streams.ensure(c.stream, artery.sess.new_stream(c.stream))
+            let cells = cl.streams.values_view_mut()
+            cells[at].eof_pending = true
+        }
+    } else if c.phase != Phase.Dialing {
+        finish(mut c)
+    }
+}
+
+/// Nothing more to say to this app after what is in the outbox.
+fn finish(mut c: Conn) {
+    c.phase = Phase.Closing
+    c.since_ns = 0
+    c.inbox.clear()
+}
+
+/// Writes what the app is owed, then closes the connection or puts it back.
+fn settle_app(mut cl: Client, move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let gone = artery.netio.write_out(c.fd, mut c.outbox) is .Failed
+    if gone || c.outbox.len() > APP_LIMIT {
+        close_app(mut cl, move c)
+        return ()
+    }
+    if c.phase == Phase.Closing {
+        if c.outbox.len() == 0 && !c.shut {
+            // Shut down, then wait for the app's own close: closing a socket
+            // that still has unread bytes cuts off what was just written.
+            std.sys.Net.shutdown_write(c.fd) catch { std.sys.IoError { .. } => () }
+            c.shut = true
+            c.since_ns = now_ns()
+        }
+        if c.shut && c.read_closed {
+            close_app(mut cl, move c)
+            return ()
+        }
+    }
+    if c.stream != 0 {
+        artery.sess.hold_stream(mut cl.recv, c.stream, c.outbox.len(), APP_PAUSE, APP_RESUME)
+    }
+    let read = !c.read_closed && !c.read_blocked && c.phase != Phase.Dialing
+    artery.netio.watch(mut cl.poll, c.raw, c.raw + TOKEN_BASE, read, c.outbox.len() > 0)
+    cl.conns.push(c)
+}
+
+/// Closes an app connection. A stream that has not ended by itself is over with
+/// it, and the server is told.
+fn close_app(mut cl: Client, move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    artery.netio.unwatch(mut cl.poll, c.raw)
+    std.sys.Net.close_quiet(move c.fd)
+    if c.stream != 0 {
+        let now = now_ns()
+        if cl.established && !artery.sess.is_done(cl.recv, c.stream) {
+            say_bye(mut cl, c.stream, now)
+        }
+        forget_stream(mut cl, c.stream)
+        artery.hud.event(mut cl.hud_state, "stream-close", now)
+    }
+}
+
+/// Ends connections that take too long to say what they want, or to close.
+fn sweep_apps(mut cl: Client, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        match take_conn_where(mut cl, |c: Conn| overstayed(c, now)) {
+            .Some(c) => close_app(mut cl, move c),
+            .None => break (),
+        }
+    }
+}
+
+fn overstayed(c: Conn, now: u64) -> bool {
+    match c.phase {
+        .Relay => false,
+        .Dialing => false, // the dial has its own deadline
+        .Closing => c.shut && now >= c.since_ns + LINGER_NS,
+        _ => now >= c.since_ns + HANDSHAKE_NS,
+    }
+}
+
+// ---- SOCKS5 ----
+
+fn socks_greeting(cl: Client, mut c: Conn) {
+    if c.inbox.len() > 0 && c.inbox.view_of()[0] != artery.socks5.VER {
+        finish(mut c) // not SOCKS5
+        return ()
+    }
+    let n = match artery.socks5.parse_greeting(c.inbox.view_of()) {
+        .Some(v) => v,
+        .None => return (),
+    }
+    let method = socks_method(c.inbox.view_of(), cl.cfg.socks_user.len() > 0)
+    c.inbox.consume(n)
+    c.outbox.push_byte(artery.socks5.VER)
+    c.outbox.push_byte(method)
+    if method == artery.socks5.METHOD_NONE_ACCEPTABLE {
+        finish(mut c)
+    } else {
+        c.phase = if method == artery.socks5.METHOD_USERPASS { Phase.Password } else { Phase.Request }
+    }
+}
+
+/// The method to answer a greeting with. With a password configured, nothing
+/// but the password will do. Without one, an app that only offers a password is
+/// let in with any: some apps always send one.
+fn socks_method(greeting: [u8], need_password: bool) -> u8 {
+    let offered = greeting[2..2 + greeting[1].to_u64()].to_vec()
+    if !need_password && offered.contains(artery.socks5.METHOD_NOAUTH) {
+        return artery.socks5.METHOD_NOAUTH
+    }
+    if offered.contains(artery.socks5.METHOD_USERPASS) {
+        return artery.socks5.METHOD_USERPASS
+    }
+    artery.socks5.METHOD_NONE_ACCEPTABLE
+}
+
+test "a configured SOCKS password is required, not just offered" {
+    assert socks_method([5u8, 1, 0], false) == 0
+    assert socks_method([5u8, 2, 0, 2], false) == 0
+    assert socks_method([5u8, 1, 2], false) == 2
+    // This used to be answered with "no password needed".
+    assert socks_method([5u8, 1, 0], true) == 0xFF
+    assert socks_method([5u8, 2, 0, 2], true) == 2
+    assert socks_method([5u8, 0], false) == 0xFF
+}
+
+fn socks_password(cl: Client, mut c: Conn) {
+    if c.inbox.len() > 0 && c.inbox.view_of()[0] != 1 {
+        finish(mut c)
+        return ()
+    }
+    let got = match artery.socks5.parse_auth(c.inbox.view_of()) {
+        .Some(v) => v,
+        .None => return (),
+    }
+    c.inbox.consume(got.0)
+    let ok = password_ok(cl.cfg, got.1, got.2)
+    let reply = artery.socks5.build_auth_reply(ok)
+    c.outbox.push_bytes(reply.view_of())
+    if ok {
+        c.phase = Phase.Request
+    } else {
+        finish(mut c)
+    }
+}
+
+/// Whether these credentials open the local proxies (no user configured = open).
+fn password_ok(cfg: artery.config.ClientConfig, user: str, pass: str) -> bool {
+    cfg.socks_user.len() == 0 || (std.Redacted.new(cfg.socks_user.clone()).eq_str(user) && std.Redacted.new(cfg.socks_pass.clone()).eq_str(pass))
+}
+
+fn socks_request(mut cl: Client, mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let buf = c.inbox.view_of()
+    if buf.len() < 4 {
+        return ()
+    }
+    let refusal = if buf[0] != artery.socks5.VER {
+        SOCKS_FAILED
+    } else if buf[1] != artery.socks5.CMD_CONNECT {
+        SOCKS_BAD_COMMAND
+    } else if buf[3] != artery.socks5.ATYP_V4 && buf[3] != artery.socks5.ATYP_DOMAIN && buf[3] != artery.socks5.ATYP_V6 {
+        SOCKS_BAD_ADDRESS
+    } else {
+        0
+    }
+    if refusal != 0 {
+        // Waiting for more bytes would leave the app hanging.
+        let reply = artery.socks5.build_reply_code(refusal)
+        c.outbox.push_bytes(reply.view_of())
+        finish(mut c)
+        return ()
+    }
+    let req = match artery.socks5.parse_request(buf) {
+        .Some(v) => v,
+        .None => return (),
+    }
+    c.inbox.consume(req.0)
+    open_for(mut cl, mut c, req.1)
+}
+
+// ---- HTTP ----
+
+fn http_head(mut cl: Client, mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    // Only a complete head can be judged; the password may be in its last line.
+    if !artery.httpproxy.is_complete(c.inbox.view_of()) {
+        return ()
+    }
+    let req = match artery.httpproxy.parse_request(c.inbox.view_of()) {
+        .Some(v) => v,
+        .None => {
+            http_say(mut c, artery.httpproxy.build_error(400, "Bad Request"))
+            return ()
+        },
+    }
+    if req.is_pac {
+        // Not a proxy request: it only tells where the proxy is.
+        let body = artery.httpproxy.build_pac_response(pac_for(cl.cfg, req.host))
+        http_say(mut c, body)
+        return ()
+    }
+    if cl.cfg.socks_user.len() > 0 && !artery.httpproxy.proxy_auth_ok(c.inbox.view_of(), cl.cfg.socks_user, cl.cfg.socks_pass) {
+        http_say(mut c, artery.httpproxy.build_proxy_auth_reply())
+        return ()
+    }
+    c.inbox.consume(req.consumed)
+    if req.is_forward {
+        // The head goes out in its rewritten form, ahead of the body bytes.
+        let whole = std.bytes.Bytes.new()
+        whole.push_str(req.rewrite_head)
+        whole.push_bytes(c.inbox.view_of())
+        c.inbox = whole
+    }
+    open_for(mut cl, mut c, target_from_http(req.target))
+    if !req.is_forward && c.phase == Phase.Relay {
+        let reply = artery.httpproxy.build_connect_reply(true)
+        c.outbox.push_bytes(reply.view_of())
+    }
+}
+
+fn http_say(mut c: Conn, reply: std.bytes.Bytes) {
+    c.outbox.push_bytes(reply.view_of())
+    finish(mut c)
+}
+
+/// The PAC file for a browser that reached us as `via` (its Host header). Behind
+/// a wildcard listener that name is the only address known to work for it.
+fn pac_for(cfg: artery.config.ClientConfig, via: str) -> str {
+    let p = artery.config.parse_host_port(cfg.socks_listen, 1080) ?? (artery.config.stub_ip(), 1080u16)
+    let text = std.sys.IpAddr.text(p.0)
+    let host = if (text == "0.0.0.0" || text == "::") && via.len() > 0 { via.clone() } else { text }
+    artery.httpproxy.pac_js(host, p.1)
+}
+
+// ---- where to ----
+
+/// Sends a connection on its way to `t`, through the tunnel or directly.
+fn open_for(mut cl: Client, mut c: Conn, t: artery.socks5.Target) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if t.atyp == artery.socks5.ATYP_DOMAIN && t.host.len() == 0 {
+        open_refused(mut c)
+        return ()
+    }
+    if !artery.rules.decide(cl.rules, cl.rules_default, t.host, v4_of_target(t), v6_of_target(t)) {
+        open_direct(mut cl, mut c, t)
+        return ()
+    }
+    let sid = match artery.sess.alloc_id(mut cl.ids) {
+        .Some(v) => v,
+        .None => {
+            // Used up; the session is replaced as soon as nothing uses it.
+            open_refused(mut c)
+            return ()
+        },
+    }
+    let st = artery.sess.new_stream(sid)
+    let head = artery.socks5.encode_target(t)
+    st.buf.push_bytes(head.view_of())
+    cl.streams.insert(sid, st)
+    c.stream = sid
+    c.phase = Phase.Relay
+    if !c.http {
+        let reply = artery.socks5.build_reply(true)
+        c.outbox.push_bytes(reply.view_of())
+    }
+    let now = now_ns()
+    cl.stats.streams_opened = cl.stats.streams_opened + 1
+    artery.hud.event(mut cl.hud_state, "stream-open", now)
+    artery.polling.on_activity(mut cl.polls, now, cl.cfg.idle_poll_ms)
+}
+
+/// Tells the app that its target cannot be reached.
+fn open_refused(mut c: Conn) {
+    if c.http {
+        http_say(mut c, artery.httpproxy.build_connect_reply(false))
+    } else {
+        let reply = artery.socks5.build_reply_code(SOCKS_REFUSED)
+        c.outbox.push_bytes(reply.view_of())
+        finish(mut c)
+    }
+}
+
+fn v4_of_target(t: artery.socks5.Target) -> Option<[u8; 4]> {
+    if t.atyp == artery.socks5.ATYP_V4 { artery.rules.v4_from_dotted(t.host) } else { .None }
+}
+
+fn v6_of_target(t: artery.socks5.Target) -> Option<[u8; 16]> {
+    if t.atyp == artery.socks5.ATYP_V6 { .Some(t.v6) } else { .None }
+}
+
+/// The SOCKS form of an HTTP target, so that both listeners share one path. A
+/// name may be a textual address here.
+fn target_from_http(t: artery.httpproxy.HttpTarget) -> artery.socks5.Target {
+    let parsed: Option<std.sys.IpAddr> = try { Option.Some(std.sys.IpAddr.parse(t.host)?) } catch { std.Malformed { .. } => Option.None }
+    match parsed {
+        .Some(.V4(_)) => artery.socks5.Target { atyp: artery.socks5.ATYP_V4, host: t.host.clone(), v6: [0u8; 16], port: t.port },
+        .Some(.V6(v6)) => artery.socks5.Target { atyp: artery.socks5.ATYP_V6, host: "", v6: v6.octets(), port: t.port },
+        .None => artery.socks5.Target { atyp: artery.socks5.ATYP_DOMAIN, host: t.host.clone(), v6: [0u8; 16], port: t.port },
+    }
+}
+
+priv fn of(host: str) -> artery.socks5.Target {
+    target_from_http(artery.httpproxy.HttpTarget { host: host.clone(), port: 80 })
+}
+
+test "HTTP targets become SOCKS targets" {
+    assert of("192.0.2.7").atyp == artery.socks5.ATYP_V4
+    let six = of("2001:db8::1")
+    assert six.atyp == artery.socks5.ATYP_V6
+    assert six.v6[0] == 0x20
+    assert six.v6[15] == 1
+    assert of("example.com").atyp == artery.socks5.ATYP_DOMAIN
+}
+
+// ---- stream bytes ----
+
+/// How much of one stream may wait for the tunnel before reading pauses.
+fn stream_cap(cl: Client) -> u64 {
+    std.num.max(cl.send.window * cl.mtu * 2, READ_CHUNK)
+}
+
+fn stream_waiting(cl: Client, sid: u16) -> u64 {
+    match cl.streams.get_view(sid) {
+        .Some(st) => st.buf.len(),
+        .None => 0,
+    }
+}
+
+/// App bytes into the stream. Bytes for a stream the server has ended already
+/// go nowhere.
+fn app_to_stream(mut cl: Client, mut c: Conn) {
+    if c.inbox.len() > 0 && cl.streams.contains(c.stream) {
+        let at = cl.streams.ensure(c.stream, artery.sess.new_stream(c.stream))
+        let cells = cl.streams.values_view_mut()
+        cells[at].buf.push_bytes(c.inbox.view_of())
+        if artery.sess.stream_full(cells[at]) {
+            cells[at].eof_pending = true
+            c.read_closed = true
+        }
+    }
+    c.inbox.clear()
+}
+
+/// Resumes reading from an app whose bytes the tunnel has caught up with.
+fn unblock_conn(mut cl: Client, sid: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if stream_waiting(cl, sid) > stream_cap(cl) / 2 {
+        return ()
+    }
+    if take_conn_where(mut cl, |c: Conn| c.stream == sid && c.read_blocked) is .Some(c) {
+        c.read_blocked = false
+        settle_app(mut cl, move c)
+    }
+}
+
+/// Stream bytes from the server for the app behind `sid`. EOF means that the
+/// target is done and closed.
+fn push_to_conn(mut cl: Client, sid: u16, data: [u8], eof: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match take_conn_where(mut cl, |c: Conn| c.stream == sid) {
+        .Some(c) => {
+            c.outbox.push_bytes(data)
+            if eof {
+                // Nobody is left to read what the app still sends.
+                let _ = cl.streams.remove(sid)
+                finish(mut c)
+            }
+            settle_app(mut cl, move c)
+        },
+        .None => forget_stream(mut cl, sid),
+    }
+}

@@ -55,7 +55,7 @@ pub struct SavedHistory {
 pub const MIN_PROBE: u64 = 24
 
 /// Datagram header in front of a PING's echo bytes: kind(1) seq(4).
-const PING_HEADER: u64 = 5
+const PING_HEADER: u64 = 1
 
 /// One blocking probe exchange: send `query` to `addr`, wait up to
 /// `timeout_ms` for a DNS reply. Returns (got_reply, reply_bytes, rtt_ms).
@@ -124,24 +124,14 @@ fn exchange(udp: std.os.Fd, addr: std.sys.SocketAddr, query: [u8], timeout_ms: u
     (mut_ok, got, mut_rtt)
 }
 
-/// Builds a tunnel query (v2 framing: key_id | seq | ciphertext in the QNAME).
-fn build_tunnel_query(key_id: u8, cid: [u8; 5], cid_label: str, keys: artery.cryptoutil.SessionKeys, d: artery.wire.Datagram, domain: str, budget: u64) -> Option<std.bytes.Bytes> needs { std.sys.Random } {
-    let body = artery.wire.encode(d)
-    if body.len() > budget {
-        // Caller asked for a datagram that cannot fit the per-domain budget.
+/// Builds a tunnel query; .None when the datagram does not fit the domain.
+fn build_tunnel_query(key_id: u8, cid: [u8; 5], keys: artery.cryptoutil.SessionKeys, d: artery.wire.Datagram, domain: str, budget: u64) -> Option<std.bytes.Bytes> needs { std.sys.Random } {
+    if artery.wire.encode(d).len() > budget {
         return .None
     }
-    let blob = artery.cryptoutil.seal_up(keys, cid, d.seq, body.view_of())
-    let framed = std.bytes.Bytes.with_capacity(5 + blob.len())
-    framed.push_byte(key_id)
-    framed.push_u32_be(d.seq)
-    framed.push_bytes(blob.view_of())
-    let payload_b32 = artery.b32.encode(framed.view_of())
-    let name = std.bytes.Bytes.new()
-    artery.dnsmsg.push_qname(mut name, cid_label, payload_b32, domain, 253)
-    let qid_bytes = artery.cryptoutil.random_bytes(2) catch { _ => Vec.filled<u8>(2, 66u8) }
-    let qid = (((qid_bytes.get(0) ?? 66u8).to_u64() << 8) | (qid_bytes.get(1) ?? 66u8).to_u64()).to_u16()
-    Option.Some(artery.dnsmsg.build_query(qid, name.view_of(), 1232))
+    let name = artery.frame.seal_query(keys, key_id, cid, d, artery.dnsauth.zone_wire(domain).view_of(), 0)
+    let r = artery.cryptoutil.random_bytes(2) catch { _ => Vec.filled<u8>(2, 66u8) }
+    Option.Some(artery.dnsmsg.build_query(((r[0].to_u64() << 8) | r[1].to_u64()).to_u16(), name.view_of(), 1232))
 }
 
 /// Extracts and opens a downlink datagram from a TXT answer. Tests every TXT
@@ -156,32 +146,10 @@ fn open_reply(keys: artery.cryptoutil.SessionKeys, cid: [u8; 5], reply: [u8], ex
     if ans.rcode != artery.dnsmsg.RCODE_NOERROR {
         return .None
     }
-    for ti in 0..ans.txts.len() {
-        let txt = ans.txts.get(ti) ?? Vec.new()
-        if txt.len() < 4 + artery.cryptoutil.TAG_LEN {
-            continue ()
-        }
-        let seq = ((txt[0].to_u64() << 24) | (txt[1].to_u64() << 16) | (txt[2].to_u64() << 8) | txt[3].to_u64()).to_u32()
-        let blob = Vec.new<u8>()
-        for i in 4..txt.len() {
-            blob.push(txt[i])
-        }
-        let plain = artery.cryptoutil.open_down(keys, cid, seq, blob.view_of())
-        let bytes = match plain {
+    for txt in ans.txts.view_of() {
+        let d = match artery.frame.open_answer(keys, cid, txt.view_of()) {
             .Some(v) => v,
             .None => continue (),
-        }
-        let dg: Option<artery.wire.Datagram> = try {
-            Option.Some(artery.wire.decode(bytes.view_of())?)
-        } catch {
-            std.Malformed { .. } => Option.None
-        }
-        let d = match dg {
-            .Some(v) => v,
-            .None => continue (),
-        }
-        if d.seq != seq {
-            continue ()
         }
         if expect_ts > 0 {
             if d.kind != artery.wire.KIND_HELLO_ACK {
@@ -321,15 +289,7 @@ fn probe_one(udp: std.os.Fd, addr: std.sys.SocketAddr, move addr_str: str, domai
     let rnd = artery.cryptoutil.random_bytes(6) catch { _ => Vec.filled<u8>(6, 1u8) }
     let rnd_label = artery.b32.encode(rnd.view_of())
     let name = std.bytes.Bytes.new()
-    name.push_byte(rnd_label.len().to_u8())
-    name.push_str(rnd_label)
-    for label in domain.split(".") {
-        if label.len() > 0 {
-            name.push_byte(label.len().to_u8())
-            name.push_str(label)
-        }
-    }
-    name.push_byte(0)
+    artery.dnsmsg.push_name(mut name, "${rnd_label}.${domain}")
     let plain_q = artery.dnsmsg.build_query(0x1111, name.view_of(), 1232)
     let plain = exchange(udp, addr, plain_q.view_of(), timeout_ms)
     if plain.0 {
@@ -339,18 +299,15 @@ fn probe_one(udp: std.os.Fd, addr: std.sys.SocketAddr, move addr_str: str, domai
         mut_res.rcode = ans.rcode
     }
     // 2. e2e probe: encrypted HELLO with the probe flag; HELLO_ACK must echo our ts.
-    // All encrypted probe datagrams share one per-probe sequence space driven by
-    // the session machinery (artery.sess.SendState): the HELLO consumes seq 1 and
-    // the MTU PINGs allocate the following numbers, so the uplink AEAD
-    // (nonce = cid || seq) never repeats within a probe session.
-    let mut_probe = artery.sess.new_send(16)
+    // Every probe gets its own session id and every datagram its own number, so
+    // the uplink AEAD (nonce = cid || seq) never repeats.
+    let mut_seq: u32 = 1
     let cid_bytes = artery.cryptoutil.new_cid() catch { _ => [1u8; 5] }
     let cid = cid_bytes
     let keys = artery.cryptoutil.derive_keys(psk, cid) catch { _ => return mut_res }
-    let cid_label = artery.b32.encode(cid)
     let now_ms = (std.time.wall_ns() / 1_000_000).to_u64()
-    let hello = artery.wire.make_hello(artery.sess.alloc_seq(mut mut_probe), now_ms, artery.wire.HELLO_FLAG_PROBE, 1232)
-    let e2e_q = build_tunnel_query(key_id, cid, cid_label, keys, hello, domain, artery.config.uplink_budget(domain))
+    let hello = artery.wire.make_hello(mut_seq, now_ms, artery.wire.HELLO_FLAG_PROBE, 1232)
+    let e2e_q = build_tunnel_query(key_id, cid, keys, hello, domain, artery.config.uplink_budget(domain))
     if e2e_q is .Some(q) {
         let e2e = exchange(udp, addr, q.view_of(), timeout_ms)
         if e2e.0 {
@@ -365,9 +322,7 @@ fn probe_one(udp: std.os.Fd, addr: std.sys.SocketAddr, move addr_str: str, domai
             }
         }
     }
-    // 3. MTU probe: binary-search the largest echoed PING payload. Probes are
-    // stateless per exchange, but their sequence numbers come from the same
-    // SendState (make_ping tracks them in flight exactly like DATA).
+    // 3. MTU probe: binary-search the largest echoed PING payload.
     if mut_res.tunnel_ok {
         let budget = artery.config.uplink_budget(domain)
         let mut_lo: u64 = 0
@@ -375,8 +330,9 @@ fn probe_one(udp: std.os.Fd, addr: std.sys.SocketAddr, move addr_str: str, domai
         while mut_lo < mut_hi {
             let mid = (mut_lo + mut_hi + 1) / 2
             let echo = Vec.filled<u8>(mid, 7u8)
-            let ping = artery.sess.make_ping(mut mut_probe, echo, 0)
-            let ping_q = build_tunnel_query(key_id, cid, cid_label, keys, ping, domain, budget)
+            mut_seq = mut_seq + 1
+            let ping = artery.sess.make_ping(mut_seq, echo)
+            let ping_q = build_tunnel_query(key_id, cid, keys, ping, domain, budget)
             if ping_q is .None {
                 mut_hi = mid - 1
                 continue ()

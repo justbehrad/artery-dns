@@ -149,6 +149,12 @@ pub fn take_framed_reply(inbox: std.bytes.Bytes) -> Option<(std.bytes.Bytes, u64
     .Some((msg, total))
 }
 
+/// Whether a query with this key may be relayed: it is not pending already, and
+/// there is room.
+pub fn can_take(pending: Map<str, DnsPending>, key: str) -> bool {
+    !pending.contains(key) && pending.len() < PENDING_CAP
+}
+
 /// Inserts a pending entry unless the key is already live (a stub
 /// retransmitting the same addr|qid must not open a second stream) or the
 /// table is at capacity. Returns true when the entry was inserted.
@@ -237,7 +243,7 @@ test "query id extraction" {
 test "framing through a fake stream pipeline" {
     // A query -> framed -> (stream) -> complete_frame -> payload == original.
     let name = std.bytes.Bytes.new()
-    artery.dnsmsg.push_qname(mut name, "abcdefgh", "mzxw6ytb", "t.example.com", 252)
+    artery.dnsmsg.push_name(mut name, "abcdefgh.mzxw6ytb.t.example.com")
     let q = artery.dnsmsg.build_query(0x1234, name.view_of(), 1232)
     assert is_query(q.view_of())
     let framed = frame_dns_query(q.view_of())

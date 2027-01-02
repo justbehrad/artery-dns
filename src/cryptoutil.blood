@@ -1,12 +1,12 @@
-/// Session key derivation and the AEAD envelope (protocol v2).
+/// Session key derivation and the AEAD envelope (protocol v3).
 ///
 /// One pre-shared key (32 bytes) plus a per-session random 5-byte cid (session id,
 /// carried in the QNAME) derive two direction keys with keyed BLAKE2b:
 ///
-///   k_up   = BLAKE2b(key = psk, "artery/v2/up"   || 0x02 || cid, 32B)
-///   k_down = BLAKE2b(key = psk, "artery/v2/down" || 0x02 || cid, 32B)
+///   k_up   = BLAKE2b(key = psk, "artery/v3/up"   || 0x03 || cid, 32B)
+///   k_down = BLAKE2b(key = psk, "artery/v3/down" || 0x03 || cid, 32B)
 ///
-/// The protocol version byte is bound into the KDF, so v1 and v2 peers can never
+/// The protocol version byte is bound into the KDF, so peers of different versions can never
 /// interoperate by accident (downgrade protection by construction).
 ///
 /// Packets are sealed with AES-256-GCM (hardware accelerated in std.crypto). The
@@ -17,7 +17,7 @@
 /// redirecting a packet without the PSK fails the GCM tag, which is what makes
 /// scanner probes meaningful.
 ///
-/// `key_id` derives one stable byte from the PSK; v2 framing carries it so a
+/// `key_id` derives one stable byte from the PSK; the query name carries it so a
 /// multi-PSK server can pick the right key before decrypting.
 namespace artery.cryptoutil
 
@@ -55,8 +55,8 @@ fn derive_bytes(psk: [u8], tag: str, cid: [u8; 5]) -> Vec<u8> fails { std.crypto
 /// Derives both direction keys from the PSK and the session cid. Only fails if the
 /// crypto service rejects a valid-length key (never in practice).
 pub fn derive_keys(psk: [u8], cid: [u8; 5]) -> SessionKeys fails { std.crypto.AeadError, std.crypto.Blake2bError } {
-    let up = derive_bytes(psk, "artery/v2/up", cid)?
-    let down = derive_bytes(psk, "artery/v2/down", cid)?
+    let up = derive_bytes(psk, "artery/v3/up", cid)?
+    let down = derive_bytes(psk, "artery/v3/down", cid)?
     SessionKeys {
         up_key: std.crypto.AesGcmKey.new(vec32(up))?,
         down_key: std.crypto.AesGcmKey.new(vec32(down))?,
@@ -69,12 +69,12 @@ pub fn derive_keys(psk: [u8], cid: [u8; 5]) -> SessionKeys fails { std.crypto.Ae
 /// between two configured PSKs is 1/256 — the server still verifies via the GCM tag
 /// and can fall back to trying every row.
 pub fn key_id(psk: [u8]) -> u8 fails { std.crypto.Blake2bError } {
-    let tag = std.bytes.of_str("artery/v2/keyid")
+    let tag = std.bytes.of_str("artery/v3/keyid")
     let out = std.crypto.blake2b_keyed(psk, tag.view_of(), 32)?
     out[0]
 }
 
-/// v2 AAD: cid (5B) || seq (4B BE) — 9 bytes. Binds every ciphertext to its
+/// AAD: cid (5B) || seq (4B BE) — 9 bytes. Binds every ciphertext to its
 /// exact slot.
 fn aad_of(cid: [u8; 5], seq: u32) -> [u8; 9] {
     let a = [0u8; 9]

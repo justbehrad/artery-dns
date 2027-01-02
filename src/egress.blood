@@ -1,0 +1,157 @@
+/// Where the server lets streams go.
+///
+/// The PSK is shared with friends, family, whoever gets the link. It should let
+/// them out to the internet, not INTO the server: its loopback services (the
+/// admin socket, a database), its private network, or the cloud provider's
+/// metadata address (169.254.169.254), which hands out credentials. So private
+/// targets are off unless the operator allows them, and the check is made on
+/// the address that is really dialed: a name can point anywhere.
+///
+/// `allow_targets` / `blocked_targets` entries are domain suffixes
+/// ("example.com") or addresses ("10.8.0.0/24", "192.0.2.7", "2001:db8::/32").
+namespace artery.egress
+
+pub struct Policy {
+    pub allow: Vec<str>
+    pub block: Vec<str>
+    pub allow_private: bool
+}
+
+pub fn policy(cfg: artery.config.ServerConfig) -> Policy {
+    Policy { allow: cfg.allow_targets.clone(), block: cfg.blocked_targets.clone(), allow_private: cfg.allow_private_targets }
+}
+
+/// First check, before the name is looked up: false when it is clear already
+/// that no address will do. `host` is a name or a textual address.
+pub fn host_allowed(p: Policy, host: str) -> bool {
+    if p.block.any(|e| artery.rules.domain_suffix_match(host, e)) {
+        return false
+    }
+    if p.allow.len() == 0 || p.allow.any(|e| artery.rules.domain_suffix_match(host, e)) {
+        return true
+    }
+    // Only an address entry can still allow it; that is decided on the address.
+    p.allow.any(|e| is_address_entry(e))
+}
+
+/// The real check, for one address `host` stands for.
+pub fn ip_allowed(p: Policy, host: str, ip: std.sys.IpAddr) -> bool {
+    if p.block.any(|e| artery.rules.domain_suffix_match(host, e) || entry_covers(e, ip)) {
+        return false
+    }
+    // Somebody who lists a private address means it.
+    if p.allow.any(|e| entry_covers(e, ip)) {
+        return true
+    }
+    let named = p.allow.len() == 0 || p.allow.any(|e| artery.rules.domain_suffix_match(host, e))
+    named && (p.allow_private || !is_private(ip))
+}
+
+fn is_address_entry(e: str) -> bool {
+    let base = e.split("/").get(0) ?? ""
+    let _ = std.sys.IpAddr.parse(base) catch { std.Malformed { .. } => return false }
+    true
+}
+
+fn entry_covers(e: str, ip: std.sys.IpAddr) -> bool {
+    if !is_address_entry(e) {
+        return false
+    }
+    match ip {
+        .V4(v4) => {
+            let cidr = if e.contains("/") { e.clone() } else { "${e}/32" }
+            artery.rules.cidr_v4_contains(cidr, v4.octets())
+        },
+        .V6(v6) => {
+            let cidr = if e.contains("/") { e.clone() } else { "${e}/128" }
+            artery.rules.cidr_v6_contains(cidr, v6.octets())
+        },
+    }
+}
+
+/// Everything that is not a public unicast address.
+pub fn is_private(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => private_v4(v4.octets()),
+        .V6(v6) => private_v6(v6.octets()),
+    }
+}
+
+fn private_v4(o: [u8; 4]) -> bool {
+    let a = o[0]
+    let b = o[1]
+    a == 0 // "this network"; 0.0.0.0 reaches the local machine
+        || a == 10
+        || a == 127
+        || (a == 100 && b >= 64 && b <= 127) // carrier NAT
+        || (a == 169 && b == 254) // link-local, cloud metadata
+        || (a == 172 && b >= 16 && b <= 31)
+        || (a == 192 && b == 168)
+        || (a == 192 && b == 0 && o[2] == 0)
+        || (a == 198 && (b == 18 || b == 19)) // benchmarking
+        || a >= 224 // multicast, reserved, broadcast
+}
+
+fn private_v6(o: [u8; 16]) -> bool {
+    // ::ffff:a.b.c.d and 64:ff9b::a.b.c.d reach an IPv4 address.
+    let mut_zeros: u64 = 0
+    for i in 0..16 {
+        if o[i] != 0 {
+            break ()
+        }
+        mut_zeros = mut_zeros + 1
+    }
+    let low = [o[12], o[13], o[14], o[15]]
+    if mut_zeros >= 12 {
+        return true // ::, ::1 and the old IPv4-compatible range
+    }
+    if mut_zeros == 10 && o[10] == 0xFF && o[11] == 0xFF {
+        return private_v4(low)
+    }
+    if o[0] == 0 && o[1] == 0x64 && o[2] == 0xFF && o[3] == 0x9B {
+        return private_v4(low)
+    }
+    o[0] & 0xE0 != 0x20 // only 2000::/3 is public unicast
+}
+
+priv fn ip(text: str) -> std.sys.IpAddr {
+    std.sys.IpAddr.parse(text) catch { std.Malformed { .. } => std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([255u8, 255, 255, 255])) }
+}
+
+priv fn rules_of(allow: [str], block: [str], allow_private: bool) -> Policy {
+    Policy { allow: allow.to_vec(), block: block.to_vec(), allow_private: allow_private }
+}
+
+test "a client cannot reach into the server or its network" {
+    let p = rules_of([], [], false)
+    for bad in ["127.0.0.1", "127.8.8.8", "0.0.0.0", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "100.64.0.1", "224.0.0.1", "255.255.255.255", "::1", "::", "fe80::1", "fc00::5", "fd12::1", "ff02::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "64:ff9b::7f00:1"] {
+        assert !ip_allowed(p, bad, ip(bad))
+    }
+    for good in ["1.1.1.1", "8.8.8.8", "172.32.0.1", "172.15.0.1", "100.128.0.1", "192.0.2.5", "2606:4700:4700::1111", "::ffff:8.8.8.8"] {
+        assert ip_allowed(p, good, ip(good))
+    }
+}
+
+test "the name does not matter, the address does" {
+    // A public name that points at the metadata service (DNS rebinding).
+    let p = rules_of(["example.com"], [], false)
+    assert host_allowed(p, "rebind.example.com")
+    assert !ip_allowed(p, "rebind.example.com", ip("169.254.169.254"))
+    assert ip_allowed(p, "www.example.com", ip("93.184.215.14"))
+    assert !host_allowed(p, "example.org")
+    assert !ip_allowed(p, "example.org", ip("93.184.215.14"))
+}
+
+test "addresses and ranges in the lists" {
+    let p = rules_of(["10.8.0.0/24", "2001:db8::/32", "example.com"], ["10.8.0.13", "bad.example.com"], false)
+    assert host_allowed(p, "10.8.0.1")
+    assert ip_allowed(p, "10.8.0.1", ip("10.8.0.1")) // listed explicitly
+    assert !ip_allowed(p, "10.8.0.13", ip("10.8.0.13"))
+    assert !ip_allowed(p, "10.9.0.1", ip("10.9.0.1"))
+    assert ip_allowed(p, "2001:db8::7", ip("2001:db8::7"))
+    assert !host_allowed(p, "x.bad.example.com")
+    assert !ip_allowed(p, "x.bad.example.com", ip("93.184.215.14"))
+    let open = rules_of([], ["192.0.2.0/24"], true)
+    assert ip_allowed(open, "127.0.0.1", ip("127.0.0.1"))
+    assert !ip_allowed(open, "192.0.2.9", ip("192.0.2.9"))
+}

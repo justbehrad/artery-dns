@@ -1,0 +1,133 @@
+/// The local DNS forwarder (`dns_listen`): ordinary DNS queries of this machine,
+/// answered through the tunnel.
+///
+/// Same namespace as client.blood. Every query gets its own tunnel stream to
+/// `dns_forward`: the target header, then the query in TCP framing (see
+/// dnsfwd.blood for the pure parts). The stream is closed with a BYE once the
+/// answer is there; ending it together with the query would make some name
+/// servers hang up before they answer.
+namespace artery.client
+
+/// The bound socket and the target header for `dns_forward`.
+fn bind_dns_forwarder(cfg: artery.config.ClientConfig) -> (std.os.Fd, std.bytes.Bytes) needs { std.sys.Net, std.sys.Stdio, std.os.Libc } {
+    if cfg.dns_listen.len() == 0 {
+        return (std.os.Fd.virtual(0) ?? die_fd("artery: no fd slot for dns socket"), std.bytes.Bytes.new())
+    }
+    let to = artery.config.parse_host_port(cfg.dns_forward, 53) ?? (artery.config.stub_ip(), 0u16)
+    let at = artery.config.parse_host_port(cfg.dns_listen, 5353) ?? (artery.config.stub_ip(), 0u16)
+    let addr = std.sys.SocketAddr.from_ip(at.0, at.1)
+    let fd = std.sys.Net.socket(std.sys.SocketAddr.family(addr), std.sys.SockKind.Datagram) catch {
+        std.sys.IoError { .. } => die_fd("artery: cannot open the dns_listen socket")
+    }
+    std.sys.Net.bind(fd, addr) catch {
+        std.sys.IoError { .. } => die_unit("artery: cannot bind dns_listen ${cfg.dns_listen} (port in use?)")
+    }
+    std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => () }
+    artery.log.info("dns forwarder on ${cfg.dns_listen} -> ${cfg.dns_forward} (through the tunnel)")
+    (fd, dns_target(to.0, to.1))
+}
+
+/// The stream header that makes the server dial `ip`:`port`.
+fn dns_target(ip: std.sys.IpAddr, port: u16) -> std.bytes.Bytes {
+    let t = match ip {
+        .V4(v4) => artery.socks5.Target { atyp: artery.socks5.ATYP_V4, host: std.sys.Ipv4Addr.text(v4), v6: [0u8; 16], port: port },
+        .V6(v6) => artery.socks5.Target { atyp: artery.socks5.ATYP_V6, host: "", v6: v6.octets(), port: port },
+    }
+    artery.socks5.encode_target(t)
+}
+
+test "the forwarder's target header" {
+    let four = dns_target(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([9u8, 9, 9, 9])), 53)
+    assert four.view_of() == [1u8, 9, 9, 9, 9, 0, 53]
+    let six = dns_target(std.sys.IpAddr.parse("2001:db8::1") catch { std.Malformed { .. } => artery.config.stub_ip() }, 5353)
+    assert six.len() == 19
+    assert six.view_of()[0] == artery.socks5.ATYP_V6
+}
+
+fn dnsfwd_readable(mut cl: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        buf.clear()
+        let info = std.sys.Net.recv_from(cl.dns_udp, mut buf, 65535) catch { std.sys.IoError { .. } => return () }
+        dnsfwd_query(mut cl, info.addr, buf.view_of())
+    }
+}
+
+/// Sends one query through a new stream. Its id is replaced by one of ours, so
+/// that two programs using the same id do not get in each other's way.
+fn dnsfwd_query(mut cl: Client, from: std.sys.SocketAddr, q: [u8]) needs { std.sys.Clock } {
+    if !artery.dnsfwd.is_query(q) {
+        return ()
+    }
+    let (ip, port) = match from {
+        .V4 { ip: v4, port: p } => (std.sys.IpAddr.V4(v4), p),
+        .V6 { ip: v6, port: p, .. } => (std.sys.IpAddr.V6(v6), p),
+    }
+    let client_qid = artery.dnsfwd.query_id(q).to_u16()
+    let key = artery.dnsfwd.pending_key("${artery.dnsfwd.ip_text(ip)}:${port}", client_qid.to_u64())
+    if !artery.dnsfwd.can_take(cl.dns_pending, key) {
+        return () // the same query again, or too many at once
+    }
+    let sid = match artery.sess.alloc_id(mut cl.ids) {
+        .Some(v) => v,
+        .None => return (),
+    }
+    cl.dns_qid = artery.dnsfwd.next_private_qid(cl.dns_qid)
+    let own = std.bytes.Bytes.with_capacity(q.len())
+    own.push_bytes(q)
+    artery.dnsfwd.rewrite_qid(mut own, cl.dns_qid)
+    let framed = artery.dnsfwd.frame_dns_query(own.view_of())
+    let st = artery.sess.new_stream(sid)
+    st.buf.push_bytes(cl.dns_target_hdr.view_of())
+    st.buf.push_bytes(framed.view_of())
+    cl.streams.insert(sid, st)
+    let now = now_ns()
+    let _ = artery.dnsfwd.pending_insert(mut cl.dns_pending, key, artery.dnsfwd.DnsPending { sid: sid, client_qid: client_qid, ip: ip, port: port, sent_ns: now, inbox: std.bytes.Bytes.new() })
+    cl.stats.streams_opened = cl.stats.streams_opened + 1
+    artery.hud.event(mut cl.hud_state, "dnsfwd", now)
+    artery.polling.on_activity(mut cl.polls, now, cl.cfg.idle_poll_ms)
+}
+
+/// Stream bytes for a forwarded query: answer the program that asked as soon as
+/// the message is complete.
+fn dnsfwd_delivery(mut cl: Client, sid: u16, data: [u8], eof: bool) needs { std.sys.Net, std.sys.Clock } {
+    let got = match artery.dnsfwd.pending_take_by_sid(mut cl.dns_pending, sid) {
+        .Some(v) => v,
+        .None => {
+            forget_stream(mut cl, sid)
+            return ()
+        },
+    }
+    let entry = got.1
+    entry.inbox.push_bytes(data)
+    match artery.dnsfwd.take_framed_reply(entry.inbox) {
+        .Some(msg) => {
+            if msg.1 > 0 {
+                let out = artery.dnsfwd.reply_with_qid(msg.0.view_of(), entry.client_qid)
+                let _ = std.sys.Net.send_to(cl.dns_udp, std.sys.SocketAddr.from_ip(entry.ip, entry.port), out.view_of()) catch { std.sys.IoError { .. } => 0 }
+            }
+            drop_dns_stream(mut cl, sid)
+        },
+        .None => {
+            if eof {
+                forget_stream(mut cl, sid)
+            } else {
+                cl.dns_pending.insert(got.0, entry)
+            }
+        },
+    }
+}
+
+fn drop_dns_stream(mut cl: Client, sid: u16) needs { std.sys.Clock } {
+    if !artery.sess.is_done(cl.recv, sid) {
+        say_bye(mut cl, sid, now_ns())
+    }
+    forget_stream(mut cl, sid)
+}
+
+/// Gives up on queries whose answer never came.
+fn sweep_dns(mut cl: Client, now: u64) needs { std.sys.Clock } {
+    for sid in artery.dnsfwd.reap_due(mut cl.dns_pending, now, artery.dnsfwd.PENDING_TIMEOUT_NS).view_of() {
+        drop_dns_stream(mut cl, sid)
+    }
+}

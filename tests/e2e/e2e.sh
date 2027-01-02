@@ -46,7 +46,7 @@ python3 - <<'EOF' > /tmp/artery-e2e/server.json
 import json
 print(json.dumps({
   "listen": "127.0.0.1:53530", "listen_tcp": "",
-  "domain": "t.example.test", "psk": "", "upstream": "direct",
+  "domain": "t.example.test", "psk": "", "upstream": "direct", "allow_private_targets": True,
   "max_sessions": 16, "down_payload": 1100, "edns_size": 1232,
   "window": 16, "initial_window": 4, "max_qps_per_src": 50,
   "log_level": "info",

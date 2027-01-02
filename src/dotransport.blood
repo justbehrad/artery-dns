@@ -1,39 +1,26 @@
-/// DNS-over-HTTPS (RFC 8484) and DNS-over-TLS (RFC 7858) client transports.
+/// Resolvers behind TLS: DNS-over-HTTPS (RFC 8484) and DNS-over-TLS (RFC 7858).
 ///
-/// Networks under censorship routinely blackhole or throttle plain DNS on
-/// port 53 (UDP and TCP). They rarely block HTTPS itself: too much of the
-/// economy rides on it. This module sends the tunnel's DNS queries — the
-/// datagrams that would otherwise leave as UDP/53 TXT queries — inside a TLS
-/// 1.3 session to a recursive resolver that speaks DoH or DoT:
+/// Networks that censor routinely drop or rewrite plain DNS on port 53. They
+/// rarely block HTTPS as a whole. These transports carry the tunnel's queries
+/// inside TLS 1.3 to a public resolver:
 ///
-///   https://host[:port][/path]   DoH: one GET <path>?dns=<base64url(q)> per
-///                                exchange, `Accept: application/dns-message`,
-///                                `Connection: close`. The response body is the
-///                                raw DNS message (identical semantics to the
-///                                UDP path once extracted).
-///   tls://host[:port]            DoT: RFC 7766 framing (2-byte big-endian
-///                                length prefix) inside TLS, one query per
-///                                connection, closed after the reply — the same
-///                                shape as the plain-TCP resolver path.
+///   https://host[:port][/path]   DoH: POST with the raw DNS message as body,
+///                                over HTTP/1.1
+///   tls://host[:port]            DoT: messages with a two-byte length in front
 ///
-/// SNI is always the configured HOSTNAME (resolver entries are resolved once
-/// at startup and the TCP connect goes to the IP), so certificate validation
-/// works for the big public resolvers even when a DNS answer is untrustworthy.
+/// Connections stay open. Setting one up costs three round trips, so a new one
+/// per query, as it used to be, made these resolvers four times slower than they
+/// are. A DoT connection carries many queries at once; HTTP/1.1 answers one at a
+/// time, so DoH uses several connections side by side and queries wait for a
+/// free one.
 ///
-/// Connection lifecycle mirrors src/dnstransport.blood: ONE in-flight query
-/// per connection, closed as soon as the reply is dispatched (or the exchange
-/// fails), so the pool rotation logic (balancer.on_timeout) sees exactly the
-/// same signal shape as the UDP/TCP paths.
+/// Everything is driven by the event loop: connecting, the handshake and the
+/// exchange. A query that gets no answer in time is the query ledger's business
+/// (queries.blood), whatever the reason was.
 ///
-/// Honest limitations (also in docs/DOH.md):
-///   - `std.sys.Net.connect` is blocking: opening a TLS resolver's TCP socket
-///     briefly blocks the loop (one RTT), same as the TCP/53 fallback.
-///   - The TLS handshake itself is non-blocking: it is driven from the event
-///     loop (poll events + one `tls_pump` pass per iteration) and self-reaps
-///     after TLS_TIMEOUT_MS.
-///   - No HTTP/2: DoH runs over HTTP/1.1 (ALPN "http/1.1"); that is one more
-///     protocol fingerprint a censor could notice, traded for a much smaller
-///     implementation than an h2 stack in Blood.
+/// The name in the entry is used for SNI and for checking the certificate; the
+/// connection goes to the address it resolved to at startup. Honest limits are
+/// in docs/DOH.md.
 namespace artery.dotransport
 
 /// A DoH (dot = false) or DoT (dot = true) endpoint parsed from a resolver
@@ -53,12 +40,24 @@ pub const DOH_DEFAULT_PATH: str = "/dns-query"
 pub const DOH_DEFAULT_PORT: u16 = 443
 pub const DOT_DEFAULT_PORT: u16 = 853
 
-/// Budget for one TLS exchange: handshake plus reply. Handshakes also enforce
-/// this through tls.io.Handshake's own deadline.
-pub const TLS_TIMEOUT_MS: u64 = 5000
+/// Time for connecting and the TLS handshake together.
+pub const TLS_TIMEOUT_MS: u64 = 8000
 
-/// Safety valve: a DoH reply buffer that grows past this without yielding a
-/// dispatchable message is dropped.
+/// An idle connection is closed after this long. Public resolvers close theirs
+/// after 10 to 30 seconds.
+pub const TLS_IDLE_NS: u64 = 25_000_000_000
+
+/// Connections per resolver. DoT opens another one only when every one it has
+/// carries DOT_SHARE queries.
+pub const DOH_CONNS: u64 = 8
+pub const DOT_CONNS: u64 = 2
+pub const DOT_SHARE: u64 = 24
+
+/// A query that could not get a connection in this time is dropped.
+pub const QUEUE_NS: u64 = 2_000_000_000
+pub const QUEUE_MAX: u64 = 128
+
+/// A reply buffer that grows past this without a complete answer is garbage.
 pub const INBOX_LIMIT: u64 = 262144
 
 /// Parses a resolver entry into a TLS endpoint. Accepted shapes:
@@ -191,918 +190,654 @@ priv fn resolve_dns(host: str) -> Option<std.sys.IpAddr> needs { std.sys.Dns } {
     parsed
 }
 
-/// True when any resolver entry needs the TLS trust store (DoH or DoT).
-/// The client calls this at startup and fails loudly when trust cannot load.
+/// True when any resolver entry needs root certificates (DoH or DoT).
 pub fn needs_trust(entries: Vec<str>) -> bool {
-    let mut_needed: bool = false
-    for e in entries.view_of() {
-        if e.starts_with("https://") || e.starts_with("tls://") {
-            mut_needed = true
-        }
-    }
-    mut_needed
+    entries.any(|e| e.starts_with("https://") || e.starts_with("tls://"))
 }
 
-/// Loads the OS CA bundle for certificate validation, trying the common
-/// locations in turn, then $SSL_CERT_FILE. Returns .None when nothing loads;
-/// the caller must fail loudly (a TLS resolver without roots is a hard
-/// startup error, never a silent downgrade).
-pub fn load_trust() -> Option<tls.TrustStore> needs { std.sys.Fs, std.sys.Env } {
-    let paths = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"].to_vec()
-    for p in paths.view_of() {
-        let got: Option<tls.TrustStore> = try {
-            let pem = std.sys.Fs.read_text(p)?
+/// Root certificates for checking TLS resolvers: $SSL_CERT_FILE if set, else the
+/// system's own store (a bundle file on Linux, the Keychain on macOS, the
+/// certificate store on Windows). .None when there is none; the caller must then
+/// refuse to start, because a resolver that cannot be checked is no better than
+/// plain DNS.
+pub fn load_trust() -> Option<tls.TrustStore> needs { std.sys.Fs, std.sys.Env, std.sys.TlsRoots } {
+    let file = std.sys.Env.var("SSL_CERT_FILE") ?? ""
+    let store: Option<tls.TrustStore> = try {
+        if file.len() > 0 {
+            let pem = std.sys.Fs.read_text(file)?
             Option.Some(tls.TrustStore.from_pem(std.bytes.of_str(pem).view_of())?)
-        } catch {
-            _ => Option.None
+        } else {
+            Option.Some(tls.TrustStore.system()?)
         }
-        if got is .Some(store) {
-            if store.len() > 0 {
-                return .Some(store)
-            }
-        }
+    } catch {
+        _ => Option.None
     }
-    let env_file = std.sys.Env.var("SSL_CERT_FILE") ?? ""
-    if env_file.len() > 0 {
-        let got2: Option<tls.TrustStore> = try {
-            let pem = std.sys.Fs.read_text(env_file)?
-            Option.Some(tls.TrustStore.from_pem(std.bytes.of_str(pem).view_of())?)
-        } catch {
-            _ => Option.None
-        }
-        if got2 is .Some(store) {
-            if store.len() > 0 {
-                return .Some(store)
-            }
-        }
+    match store {
+        .Some(s) => if s.len() > 0 { .Some(s) } else { .None },
+        .None => .None,
     }
-    .None
 }
 
-/// Per-resolver slot kept on the client, aligned BY INDEX with
-/// resolver_addrs/transports (the balancer pick() flow is untouched; it just
-/// yields an index). active = the entry was https:// or tls://.
+/// What the client keeps per resolver, aligned by index with its addresses.
+/// `active` = the entry was https:// or tls://.
 pub struct TlsSlot {
     pub active: bool
     pub ep: DohEndpoint
 }
 
-/// TLS connection state machine. The descriptor is owned by exactly one
-/// variant: the Handshake before establishment, the Stream after. `raw` is
-/// kept as a plain number for poll registration/deregistration only.
+pub fn no_slot() -> TlsSlot {
+    TlsSlot { active: false, ep: DohEndpoint { host: "", port: 0, path: "", dot: true } }
+}
+
+/// A connection's life. The descriptor is owned by exactly one variant.
 pub enum TlsState {
+    Connecting { fd: std.os.Fd }
     Handshaking { hs: tls.io.Handshake }
     Open { stream: tls.io.Stream }
     Dead
 }
 
-/// One TLS DNS exchange in flight (DoH or DoT). ONE in-flight query per
-/// connection, like the resolver-TCP path; the connection is closed as soon
-/// as the reply is dispatched.
 pub struct TlsDnsConn {
     pub idx: u64
     pub raw: u64
-    pub ep: DohEndpoint
+    pub dot: bool
     pub state: TlsState
-    /// Request bytes not yet handed to TLS (framed query for DoT, HTTP GET
-    /// for DoH). Empty once the stream accepted them.
+    /// Plaintext waiting to be sent, and received but not understood yet.
     pub outbox: std.bytes.Bytes
-    /// Received plaintext (TLS-decrypted): RFC 7766 frames or HTTP response.
     pub inbox: std.bytes.Bytes
-    pub await_reply: bool
-    /// DoH response head parse state: head_len == 0 means not parsed yet.
-    pub head_len: u64
-    pub body_len: u64
-    pub have_len: bool
-    pub sent_ms: u64
+    /// Queries sent and not answered yet.
+    pub waiting: u64
+    pub born_ns: u64
+    pub used_ns: u64
 }
 
-/// Builds the request bytes for one DNS query over `ep`: RFC 7766 framed
-/// query for DoT, an HTTP/1.1 GET with the RFC 8484 `?dns=` parameter for DoH.
-/// Pure; unit-tested.
+/// A query for a resolver whose connections are all busy.
+pub struct TlsQueued {
+    pub idx: u64
+    pub request: std.bytes.Bytes
+    pub at_ns: u64
+}
+
+// ---- messages ----
+
+/// The bytes that carry one DNS query over `ep`. Pure.
 pub fn build_request(ep: DohEndpoint, q: [u8]) -> std.bytes.Bytes {
     if ep.dot {
         return artery.dnstransport.frame_query(q)
     }
-    let b64 = artery.config.b64url_encode(q)
-    let req = std.bytes.Bytes.with_capacity(120 + b64.len())
-    req.push_str("GET ")
-    req.push_str(ep.path)
-    req.push_str("?dns=")
-    req.push_str(b64)
-    req.push_str(" HTTP/1.1\r\nHost: ")
-    req.push_str(ep.host)
+    let req = std.bytes.Bytes.with_capacity(160 + q.len())
+    req.push_str("POST ${ep.path} HTTP/1.1\r\nHost: ")
+    req.push_str(if ep.host.contains(":") { "[${ep.host}]" } else { ep.host.clone() })
     if ep.port != DOH_DEFAULT_PORT {
-        req.push_byte(58u8)
-        req.push_u64(ep.port.to_u64())
+        req.push_str(":${ep.port}")
     }
-    req.push_str("\r\nAccept: application/dns-message\r\nConnection: close\r\n\r\n")
+    req.push_str("\r\nAccept: application/dns-message\r\nContent-Type: application/dns-message\r\nContent-Length: ${q.len()}\r\n\r\n")
+    req.push_bytes(q)
     req
 }
 
-/// Byte offset just past the first CRLFCRLF in `buf` (the HTTP/1.1 head
-/// terminator), .None while the head is incomplete. Pure; unit-tested.
-pub fn doh_head_end(buf: [u8]) -> Option<u64> {
-    if buf.len() < 4 {
-        return .None
+/// What the start of a receive buffer holds.
+pub enum HttpReply {
+    /// Not all there yet.
+    More
+    /// Not something this connection can go on after.
+    Bad
+    /// A complete response, `used` bytes long. `keep`: the connection stays open.
+    Done { status: u64, body: Vec<u8>, used: u64, keep: bool }
+}
+
+/// Largest body we take: one DNS message (audit N-23a: a larger Content-Length
+/// used to overflow the length sum and trap).
+const BODY_MAX: u64 = 65535
+
+/// Parses one HTTP/1.1 response: with a Content-Length, chunked, or ended by the
+/// connection closing (`closed`). Pure.
+pub fn parse_http_reply(buf: [u8], closed: bool) -> HttpReply {
+    let head_end = match doh_head_end(buf) {
+        .Some(v) => v,
+        .None => return if buf.len() > 16384 { .Bad } else { .More },
     }
-    loop (i: u64 = 0) {
-        if i + 3 >= buf.len() {
-            return .None
+    let head = std.text.ascii_lower_str(std.text.from_utf8_lossy(buf[0..head_end]))
+    if !head.starts_with("http/1.") || head.len() < 12 {
+        return .Bad
+    }
+    let lines = head.split("\r\n")
+    let status = std.num.parse_u64(lines[0].split(" ").get(1) ?? "") catch { std.Malformed { .. } => return .Bad, std.Overflow {} => return .Bad }
+    let keep = !head.starts_with("http/1.0") && !head.contains("\r\nconnection: close")
+    let mut_length: Option<u64> = if status == 204 || status == 304 { Option.Some(0) } else { Option.None }
+    let mut_chunked = false
+    for line in lines.view_of() {
+        if line.starts_with("content-length:") {
+            let n = std.num.parse_u64(line[15..line.len()].trim()) catch { std.Malformed { .. } => return .Bad, std.Overflow {} => return .Bad }
+            if n > BODY_MAX {
+                return .Bad
+            }
+            mut_length = Option.Some(n)
         }
-        if buf[i] == 13u8 && buf[i + 1] == 10u8 && buf[i + 2] == 13u8 && buf[i + 3] == 10u8 {
-            return .Some(i + 4)
+        if line.starts_with("transfer-encoding:") && line.contains("chunked") {
+            mut_chunked = true
         }
-        continue(i + 1)
+    }
+    if mut_chunked {
+        return match unchunk(buf[head_end..buf.len()]) {
+            .Ok(got) => .Done { status: status, body: got.0, used: head_end + got.1, keep: keep },
+            .Err(bad) => if bad { .Bad } else { .More },
+        }
+    }
+    match mut_length {
+        .Some(n) => if buf.len() < head_end + n {
+            .More
+        } else {
+            .Done { status: status, body: buf[head_end..head_end + n].to_vec(), used: head_end + n, keep: keep }
+        },
+        .None => if closed {
+            .Done { status: status, body: buf[head_end..buf.len()].to_vec(), used: buf.len(), keep: false }
+        } else {
+            .More
+        },
     }
 }
 
-/// Parses one complete DoH response head. Returns
-/// (header_len, body_len, have_len): header_len counts through the blank
-/// line; body_len is the Content-Length when a positive one is present.
-/// .None while the head is incomplete, when it is malformed, or when the
-/// status is not 200 — RFC 8484 servers answer 200 for every well-formed DNS
-/// query (errors ride the DNS rcode), so anything else is a failed exchange.
-/// Pure; unit-tested.
-pub fn parse_doh_response_head(buf: [u8]) -> Option<(u64, u64, bool)> {
-    let head_end = doh_head_end(buf)?
-    let text = std.text.from_utf8_slice(buf[0..head_end]) catch { std.Malformed { .. } => return .None }
-    let lower = std.text.ascii_lower_str(text)
-    if !lower.starts_with("http/1.") {
-        return .None
-    }
-    let sp1 = lower.find(" ") catch { std.NotFound {} => return .None }
-    if sp1 != 8 {
-        return .None
-    }
-    let code_str = lower[9..12].clone()
-    let code = std.num.parse_u64(code_str) catch { std.Malformed { .. } => return .None, std.Overflow {} => return .None }
-    if code != 200 {
-        return .None
-    }
-    let have_len = false
-    let body_len: u64 = 0
-    // Byte-scan the head for Content-Length (case-insensitive value already
-    // lowered); the value ends at the line's CR/LF.
-    let key_at = lower.find("content-length:") catch { std.NotFound {} => std.u64.MAX }
-    if key_at != std.u64.MAX {
-        let val_at = key_at + 15
-        let mut_end: u64 = lower.len()
-        loop (j: u64 = val_at) {
-            if j >= lower.len() {
+/// Undoes chunked coding: (body, bytes used), or whether the input is broken
+/// (true) or just incomplete (false).
+fn unchunk(buf: [u8]) -> Result<(Vec<u8>, u64), bool> {
+    let body = Vec.new<u8>()
+    let mut_at: u64 = 0
+    loop {
+        let mut_size: u64 = 0
+        let mut_digits: u64 = 0
+        loop {
+            if mut_at >= buf.len() {
+                return .Err(false)
+            }
+            let c = buf[mut_at]
+            let v: u64 = if c >= 48u8 && c <= 57u8 {
+                c.to_u64() - 48
+            } else if c >= 97u8 && c <= 102u8 {
+                c.to_u64() - 87
+            } else if c >= 65u8 && c <= 70u8 {
+                c.to_u64() - 55
+            } else {
                 break ()
             }
-            let b = lower.byte(j)
-            if b == 13u8 || b == 10u8 {
-                mut_end = j
+            mut_size = mut_size * 16 + v
+            mut_digits = mut_digits + 1
+            mut_at = mut_at + 1
+            if mut_size > BODY_MAX {
+                return .Err(true)
+            }
+        }
+        if mut_digits == 0 {
+            return .Err(true)
+        }
+        // Skip a chunk extension and the line end.
+        loop {
+            if mut_at >= buf.len() {
+                return .Err(false)
+            }
+            mut_at = mut_at + 1
+            if buf[mut_at - 1] == 10u8 {
                 break ()
             }
-            continue(j + 1)
         }
-        if mut_end > val_at {
-            let n = std.num.parse_u64(lower[val_at..mut_end].trim()) catch { std.Malformed { .. } => 0, std.Overflow {} => 0 }
-            // Audit N-23a: a DNS message can never exceed 65535 bytes. A
-            // larger Content-Length (up to u64 MAX) would overflow
-            // head_len + body_len in reply_state and trap the client, so
-            // the whole exchange fails here instead.
-            if n > 65535 {
-                return .None
-            }
-            if n > 0 {
-                have_len = true
-                body_len = n
-            }
+        if buf.len() < mut_at + mut_size + 2 {
+            return .Err(false)
+        }
+        body.push_bytes(buf[mut_at..mut_at + mut_size])
+        mut_at = mut_at + mut_size + 2
+        if mut_size == 0 {
+            return .Ok((body, mut_at))
+        }
+        if body.len() > BODY_MAX {
+            return .Err(true)
         }
     }
-    .Some((head_end, body_len, have_len))
+}
+
+/// Byte offset just past the first blank line, .None while there is none. Pure.
+pub fn doh_head_end(buf: [u8]) -> Option<u64> {
+    let mut_i: u64 = 0
+    loop {
+        if mut_i + 4 > buf.len() {
+            return .None
+        }
+        if buf[mut_i] == 13u8 && buf[mut_i + 1] == 10u8 && buf[mut_i + 2] == 13u8 && buf[mut_i + 3] == 10u8 {
+            return .Some(mut_i + 4)
+        }
+        mut_i = mut_i + 1
+    }
 }
 
 /// Validates that a DoH response body (or DoT frame payload) is plausibly a
 /// DNS message and owns it for the shared reply path: at least one header
-/// (12 bytes), at most one full TCP-framed message (65535), QR bit set.
-/// Pure; unit-tested.
+/// (12 bytes), at most one full TCP-framed message (65535), QR bit set. Pure.
 pub fn extract_dns_message(body: [u8]) -> Option<Vec<u8>> {
-    if body.len() < 12 {
-        return .None
-    }
-    if body.len() > 65535 {
-        return .None
-    }
-    if (body[2] & 128u8) == 0u8 {
+    if body.len() < 12 || body.len() > 65535 || body[2] & 128u8 == 0u8 {
         return .None
     }
     .Some(body.to_vec())
 }
 
-/// Outcome of one Stream.read pass.
-priv enum ReadOutcome {
-    Progress,
-    Blocked,
-    Ended,
-    Failed,
-}
+// ---- connections ----
 
-/// Outcome of checking the inbox for a dispatchable DNS message.
-priv enum ReplyState {
-    Done,
-    Failed,
-    Waiting,
-}
-
-/// Drive result codes for [[drive_hs]].
-priv const DRIVE_OPEN: u8 = 1
-priv const DRIVE_WAITING: u8 = 2
-priv const DRIVE_DEAD: u8 = 3
-
-/// Drives a connection's TLS handshake forward (no-op once Open or Dead).
-/// Returns the conn and a DRIVE_* code. tls.io.Handshake.drive enforces its
-/// own deadline: a handshake that never completes fails Timeout here within
-/// TLS_TIMEOUT_MS and the conn ends Dead. Linear state moves whole-value:
-/// every helper destructures the conn and rebuilds it.
-priv fn drive_hs(move c: TlsDnsConn, now_ms: u64) -> (TlsDnsConn, u8) needs { std.sys.Net, tls.Tls } {
-    let TlsDnsConn { state, idx, raw, ep, outbox, inbox, await_reply, head_len, body_len, have_len, sent_ms } = c
-    let (state2, code) = match move state {
-        TlsState.Handshaking { hs } => {
-            let driven: Option<tls.io.Drive> = try {
-                Option.Some(tls.io.Handshake.drive(hs, now_ms)?)
-            } catch {
-                _ => Option.None
-            }
-            match driven {
-                .Some(.Open { stream }) => (TlsState.Open { stream: stream }, DRIVE_OPEN),
-                .Some(.Waiting { hs: hs2 }) => (TlsState.Handshaking { hs: hs2 }, DRIVE_WAITING),
-                .None => (TlsState.Dead, DRIVE_DEAD),
-            }
-        },
-        TlsState.Open { stream } => (TlsState.Open { stream: stream }, DRIVE_OPEN),
-        TlsState.Dead => (TlsState.Dead, DRIVE_DEAD),
+/// Sends one DNS query to TLS resolver `idx`, over an open connection if one has
+/// room, else over a new one, else as soon as one is free.
+pub fn tls_send(mut cl: artery.client.Client, idx: u64, q: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
+    let ep = match cl.tls_slots.get_view(idx) {
+        .Some(slot) => slot.ep.clone(),
+        .None => return (),
     }
-    (TlsDnsConn { idx: idx, raw: raw, ep: ep, state: state2, outbox: outbox, inbox: inbox, await_reply: await_reply, head_len: head_len, body_len: body_len, have_len: have_len, sent_ms: sent_ms }, code)
-}
-
-/// Does the conn owe ciphertext (or a queued request) to the socket?
-priv fn conn_wants_write(move c: TlsDnsConn) -> (TlsDnsConn, bool) {
-    let TlsDnsConn { state, idx, raw, ep, outbox, inbox, await_reply, head_len, body_len, have_len, sent_ms } = c
-    let queued = outbox.len() > 0
-    let (state2, w) = match move state {
-        TlsState.Handshaking { hs } => {
-            let v = tls.io.Handshake.wants_write(hs)
-            (TlsState.Handshaking { hs: hs }, v)
-        },
-        TlsState.Open { stream } => {
-            let v = tls.io.Stream.wants_write(stream)
-            (TlsState.Open { stream: stream }, v)
-        },
-        TlsState.Dead => (TlsState.Dead, false),
-    }
-    (TlsDnsConn { idx: idx, raw: raw, ep: ep, state: state2, outbox: outbox, inbox: inbox, await_reply: await_reply, head_len: head_len, body_len: body_len, have_len: have_len, sent_ms: sent_ms }, w || queued)
-}
-
-/// Has the peer's close_notify arrived? (DoH replies without
-/// Content-Length end exactly there.)
-priv fn conn_peer_closed(move c: TlsDnsConn) -> (TlsDnsConn, bool) {
-    let TlsDnsConn { state, idx, raw, ep, outbox, inbox, await_reply, head_len, body_len, have_len, sent_ms } = c
-    let (state2, pc) = match move state {
-        TlsState.Open { stream } => {
-            let v = tls.io.Stream.peer_closed(stream)
-            (TlsState.Open { stream: stream }, v)
-        },
-        TlsState.Handshaking { hs } => (TlsState.Handshaking { hs: hs }, false),
-        TlsState.Dead => (TlsState.Dead, true),
-    }
-    (TlsDnsConn { idx: idx, raw: raw, ep: ep, state: state2, outbox: outbox, inbox: inbox, await_reply: await_reply, head_len: head_len, body_len: body_len, have_len: have_len, sent_ms: sent_ms }, pc)
-}
-
-/// Writes the queued request into the TLS stream. Returns (conn, alive);
-/// on Moved the outbox is fully accepted (sealed), Blocked keeps it queued
-/// for the next writable event, Ended/Failed kill the conn.
-priv fn conn_write(move c: TlsDnsConn) -> (TlsDnsConn, bool) needs { std.sys.Net, tls.Tls } {
-    let TlsDnsConn { state, idx, raw, ep, outbox, inbox, await_reply, head_len, body_len, have_len, sent_ms } = c
-    let (state2, alive) = match move state {
-        TlsState.Open { stream } => {
-            let wr = tls.io.Stream.write(stream, outbox.view_of())
-            let stream2 = wr.0
-            let failed = match wr.1 {
-                .Moved { .. } => {
-                    outbox.clear()
-                    false
-                },
-                .Blocked => false,
-                .Ended => true,
-                .Failed { .. } => true,
-            }
-            if failed {
-                tls.io.Stream.close(move stream2)
-                (TlsState.Dead, false)
-            } else {
-                (TlsState.Open { stream: stream2 }, true)
-            }
-        },
-        TlsState.Handshaking { hs } => (TlsState.Handshaking { hs: hs }, true),
-        TlsState.Dead => (TlsState.Dead, false),
-    }
-    (TlsDnsConn { idx: idx, raw: raw, ep: ep, state: state2, outbox: outbox, inbox: inbox, await_reply: await_reply, head_len: head_len, body_len: body_len, have_len: have_len, sent_ms: sent_ms }, alive)
-}
-
-/// One Stream.read pass into the conn inbox.
-priv fn conn_read(move c: TlsDnsConn) -> (TlsDnsConn, ReadOutcome) needs { std.sys.Net, tls.Tls } {
-    let TlsDnsConn { state, idx, raw, ep, outbox, inbox, await_reply, head_len, body_len, have_len, sent_ms } = c
-    let (state2, out) = match move state {
-        TlsState.Open { stream } => {
-            let rd = tls.io.Stream.read(stream, mut inbox)
-            let stream2 = rd.0
-            let o = match rd.1 {
-                .Moved { .. } => ReadOutcome.Progress,
-                .Blocked => ReadOutcome.Blocked,
-                .Ended => ReadOutcome.Ended,
-                .Failed { .. } => ReadOutcome.Failed,
-            }
-            (TlsState.Open { stream: stream2 }, o)
-        },
-        TlsState.Handshaking { hs } => (TlsState.Handshaking { hs: hs }, ReadOutcome.Blocked),
-        TlsState.Dead => (TlsState.Dead, ReadOutcome.Failed),
-    }
-    (TlsDnsConn { idx: idx, raw: raw, ep: ep, state: state2, outbox: outbox, inbox: inbox, await_reply: await_reply, head_len: head_len, body_len: body_len, have_len: have_len, sent_ms: sent_ms }, out)
-}
-
-/// Releases the TLS object (and with it the socket). Used by the success and
-/// failure paths alike and by teardown; after this the conn is gone.
-pub fn tls_conn_close(move c: TlsDnsConn) needs { std.sys.Net, tls.Tls } {
-    let TlsDnsConn { state, .. } = c
-    match move state {
-        TlsState.Handshaking { hs } => tls.io.Handshake.close(hs),
-        TlsState.Open { stream } => tls.io.Stream.close(stream),
-        TlsState.Dead => (),
-    }
-}
-
-/// Registers/updates poll interest for a TLS conn under raw + TOKEN_TLS_BASE.
-priv fn tls_watch(mut cl: artery.client.Client, raw: u64, want_write: bool) needs { std.sys.Poll } {
-    let interest = if want_write {
-        std.sys.Interest.of(.Writable)
-    } else {
-        std.sys.Interest.of(.Readable)
-    }
-    let token = std.sys.Token { raw: raw + artery.client.TOKEN_TLS_BASE }
-    let raw_i = raw.to_i32()
-    let ok = try {
-        std.sys.Poll.modify(mut cl.poll, raw_i, token, interest)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    if !ok {
-        std.sys.Poll.register(mut cl.poll, raw_i, token, interest) catch { std.sys.IoError { .. } => () }
-    }
-}
-
-priv fn tls_unwatch(mut cl: artery.client.Client, raw: u64) needs { std.sys.Poll } {
-    let _ = try {
-        std.sys.Poll.deregister(mut cl.poll, raw.to_i32())?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-}
-
-/// ClientHello seed. AWS-LC's Live ignores it (it seeds from its own
-/// OS-backed DRBG); the API demands 32 bytes, so a constant avoids pulling
-/// std.sys.Random into the whole client needs chain.
-priv fn handshake_seed() -> [u8; 32] {
-    [7u8; 32]
-}
-
-/// Sends one tunnel DNS query to TLS resolver `idx` (the caller already
-/// recorded the RTT stamp in client.transmit). Reuses an idle connection to
-/// the same resolver when one exists, otherwise opens one: blocking TCP
-/// connect (documented limitation), then a non-blocking TLS handshake driven
-/// from the event loop. Any failure strikes the resolver via
-/// balancer.on_timeout so the pool can rotate.
-pub fn tls_send(mut cl: artery.client.Client, idx: u64, q: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    let now_ms = artery.client.now_ns() / 1_000_000
-    // Reuse an idle connection (no query in flight) to this resolver.
-    let mut_pick: u64 = std.u64.MAX
+    let request = build_request(ep, q)
+    let now = artery.client.now_ns()
+    let share = if ep.dot { DOT_SHARE } else { 1 }
+    let most = if ep.dot { DOT_CONNS } else { DOH_CONNS }
+    let mut_count: u64 = 0
+    let mut_best: u64 = std.u64.MAX
+    let mut_least: u64 = std.u64.MAX
     let items = cl.tls_conns.view_linear()
     for i in 0..items.len() {
-        if items[i].idx == idx && !items[i].await_reply {
-            mut_pick = i
-            break ()
+        if items[i].idx == idx {
+            mut_count = mut_count + 1
+            if items[i].waiting < mut_least {
+                mut_least = items[i].waiting
+                mut_best = i
+            }
         }
     }
-    if mut_pick != std.u64.MAX {
-        let removed: Option<TlsDnsConn> = try {
-            Option.Some(cl.tls_conns.swap_remove(mut_pick)?)
-        } catch {
-            std.NotFound {} => Option.None
+    if mut_least < share || (ep.dot && mut_count >= most) {
+        if cl.tls_conns.try_remove(mut_best) is .Some(c) {
+            load(mut c, request, now)
+            run(mut cl, move c)
         }
-        match removed {
-            .Some(mut_c) => {
-                let req = build_request(mut_c.ep, q)
-                mut_c.outbox = req
-                mut_c.await_reply = true
-                mut_c.head_len = 0
-                mut_c.body_len = 0
-                mut_c.have_len = false
-                mut_c.sent_ms = now_ms
-                let driven = drive_hs(move mut_c, now_ms)
-                let mut_c2 = driven.0
-                if driven.1 == DRIVE_OPEN {
-                    let wr = conn_write(move mut_c2)
-                    tls_watch(mut cl, wr.0.raw, wr.1)
-                    cl.tls_conns.push(wr.0)
-                } else {
-                    let ww = conn_wants_write(move mut_c2)
-                    tls_watch(mut cl, ww.0.raw, ww.1)
-                    cl.tls_conns.push(ww.0)
-                }
-                return ()
-            },
-            .None => (),
+    } else if mut_count < most {
+        if open_conn(mut cl, idx, ep.dot) is .Some(c) {
+            load(mut c, request, now)
+            run(mut cl, move c)
         }
+    } else if cl.tls_queue.len() < QUEUE_MAX {
+        cl.tls_queue.push(TlsQueued { idx: idx, request: request, at_ns: now })
     }
-    tls_open(mut cl, idx, q, now_ms)
 }
 
-/// Opens a fresh TLS DNS connection for resolver `idx` and starts the
-/// exchange for `q`.
-priv fn tls_open(mut cl: artery.client.Client, idx: u64, q: [u8], now_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    let slot_got = cl.tls_slots.get(idx) catch { std.NotFound {} => TlsSlot { active: false, ep: dead_endpoint() } }
-    if !slot_got.active {
+fn load(mut c: TlsDnsConn, request: std.bytes.Bytes, now: u64) {
+    c.outbox.push_bytes(request.view_of())
+    c.waiting = c.waiting + 1
+    c.used_ns = now
+}
+
+fn open_conn(mut cl: artery.client.Client, idx: u64, dot: bool) -> Option<TlsDnsConn> needs { std.sys.Net, std.sys.Clock } {
+    let addr = match cl.resolver_addrs.get_view(idx) {
+        .Some(a) => a.clone(),
+        .None => return .None,
+    }
+    let start = std.sys.Net.connect_start(addr) catch { std.sys.IoError { .. } => return .None }
+    let now = artery.client.now_ns()
+    match start {
+        .Connected { fd: fd } => .Some(new_conn(idx, dot, move fd, now)),
+        .InProgress { fd: fd } => .Some(new_conn(idx, dot, move fd, now)),
+    }
+}
+
+fn new_conn(idx: u64, dot: bool, move fd: std.os.Fd, now: u64) -> TlsDnsConn {
+    let raw = fd.borrow().raw_fd().to_u64()
+    TlsDnsConn { idx: idx, raw: raw, dot: dot, state: TlsState.Connecting { fd: fd }, outbox: std.bytes.Bytes.new(), inbox: std.bytes.Bytes.new(), waiting: 0, born_ns: now, used_ns: now }
+}
+
+/// Puts a connection (back) into the poll set and the table.
+fn run(mut cl: artery.client.Client, move c: TlsDnsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
+    // Connecting: the socket turns writable. Otherwise try to send right away.
+    let waits = c.state is .Connecting
+    if !waits {
+        let step = advance(mut cl, move c)
+        if !step.1 {
+            drop_conn(mut cl, move step.0)
+            return ()
+        }
+        keep(mut cl, move step.0)
         return ()
     }
-    let ep = slot_got.ep
-    // C2 SNI override (HYBRID-TRANSPORTS §2.1): read once, off when empty.
-    // The override name is resolved BEFORE any socket is opened, so a
-    // malformed value strikes the resolver and returns without touching the
-    // network; with no override everything below is byte-identical to 2.1.
-    let sni_override = cl.cfg.tls_sni_override.clone()
-    let over_name: Option<tls.ServerName> = if sni_override.len() > 0 {
-        let picked = match effective_sni(ep.host, sni_override) {
-            .Some(v) => v,
-            .None => {
-                artery.balancer.on_timeout(mut cl.bal, idx, artery.client.now_ns())
-                return ()
-            },
-        }
-        let parsed: Option<tls.ServerName> = try {
-            Option.Some(tls.ServerName.parse(picked)?)
-        } catch {
-            tls.BadServerName { .. } => Option.None
-        }
-        match parsed {
-            .Some(v) => Option.Some(v),
-            .None => {
-                artery.balancer.on_timeout(mut cl.bal, idx, artery.client.now_ns())
-                return ()
-            },
-        }
-    } else {
-        Option.None
+    keep(mut cl, move c)
+}
+
+fn keep(mut cl: artery.client.Client, move c: TlsDnsConn) needs { std.sys.Poll } {
+    let write = c.outbox.len() > 0 || wants_write(c)
+    artery.netio.watch(mut cl.poll, c.raw, c.raw + artery.client.TOKEN_TLS_BASE, !(c.state is .Connecting), write)
+    cl.tls_conns.push(c)
+}
+
+fn wants_write(c: TlsDnsConn) -> bool {
+    match c.state {
+        .Connecting { .. } => true,
+        .Handshaking { hs } => tls.io.Handshake.wants_write(hs),
+        .Open { stream } => tls.io.Stream.wants_write(stream),
+        .Dead => false,
     }
-    let addr = cl.resolver_addrs.get(idx) catch { std.NotFound {} => dead_addr() }
-    let got: Option<std.os.Fd> = try {
-        Option.Some(std.sys.Net.connect(addr, Option.None)?)
-    } catch {
-        std.sys.IoError { .. } => Option.None
+}
+
+/// Closes a connection. Its unanswered queries run out in the ledger.
+fn drop_conn(mut cl: artery.client.Client, move c: TlsDnsConn) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    artery.netio.unwatch(mut cl.poll, c.raw)
+    close_conn(move c)
+}
+
+fn close_conn(move c: TlsDnsConn) needs { std.sys.Net, tls.Tls } {
+    let TlsDnsConn { state: state, .. } = c
+    match move state {
+        .Connecting { fd } => std.sys.Net.close_quiet(move fd),
+        .Handshaking { hs } => tls.io.Handshake.close(move hs),
+        .Open { stream } => tls.io.Stream.close(move stream),
+        .Dead => (),
     }
-    let fd = match got {
-        .Some(v) => v,
+}
+
+/// Takes a connection as far as it goes without waiting: the handshake, then
+/// writing what is queued, then reading what has arrived. False when it is over
+/// (what was read before the end is still in the inbox).
+fn advance(mut cl: artery.client.Client, move c: TlsDnsConn) -> (TlsDnsConn, bool) needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    let now_ms = artery.client.now_ns() / 1_000_000
+    let TlsDnsConn { idx, raw, dot, state, outbox, inbox, waiting, born_ns, used_ns } = c
+    let mut_over = false
+    let end = loop (s: TlsState = state) {
+        match move s {
+            .Connecting { fd } => {
+                let ok = try {
+                    std.sys.Net.connect_finish(fd)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if !ok {
+                    std.sys.Net.close_quiet(move fd)
+                    break TlsState.Dead
+                }
+                match begin_tls(cl, idx, move fd, now_ms) {
+                    .Some(hs) => continue(TlsState.Handshaking { hs: hs }),
+                    .None => break TlsState.Dead,
+                }
+            },
+            .Handshaking { hs } => {
+                let driven: Option<tls.io.Drive> = try { Option.Some(tls.io.Handshake.drive(move hs, now_ms)?) } catch { _ => Option.None }
+                match driven {
+                    .Some(.Open { stream }) => continue(TlsState.Open { stream: stream }),
+                    .Some(.Waiting { hs: again }) => break TlsState.Handshaking { hs: again },
+                    .None => break TlsState.Dead,
+                }
+            },
+            .Open { stream } => {
+                let sent = tls.io.Stream.write(move stream, outbox.view_of())
+                match sent.1 {
+                    .Moved { .. } => outbox.clear(),
+                    .Blocked => (), // earlier bytes first
+                    .Ended => mut_over = true,
+                    .Failed { .. } => mut_over = true,
+                }
+                let back = loop (st: tls.io.Stream = sent.0) {
+                    let got = tls.io.Stream.read(move st, mut inbox)
+                    match got.1 {
+                        .Moved { .. } => if inbox.len() < INBOX_LIMIT {
+                            continue(got.0)
+                        } else {
+                            break got.0
+                        },
+                        .Blocked => break got.0,
+                        .Ended => {
+                            mut_over = true
+                            break got.0
+                        },
+                        .Failed { .. } => {
+                            mut_over = true
+                            break got.0
+                        },
+                    }
+                }
+                break TlsState.Open { stream: back }
+            },
+            .Dead => break TlsState.Dead,
+        }
+    }
+    let alive = !mut_over && !(end is .Dead)
+    (TlsDnsConn { idx: idx, raw: raw, dot: dot, state: end, outbox: outbox, inbox: inbox, waiting: waiting, born_ns: born_ns, used_ns: used_ns }, alive)
+}
+
+/// Starts the TLS handshake on a connected socket.
+fn begin_tls(cl: artery.client.Client, idx: u64, move fd: std.os.Fd, now_ms: u64) -> Option<tls.io.Handshake> needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    let ep = match cl.tls_slots.get_view(idx) {
+        .Some(slot) => slot.ep.clone(),
         .None => {
-            artery.balancer.on_timeout(mut cl.bal, idx, artery.client.now_ns())
-            return ()
+            std.sys.Net.close_quiet(move fd)
+            return .None
         },
     }
-    std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => () }
-    let raw = fd.borrow().raw_fd().to_u64()
-    let seed32 = handshake_seed()
-    let now = std.time.Timestamp { ns: std.time.wall_ns() }
-    let alpn = if ep.dot {
-        Vec.new<str>()
-    } else {
-        ["http/1.1"].to_vec()
+    let name = match server_name(ep.host, cl.cfg.tls_sni_override) {
+        .Some(v) => v,
+        .None => {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        },
     }
     let roots = match cl.tls_roots {
         .Some(v) => v.clone(),
         .None => tls.TrustStore.new(),
     }
-    let req = build_request(ep, q)
-    // RFC 9525: an IP literal must match via iPAddress SANs, never be sent as
-    // a Dns SNI (AWS-LC rejects an IP in the Dns variant outright). The C2
-    // override replaces the name wholesale when set (already resolved above);
-    // the DoH Host header still names the REAL endpoint (§2.1).
-    let parsed_ip: Option<std.sys.IpAddr> = try {
-        Option.Some(std.sys.IpAddr.parse(ep.host.clone())?)
+    let cfg = tls.ClientConfig { server_name: name, roots: roots, alpn: if ep.dot { Vec.new<str>() } else { ["http/1.1"].to_vec() }, sig_schemes: Vec.new(), groups: Vec.new() }
+    // AWS-LC takes its randomness from the system and ignores this seed.
+    let seed = [7u8; 32]
+    try {
+        Option.Some(tls.io.Handshake.client(move cfg, move fd, seed, std.time.Timestamp { ns: std.time.wall_ns() }, now_ms, TLS_TIMEOUT_MS)?)
     } catch {
-        std.Malformed { .. } => Option.None
+        _ => Option.None // the socket is closed already
     }
-    let name = match over_name {
+}
+
+/// The name the handshake sends and checks: the override if there is one, else
+/// the endpoint's. An address is checked against the certificate's address
+/// entries and never sent as SNI (RFC 9525).
+fn server_name(host: str, sni_override: str) -> Option<tls.ServerName> {
+    let picked = effective_sni(host, sni_override)?
+    let ip: Option<std.sys.IpAddr> = try { Option.Some(std.sys.IpAddr.parse(picked)?) } catch { std.Malformed { .. } => Option.None }
+    match ip {
+        .Some(.V4(v4)) => {
+            let o = v4.octets()
+            .Some(tls.ServerName.Ip4 { addr: be(o, 0, 4).to_u32() })
+        },
+        .Some(.V6(v6)) => {
+            let o = v6.octets()
+            .Some(tls.ServerName.Ip6 { hi: be(o, 0, 8), lo: be(o, 8, 8) })
+        },
+        .None => {
+            let name = tls.ServerName.parse(picked) catch { tls.BadServerName { .. } => return .None }
+            .Some(name)
+        },
+    }
+}
+
+fn be(bytes: [u8], from: u64, n: u64) -> u64 {
+    let acc: u64 = 0
+    for i in from..from + n {
+        acc = (acc << 8) | bytes[i].to_u64()
+    }
+    acc
+}
+
+test "certificate names" {
+    assert server_name("dns.google", "") is .Some
+    assert server_name("dns.google", " padded.example") is .None
+    let assert .Some(.Ip4 { addr: a }) = server_name("9.8.7.6", "")
+    assert a == 0x09080706
+    let assert .Some(.Ip6 { hi: hi, lo: lo }) = server_name("2620:fe::9", "")
+    assert hi == 0x2620_00FE_0000_0000
+    assert lo == 9
+}
+
+/// Readiness of a TLS connection: go on with whatever it is doing, and hand on
+/// the answers it brought.
+pub fn tls_event(mut cl: artery.client.Client, raw: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } {
+    let c = match take_tls(mut cl, |x: TlsDnsConn| x.raw == raw) {
         .Some(v) => v,
-        .None => match parsed_ip {
-            .Some(ip) => match ip {
-                .V4(v4) => {
-                    let o = v4.octets()
-                    let u32be = ((o[0].to_u64() << 24) | (o[1].to_u64() << 16) | (o[2].to_u64() << 8) | o[3].to_u64()).to_u32()
-                    tls.ServerName.Ip4 { addr: u32be }
-                },
-                .V6(v6) => {
-                    let o = v6.octets()
-                    let hi = (o[0].to_u64() << 56) | (o[1].to_u64() << 48) | (o[2].to_u64() << 40) | (o[3].to_u64() << 32) | (o[4].to_u64() << 24) | (o[5].to_u64() << 16) | (o[6].to_u64() << 8) | o[7].to_u64()
-                    let lo = (o[8].to_u64() << 56) | (o[9].to_u64() << 48) | (o[10].to_u64() << 40) | (o[11].to_u64() << 32) | (o[12].to_u64() << 24) | (o[13].to_u64() << 16) | (o[14].to_u64() << 8) | o[15].to_u64()
-                    tls.ServerName.Ip6 { hi: hi, lo: lo }
-                },
+        .None => {
+            artery.netio.unwatch(mut cl.poll, raw)
+            return ()
+        },
+    }
+    let step = advance(mut cl, move c)
+    let c2 = step.0
+    let mut_alive = step.1
+    let answers = Vec.new<Vec<u8>>()
+    loop {
+        let got = next_answer(c2.dot, c2.inbox.view_of(), !mut_alive)
+        match got {
+            .More => break (),
+            .Bad => {
+                mut_alive = false
+                break ()
             },
-            .None => tls.ServerName.Dns(ep.host.clone()),
-        },
+            .Done { body: body, used: used, keep: keeps, .. } => {
+                c2.inbox.consume(used)
+                c2.waiting = if c2.waiting > 0 { c2.waiting - 1 } else { 0 }
+                c2.used_ns = artery.client.now_ns()
+                if extract_dns_message(body.view_of()) is .Some(msg) {
+                    answers.push(msg)
+                }
+                if !keeps {
+                    mut_alive = false
+                    break ()
+                }
+            },
+        }
     }
-    let cfg = tls.ClientConfig {
-        server_name: name,
-        roots: roots,
-        alpn: alpn,
-        sig_schemes: Vec.new(),
-        groups: Vec.new(),
-    }
-    let hs_got: Option<tls.io.Handshake> = try {
-        Option.Some(tls.io.Handshake.client(cfg, fd, seed32, now, now_ms, TLS_TIMEOUT_MS)?)
-    } catch {
-        _ => Option.None
-    }
-    let hs = match hs_got {
-        .Some(v) => v,
-        .None => {
-            // Handshake.client closes the descriptor itself on failure.
-            artery.balancer.on_timeout(mut cl.bal, idx, artery.client.now_ns())
-            return ()
-        },
-    }
-    let mut_conn = TlsDnsConn {
-        idx: idx,
-        raw: raw,
-        ep: ep,
-        state: TlsState.Handshaking { hs: hs },
-        outbox: req,
-        inbox: std.bytes.Bytes.new(),
-        await_reply: true,
-        head_len: 0,
-        body_len: 0,
-        have_len: false,
-        sent_ms: now_ms,
-    }
-    // The constructor may already carry the handshake far enough for an
-    // immediate drive; send the request the moment we are Open.
-    let driven = drive_hs(move mut_conn, now_ms)
-    let mut_c = driven.0
-    if driven.1 == DRIVE_OPEN {
-        let wr = conn_write(move mut_c)
-        tls_watch(mut cl, wr.0.raw, wr.1)
-        cl.tls_conns.push(wr.0)
+    let idx = c2.idx
+    // The connection goes back first: handling an answer may use it again.
+    if mut_alive && c2.inbox.len() < INBOX_LIMIT {
+        keep(mut cl, move c2)
     } else {
-        let ww = conn_wants_write(move mut_c)
-        tls_watch(mut cl, ww.0.raw, ww.1)
-        cl.tls_conns.push(ww.0)
+        drop_conn(mut cl, move c2)
+    }
+    next_in_queue(mut cl, idx)
+    for m in answers.view_of() {
+        artery.client.handle_dns_reply(mut cl, m.view_of(), Option.Some(idx))
     }
 }
 
-priv fn dead_endpoint() -> DohEndpoint {
-    DohEndpoint { host: "", port: DOT_DEFAULT_PORT, path: "", dot: true }
-}
-
-priv fn dead_addr() -> std.sys.SocketAddr {
-    std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([127u8, 0, 0, 1]), port: 53 }
-}
-
-/// Readable poll event on a TLS connection: drive the handshake, then write
-/// whatever is queued, then read and dispatch replies until the inbox stalls.
-pub fn tls_readable(mut cl: artery.client.Client, raw: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
-    let got = take_conn_by_raw(mut cl, raw)
-    let c0 = match got {
-        .Some(v) => v,
-        .None => {
-            tls_unwatch(mut cl, raw)
-            return ()
-        },
+/// The next complete answer in a receive buffer. A status other than 200 is an
+/// answer without a DNS message: the query failed, the connection is fine.
+fn next_answer(dot: bool, buf: [u8], closed: bool) -> HttpReply {
+    if !dot {
+        if buf.len() == 0 {
+            return .More
+        }
+        return match parse_http_reply(buf, closed) {
+            .Done { status: status, body: body, used: used, keep: keeps } => .Done { status: status, body: if status == 200 { body } else { Vec.new() }, used: used, keep: keeps },
+            .More => HttpReply.More,
+            .Bad => HttpReply.Bad,
+        }
     }
-    let now_ms = artery.client.now_ns() / 1_000_000
-    let driven = drive_hs(move c0, now_ms)
-    let c1 = driven.0
-    if driven.1 == DRIVE_DEAD {
-        tls_fail(mut cl, move c1, raw)
-        return ()
-    }
-    let wr = conn_write(move c1)
-    let mut_c = wr.0
-    if !wr.1 {
-        tls_fail(mut cl, move mut_c, raw)
-        return ()
-    }
-    // The reply budget is enforced per loop iteration by tls_pump; this loop
-    // only drains readable bytes until Blocked / Ended / a dispatchable reply.
-    loop (cur: TlsDnsConn = mut_c) {
-        let rd = conn_read(move cur)
-        let cur2 = rd.0
-        let out = rd.1
-        if out is ReadOutcome.Failed {
-            tls_fail(mut cl, move cur2, raw)
-            return ()
-        }
-        let rep = take_reply(mut cl, move cur2)
-        let cur3 = rep.0
-        if rep.1 is ReplyState.Done {
-            tls_done(mut cl, move cur3, raw)
-            return ()
-        }
-        if rep.1 is ReplyState.Failed {
-            tls_fail(mut cl, move cur3, raw)
-            return ()
-        }
-        if out is ReadOutcome.Blocked {
-            finish_event(mut cl, move cur3, raw)
-            return ()
-        }
-        if out is ReadOutcome.Ended {
-            // Graceful close but no dispatchable reply arrived: failure.
-            tls_fail(mut cl, move cur3, raw)
-            return ()
-        }
-        if cur3.inbox.len() > INBOX_LIMIT {
-            tls_fail(mut cl, move cur3, raw)
-            return ()
-        }
-        continue(cur3)
+    match artery.dnstransport.complete_frame(buf) {
+        .Some(total) => if total == 0 { .Bad } else { .Done { status: 200, body: buf[2..total].to_vec(), used: total, keep: true } },
+        .None => .More,
     }
 }
 
-/// Writable poll event on a TLS connection: drive the handshake (its queued
-/// ClientHello may need the socket), then flush the request outbox.
-pub fn tls_writable(mut cl: artery.client.Client, raw: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
-    let got = take_conn_by_raw(mut cl, raw)
-    let c0 = match got {
-        .Some(v) => v,
-        .None => {
-            tls_unwatch(mut cl, raw)
-            return ()
-        },
-    }
-    let now_ms = artery.client.now_ns() / 1_000_000
-    let driven = drive_hs(move c0, now_ms)
-    let c1 = driven.0
-    if driven.1 == DRIVE_DEAD {
-        tls_fail(mut cl, move c1, raw)
-        return ()
-    }
-    let wr = conn_write(move c1)
-    if !wr.1 {
-        tls_fail(mut cl, move wr.0, raw)
-        return ()
-    }
-    finish_event(mut cl, move wr.0, raw)
-}
-
-/// Per-event-loop-iteration maintenance: drive handshakes (they self-reap at
-/// their deadline), flush queued requests, enforce the reply budget, and
-/// re-arm poll interests.
-pub fn tls_pump(mut cl: artery.client.Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
-    if cl.tls_conns.len() == 0 {
-        return ()
-    }
-    let now_ms = artery.client.now_ns() / 1_000_000
-    loop (i: u64 = 0) {
-        if i >= cl.tls_conns.len() {
-            break ()
-        }
-        let removed: Option<TlsDnsConn> = try {
-            Option.Some(cl.tls_conns.swap_remove(i)?)
-        } catch {
-            std.NotFound {} => Option.None
-        }
-        let c0 = match removed {
-            .Some(v) => v,
-            .None => continue(i + 1),
-        }
-        let driven = drive_hs(move c0, now_ms)
-        let c1 = driven.0
-        if driven.1 == DRIVE_DEAD {
-            let dead_raw = c1.raw
-            tls_fail(mut cl, move c1, dead_raw)
-            continue(i + 1)
-        }
-        if driven.1 == DRIVE_WAITING {
-            let ww = conn_wants_write(move c1)
-            tls_watch(mut cl, ww.0.raw, ww.1)
-            cl.tls_conns.push(ww.0)
-            continue(i + 1)
-        }
-        let wr = conn_write(move c1)
-        let mut_c = wr.0
-        if !wr.1 {
-            let dead_raw = mut_c.raw
-            tls_fail(mut cl, move mut_c, dead_raw)
-            continue(i + 1)
-        }
-        if mut_c.await_reply && now_ms > mut_c.sent_ms + TLS_TIMEOUT_MS {
-            let dead_raw = mut_c.raw
-            tls_fail(mut cl, move mut_c, dead_raw)
-            continue(i + 1)
-        }
-        let ww = conn_wants_write(move mut_c)
-        tls_watch(mut cl, ww.0.raw, ww.1)
-        cl.tls_conns.push(ww.0)
-        continue(i + 1)
-    }
-}
-
-priv fn take_conn_by_raw(mut cl: artery.client.Client, raw: u64) -> Option<TlsDnsConn> {
-    let mut_found: u64 = std.u64.MAX
+fn take_tls(mut cl: artery.client.Client, want: |TlsDnsConn| -> bool) -> Option<TlsDnsConn> {
     let items = cl.tls_conns.view_linear()
     for i in 0..items.len() {
-        if items[i].raw == raw {
-            mut_found = i
-            break ()
+        if want(items[i]) {
+            return cl.tls_conns.try_remove(i)
         }
-    }
-    if mut_found == std.u64.MAX {
-        return .None
-    }
-    let removed: Option<TlsDnsConn> = try {
-        Option.Some(cl.tls_conns.swap_remove(mut_found)?)
-    } catch {
-        std.NotFound {} => Option.None
-    }
-    removed
-}
-
-/// Re-arms poll interest and returns the conn to the pool after an event.
-priv fn finish_event(mut cl: artery.client.Client, move c: TlsDnsConn, raw: u64) needs { std.sys.Poll } {
-    let ww = conn_wants_write(move c)
-    tls_watch(mut cl, raw, ww.1)
-    cl.tls_conns.push(ww.0)
-}
-
-/// Checks the inbox for one complete DNS message and dispatches it through
-/// the client's shared reply path (balancer scoring, RTT stamps, decryption).
-/// DoT: RFC 7766 frames. DoH: HTTP head + Content-Length-bounded body, or
-/// read-to-end of a body without Content-Length (Connection: close).
-/// Whole-value: returns (conn, reply state).
-priv fn take_reply(mut cl: artery.client.Client, move c: TlsDnsConn) -> (TlsDnsConn, ReplyState) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
-    let TlsDnsConn { state, idx, raw, ep, outbox, inbox, await_reply, head_len, body_len, have_len, sent_ms } = c
-    let reply = reply_state(idx, ep.dot, mut inbox, mut head_len, mut body_len, mut have_len)
-    if reply is ReplyState.Done {
-        let body = pending_body(idx, ep.dot, inbox.view_of(), head_len, body_len, have_len)
-        match body {
-            .Some(msg) => dispatch(mut cl, idx, msg.view_of()),
-            .None => (),
-        }
-    }
-    (TlsDnsConn { idx: idx, raw: raw, ep: ep, state: state, outbox: outbox, inbox: inbox, await_reply: await_reply, head_len: head_len, body_len: body_len, have_len: have_len, sent_ms: sent_ms }, reply)
-}
-
-/// Pure-ish core of [[take_reply]] over the inbox fields: is a complete DNS
-/// message buffered (Done), a failed exchange (Failed), or more bytes needed
-/// (Waiting)? Mutates the head-parse fields in place.
-priv fn reply_state(idx: u64, dot: bool, mut inbox: std.bytes.Bytes, mut head_len: u64, mut body_len: u64, mut have_len: bool) -> ReplyState {
-    if dot {
-        let view = inbox.view_of()
-        let total_got = artery.dnstransport.complete_frame(view)
-        let total = match total_got {
-            .Some(v) => v,
-            .None => return ReplyState.Waiting,
-        }
-        if total == 0 {
-            // Zero-length prefix is corruption (same rule as the TCP path).
-            return ReplyState.Failed
-        }
-        return ReplyState.Done
-    }
-    if head_len == 0 {
-        let head_got = parse_doh_response_head(inbox.view_of())
-        match head_got {
-            .Some(triple) => {
-                head_len = triple.0
-                body_len = triple.1
-                have_len = triple.2
-            },
-            .None => {
-                // A complete-but-unusable head (non-200 / garbage) is a failed
-                // exchange; an incomplete head just needs more bytes.
-                let end_got = doh_head_end(inbox.view_of())
-                if end_got is .Some(_) {
-                    return ReplyState.Failed
-                }
-                return ReplyState.Waiting
-            },
-        }
-    }
-    let view2 = inbox.view_of()
-    if have_len {
-        if view2.len() >= head_len + body_len {
-            return ReplyState.Done
-        }
-        return ReplyState.Waiting
-    }
-    // No Content-Length: the body ends at the peer's close_notify. The caller
-    // (which owns the TLS state) supplies peer-closed via `have_len` reuse.
-    ReplyState.Waiting
-}
-
-/// Extracts the buffered DNS message once [[reply_state]] returned Done:
-/// the RFC 7766 frame payload for DoT, the bounded or connection-close body
-/// for DoH.
-priv fn pending_body(idx: u64, dot: bool, view: [u8], head_len: u64, body_len: u64, have_len: bool) -> Option<std.bytes.Bytes> {
-    if dot {
-        let total_got = artery.dnstransport.complete_frame(view)
-        let total = match total_got {
-            .Some(v) => v,
-            .None => return .None,
-        }
-        if total == 0 {
-            return .None
-        }
-        return .Some(artery.dnstransport.frame_payload(view, total))
-    }
-    if have_len {
-        if view.len() >= head_len + body_len {
-            return .Some(view_bytes(view, head_len, head_len + body_len))
-        }
-        return .None
-    }
-    if view.len() > head_len {
-        return .Some(view_bytes(view, head_len, view.len()))
     }
     .None
 }
 
-/// Copies a byte range into an owned buffer (view slices cannot cross the
-/// dispatch call).
-priv fn view_bytes(view: [u8], from: u64, to: u64) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.with_capacity(to - from)
-    loop (i: u64 = from) {
-        if i >= to {
+/// Gives a connection that became free (or a new one) the query that has waited
+/// longest for this resolver.
+fn next_in_queue(mut cl: artery.client.Client, idx: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
+    let mut_at: u64 = std.u64.MAX
+    for i in 0..cl.tls_queue.len() {
+        if cl.tls_queue.view_of()[i].idx == idx {
+            mut_at = i
             break ()
         }
-        out.push_byte(view[i])
-        continue(i + 1)
     }
-    out
-}
-
-/// Feeds one extracted DNS message into the client's shared reply path
-/// (handle_dns_reply scores the resolver and decrypts the tunnel datagram).
-/// Garbage DNS payloads are dropped there without harming the transport.
-priv fn dispatch(mut cl: artery.client.Client, idx: u64, msg: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
-    let owned = extract_dns_message(msg)
-    match owned {
-        .Some(bytes) => artery.client.handle_dns_reply(mut cl, bytes.view_of(), .Some(idx)),
-        .None => (),
+    let w = match cl.tls_queue.try_remove(mut_at) {
+        .Some(v) => v,
+        .None => return (),
+    }
+    let now = artery.client.now_ns()
+    let idle = take_tls(mut cl, |c: TlsDnsConn| c.idx == idx && c.waiting == 0)
+    let free: Option<TlsDnsConn> = match idle {
+        .Some(c) => .Some(c),
+        .None => if count_of(cl, idx) < DOH_CONNS { open_conn(mut cl, idx, false) } else { .None },
+    }
+    match free {
+        .Some(c) => {
+            load(mut c, w.request, now)
+            run(mut cl, move c)
+        },
+        .None => cl.tls_queue.insert(0, w) catch { std.NotFound {} => () },
     }
 }
 
-/// Closes a finished TLS conn after its reply was dispatched (success path:
-/// the balancer was already rewarded inside handle_dns_reply).
-priv fn tls_done(mut cl: artery.client.Client, move c: TlsDnsConn, raw: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
-    tls_unwatch(mut cl, raw)
-    tls_conn_close(move c)
+fn count_of(cl: artery.client.Client, idx: u64) -> u64 {
+    let mut_n: u64 = 0
+    for c in cl.tls_conns.view_linear() {
+        if c.idx == idx {
+            mut_n = mut_n + 1
+        }
+    }
+    mut_n
 }
 
-/// Closes a failed TLS conn and strikes the resolver so the pool rotates
-/// away from it (same signal shape as the UDP/TCP failure paths).
-priv fn tls_fail(mut cl: artery.client.Client, move c: TlsDnsConn, raw: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    let idx = c.idx
-    tls_unwatch(mut cl, raw)
-    tls_conn_close(move c)
-    artery.balancer.on_timeout(mut cl.bal, idx, artery.client.now_ns())
+/// Called on every round of the event loop: closes connections that take too
+/// long to come up and those nobody uses, drops queries that waited too long.
+pub fn tls_pump(mut cl: artery.client.Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if cl.tls_conns.len() == 0 {
+        return ()
+    }
+    let now = artery.client.now_ns()
+    loop {
+        match take_tls(mut cl, |c: TlsDnsConn| overdue(c, now)) {
+            .Some(c) => drop_conn(mut cl, move c),
+            .None => break (),
+        }
+    }
+    cl.tls_queue.retain(|w| now < w.at_ns + QUEUE_NS)
 }
 
-/// Teardown drain: closes every TLS conn's TLS object and socket. Call inside
-/// a provide { tls.awslc.Sys, tls.awslc.Live } block.
+fn overdue(c: TlsDnsConn, now: u64) -> bool {
+    let coming_up = c.state is .Connecting || c.state is .Handshaking
+    (coming_up && now >= c.born_ns + TLS_TIMEOUT_MS * 1_000_000) || now >= c.used_ns + TLS_IDLE_NS
+}
+
+/// Closes every connection (shutdown).
 pub fn tls_drain(move conns: Vec<TlsDnsConn>) needs { std.sys.Net, tls.Tls } {
-    Vec.drain_with<TlsDnsConn>(move conns, |move c: TlsDnsConn| {
-        tls_conn_close(move c)
-    })
+    Vec.drain_with<TlsDnsConn>(move conns, |move c: TlsDnsConn| close_conn(move c))
 }
+
+// ---- tests ----
 
 test "endpoint parsing happy paths" {
-    let doh = parse_endpoint("https://cloudflare-dns.com/dns-query") ?? dead_endpoint()
+    let doh = parse_endpoint("https://cloudflare-dns.com/dns-query") ?? no_slot().ep
     assert doh.host == "cloudflare-dns.com"
     assert doh.port == 443
     assert doh.path == "/dns-query"
     assert !doh.dot
-    let doh_ip = parse_endpoint("https://1.1.1.1") ?? dead_endpoint()
+    let doh_ip = parse_endpoint("https://1.1.1.1") ?? no_slot().ep
     assert doh_ip.host == "1.1.1.1"
     assert doh_ip.port == 443
     assert doh_ip.path == DOH_DEFAULT_PATH
     assert !doh_ip.dot
-    let doh_port = parse_endpoint("https://dns.Google:8443/custom") ?? dead_endpoint()
+    let doh_port = parse_endpoint("https://dns.Google:8443/custom") ?? no_slot().ep
     assert doh_port.host == "dns.google"
     assert doh_port.port == 8443
     assert doh_port.path == "/custom"
-    let dot = parse_endpoint("tls://9.9.9.9") ?? dead_endpoint()
+    let dot = parse_endpoint("tls://9.9.9.9") ?? no_slot().ep
     assert dot.host == "9.9.9.9"
     assert dot.port == 853
     assert dot.path == ""
     assert dot.dot
-    let dot_port = parse_endpoint("tls://dns.quad9.net:8853") ?? dead_endpoint()
+    let dot_port = parse_endpoint("tls://dns.quad9.net:8853") ?? no_slot().ep
     assert dot_port.port == 8853
     assert dot_port.dot
-    let v6 = parse_endpoint("tls://[2606:4700:4700::1111]:853") ?? dead_endpoint()
+    let v6 = parse_endpoint("tls://[2606:4700:4700::1111]:853") ?? no_slot().ep
     assert v6.host == "2606:4700:4700::1111"
     assert v6.port == 853
 }
@@ -1120,53 +855,49 @@ test "endpoint parsing rejects junk" {
     assert parse_endpoint("tls://host:name") is .None
 }
 
-test "doh head parsing" {
-    // A plausible 16-byte DNS response body (QR bit set in byte 2).
-    let mut_msg = Vec.filled<u8>(16, 0u8)
-    mut_msg.set(2, 128u8) catch { std.NotFound {} => () }
-    let msg = mut_msg.view_of()
-    let head = "HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n"
-    let mut_buf = std.bytes.Bytes.new()
-    mut_buf.push_str(head)
-    mut_buf.push_bytes(msg)
-    let v = mut_buf.view_of()
-    let got = parse_doh_response_head(v) ?? (0, 0, false)
-    assert got.0 == 39
-    assert got.1 == 16
-    assert got.2
-    // Incomplete head needs more bytes.
-    let mut_half = std.bytes.Bytes.new()
-    mut_half.push_str("HTTP/1.1 200 OK\r\nCon")
-    assert parse_doh_response_head(mut_half.view_of()) is .None
-    // No Content-Length: read until close.
-    let mut_nolen = std.bytes.Bytes.new()
-    mut_nolen.push_str("HTTP/1.1 200 OK\r\nServer: x\r\n\r\n")
-    let got2 = parse_doh_response_head(mut_nolen.view_of()) ?? (0, 0, false)
-    assert got2.2 is false
-    assert got2.1 == 0
-    // Non-200 status is a failed exchange.
-    let mut_403 = std.bytes.Bytes.new()
-    mut_403.push_str("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
-    assert parse_doh_response_head(mut_403.view_of()) is .None
-    // Garbage is a failed exchange.
-    let mut_junk = std.bytes.Bytes.new()
-    mut_junk.push_str("not http at all\r\n\r\n")
-    assert parse_doh_response_head(mut_junk.view_of()) is .None
-    // Audit N-23a regression: an absurd Content-Length fails the exchange
-    // instead of overflowing head_len + body_len downstream.
-    let mut_huge = std.bytes.Bytes.new()
-    mut_huge.push_str("HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n")
-    assert parse_doh_response_head(mut_huge.view_of()) is .None
-    let mut_big = std.bytes.Bytes.new()
-    mut_big.push_str("HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n")
-    assert parse_doh_response_head(mut_big.view_of()) is .None
-    // Body extraction after the head: a real DNS message, not HTTP bytes.
-    let body = v[39..v.len()]
-    let dns = extract_dns_message(body) ?? Vec.new()
-    assert dns.len() == 16
-    assert (dns.get(2) ?? 0u8) == 128u8
-    // A 4-byte body is not a DNS message.
-    assert extract_dns_message([1u8, 2, 3, 4]) is .None
+priv fn reply(text: str, closed: bool) -> HttpReply {
+    parse_http_reply(std.bytes.of_str(text).view_of(), closed)
+}
+
+test "HTTP responses: length, chunks, or until the end" {
+    let ok = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: 5\r\n\r\n"
+    assert reply(ok, false) is .More
+    assert reply("${ok}hell", false) is .More
+    let assert .Done { status: s1, body: b1, used: u1, keep: k1 } = reply("${ok}helloHTTP/1.1", false)
+    assert s1 == 200
+    assert b1 == std.bytes.of_str("hello")
+    assert u1 == ok.len() + 5
+    assert k1
+    let chunked = "HTTP/1.1 200 OK\r\ntransfer-encoding: CHUNKED\r\n\r\n"
+    assert reply("${chunked}5\r\nhel", false) is .More
+    let assert .Done { body: b2, used: u2, .. } = reply("${chunked}3\r\nhel\r\n02;x=y\r\nlo\r\n0\r\n\r\nrest", false)
+    assert b2 == std.bytes.of_str("hello")
+    assert u2 == chunked.len() + 25
+    // No length at all: the end of the connection ends the body.
+    let open = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello"
+    assert reply(open, false) is .More
+    let assert .Done { body: b3, keep: k3, .. } = reply(open, true)
+    assert b3 == std.bytes.of_str("hello")
+    assert !k3
+}
+
+test "HTTP errors and garbage" {
+    let assert .Done { status: s, keep: k, .. } = reply("HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n", false)
+    assert s == 503
+    assert k // the next query may use the connection
+    for bad in ["SSH-2.0-x\r\n\r\n", "HTTP/1.1 abc OK\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFFFF\r\n"] {
+        assert reply(bad, false) is .Bad
+    }
+    // Seeded noise never traps, whatever it looks like.
+    let r = std.rand.seeded(41)
+    for _ in 0..300 {
+        let b = std.bytes.Bytes.new()
+        b.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        for _ in 0..r.below(40) {
+            b.push_byte([48u8, 49, 97, 13, 10, 59, 255][r.below(7)])
+        }
+        let _ = parse_http_reply(b.view_of(), r.below(2) == 0)
+    }
 }
 
 test "extract_dns_message validation" {
@@ -1221,52 +952,26 @@ test "override builds a valid ServerName" {
     assert refused
 }
 
-test "default config keeps request bytes identical (C2 identity)" {
-    // HYBRID-TRANSPORTS §6.1: with none of the new keys set, today's wire
-    // encoding is untouched — build_request has no override parameter at all
-    // (Host stays the REAL endpoint even when an override is configured), and
-    // the empty override selects the endpoint host for SNI.
-    let doh = parse_endpoint("https://cloudflare-dns.com/dns-query") ?? dead_endpoint()
+test "request shapes" {
     let q = [1u8, 2, 3]
-    let req = build_request(doh, q)
-    let text = req.to_str() catch { std.Malformed { .. } => "" }
-    assert text.contains("Host: cloudflare-dns.com\r\n")
-    assert text.starts_with("GET /dns-query?dns=")
-    assert (effective_sni(doh.host, "") ?? "") == doh.host
-    let dot = parse_endpoint("tls://9.9.9.9") ?? dead_endpoint()
-    let framed = build_request(dot, q)
-    assert framed.len() == 5
-    assert (effective_sni(dot.host, "") ?? "") == dot.host
+    let doh = parse_endpoint("https://dns.example/dns-query") ?? no_slot().ep
+    let text = std.text.from_utf8_lossy(build_request(doh, q).view_of())
+    assert text.starts_with("POST /dns-query HTTP/1.1\r\nHost: dns.example\r\n")
+    assert text.contains("\r\nContent-Length: 3\r\n\r\n")
+    // The connection is used again, so nothing may ask for it to be closed.
+    assert !text.contains("close")
+    let six = parse_endpoint("https://[2001:db8::1]:8443/q") ?? no_slot().ep
+    assert std.text.from_utf8_lossy(build_request(six, q).view_of()).contains("Host: [2001:db8::1]:8443\r\n")
+    let dot = parse_endpoint("tls://dns.example") ?? no_slot().ep
+    assert build_request(dot, q).view_of() == [0u8, 3, 1, 2, 3]
 }
 
-test "build_request shapes" {    let doh = parse_endpoint("https://cloudflare-dns.com/dns-query") ?? dead_endpoint()
-    let q = [1u8, 2, 3]
-    let req = build_request(doh, q)
-    let text = req.to_str() catch { std.Malformed { .. } => "" }
-    assert text.starts_with("GET /dns-query?dns=")
-    assert text.contains("Host: cloudflare-dns.com\r\n")
-    assert text.contains("Accept: application/dns-message\r\n")
-    assert text.contains("Connection: close\r\n")
-    assert text.ends_with("\r\n\r\n")
-    // Non-default port lands in the Host header (RFC 7230 Section 5.4).
-    let doh_alt = parse_endpoint("https://dns.example.com:8443") ?? dead_endpoint()
-    let req2 = build_request(doh_alt, q)
-    let text2 = req2.to_str() catch { std.Malformed { .. } => "" }
-    assert text2.contains("Host: dns.example.com:8443\r\n")
-    assert text2.starts_with("GET /dns-query?dns=")
-    // DoT rides RFC 7766 framing.
-    let dot = parse_endpoint("tls://9.9.9.9") ?? dead_endpoint()
-    let framed = build_request(dot, q)
-    assert framed.len() == 5
-    assert framed.byte(0) == 0u8
-    assert framed.byte(1) == 3u8
-    assert framed.byte(4) == 3u8
-    // The b64url payload decodes back to the query.
-    let at = text.find("?dns=") ?? 0
-    let b64part = text[at + 5..text.len()].clone()
-    let end = b64part.find(" ") ?? 0
-    let tok = b64part[0..end].clone()
-    let decoded = artery.config.b64url_decode(tok) catch { std.Malformed { .. } => Vec.new() }
-    assert decoded.len() == 3
-    assert (decoded.get(2) ?? 0u8) == 3u8
+test "DoT answers arrive back to back" {
+    let buf = [0u8, 2, 7, 7, 0, 1, 9, 0]
+    let assert .Done { body: a, used: n, .. } = next_answer(true, buf, false)
+    assert a == [7u8, 7]
+    let assert .Done { body: b, used: m, .. } = next_answer(true, buf[n..8], false)
+    assert b == [9u8]
+    assert next_answer(true, buf[n + m..8], false) is .More
+    assert next_answer(true, [0u8, 0, 1], false) is .Bad
 }

@@ -1,0 +1,184 @@
+/// Resolvers over plain TCP (RFC 7766).
+///
+/// Same namespace as client.blood. TCP is used for resolvers configured as
+/// "tcp://", for those that never answer over UDP, and for those that cut UDP
+/// answers short. Connections stay open and carry many queries at a time, so
+/// after the first one TCP costs no extra round trip.
+namespace artery.client
+
+/// Connections per resolver. Some resolvers work through a connection's queries
+/// one after the other; several connections keep a slow one from holding up the
+/// rest.
+pub const TCP_CONNS: u64 = 4
+
+/// An idle connection is closed after this long (resolvers do the same).
+pub const TCP_IDLE_NS: u64 = 15_000_000_000
+
+/// One TCP connection to a recursive resolver.
+pub struct ResolverTcp {
+    pub idx: u64
+    pub raw: u64
+    pub fd: std.os.Fd
+    pub outbox: std.bytes.Bytes
+    pub inbox: std.bytes.Bytes
+    pub connecting: bool
+    /// Queries sent and not answered yet.
+    pub waiting: u64
+    /// It has brought at least one answer.
+    pub proven: bool
+    pub used_ns: u64
+}
+
+/// Sends one DNS query to resolver `idx`.
+fn tcp_send(mut cl: Client, idx: u64, q: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let mut_count: u64 = 0
+    let mut_least: u64 = std.u64.MAX
+    let mut_best: u64 = std.u64.MAX
+    let items = cl.tcp.view_linear()
+    for i in 0..items.len() {
+        if items[i].idx == idx {
+            mut_count = mut_count + 1
+            if items[i].waiting < mut_least {
+                mut_least = items[i].waiting
+                mut_best = i
+            }
+        }
+    }
+    let framed = artery.dnstransport.frame_query(q)
+    let found: Option<ResolverTcp> = if mut_least == 0 || mut_count >= TCP_CONNS { cl.tcp.try_remove(mut_best) } else { Option.None }
+    let c = match found {
+        .Some(v) => v,
+        .None => match tcp_open(mut cl, idx) {
+            .Some(v) => v,
+            .None => return (),
+        },
+    }
+    c.outbox.push_bytes(framed.view_of())
+    c.waiting = c.waiting + 1
+    c.used_ns = now_ns()
+    settle_tcp(mut cl, move c)
+}
+
+fn tcp_open(mut cl: Client, idx: u64) -> Option<ResolverTcp> needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let addr = resolver_addr_of(cl.resolver_addrs, idx)
+    let start = std.sys.Net.connect_start(addr) catch {
+        std.sys.IoError { .. } => {
+            tcp_failed(mut cl, idx)
+            return .None
+        }
+    }
+    let now = now_ns()
+    match start {
+        .Connected { fd: fd } => .Some(ResolverTcp { idx: idx, raw: fd.borrow().raw_fd().to_u64(), fd: fd, outbox: std.bytes.Bytes.new(), inbox: std.bytes.Bytes.new(), connecting: false, waiting: 0, proven: false, used_ns: now }),
+        .InProgress { fd: fd } => .Some(ResolverTcp { idx: idx, raw: fd.borrow().raw_fd().to_u64(), fd: fd, outbox: std.bytes.Bytes.new(), inbox: std.bytes.Bytes.new(), connecting: true, waiting: 0, proven: false, used_ns: now }),
+    }
+}
+
+/// A connection could not be opened, or ended without a single answer.
+fn tcp_failed(mut cl: Client, idx: u64) needs { std.sys.Stdio } {
+    let cells = cl.transports.slice_mut(idx, idx + 1)
+    if artery.dnstransport.note_tcp_fail(mut cells[0]) {
+        artery.log.info("resolver ${cl.bal.resolvers.view_of()[idx].addr}: TCP does not work either, back to UDP")
+    }
+}
+
+/// Writes what is due and puts the connection back.
+fn settle_tcp(mut cl: Client, move c: ResolverTcp) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if !c.connecting && artery.netio.write_out(c.fd, mut c.outbox) is .Failed {
+        tcp_close(mut cl, move c)
+        return ()
+    }
+    artery.netio.watch(mut cl.poll, c.raw, c.raw + TOKEN_TCP_BASE, !c.connecting, c.connecting || c.outbox.len() > 0)
+    cl.tcp.push(c)
+}
+
+/// Closes a connection. Its unanswered queries run out in the ledger.
+fn tcp_close(mut cl: Client, move c: ResolverTcp) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    artery.netio.unwatch(mut cl.poll, c.raw)
+    if !c.proven {
+        tcp_failed(mut cl, c.idx)
+    }
+    std.sys.Net.close_quiet(move c.fd)
+}
+
+fn take_tcp(mut cl: Client, want: |ResolverTcp| -> bool) -> Option<ResolverTcp> {
+    let items = cl.tcp.view_linear()
+    for i in 0..items.len() {
+        if want(items[i]) {
+            return cl.tcp.try_remove(i)
+        }
+    }
+    .None
+}
+
+/// Readiness of a resolver connection: connected, answers, or closed.
+fn tcp_event(mut cl: Client, raw: u64, readable: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } {
+    let c = match take_tcp(mut cl, |x: ResolverTcp| x.raw == raw) {
+        .Some(v) => v,
+        .None => {
+            artery.netio.unwatch(mut cl.poll, raw)
+            return ()
+        },
+    }
+    if c.connecting {
+        let ok = try {
+            std.sys.Net.connect_finish(c.fd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !ok {
+            tcp_close(mut cl, move c)
+            return ()
+        }
+        c.connecting = false
+    }
+    let mut_over = false
+    if readable {
+        mut_over = match artery.netio.read_some(c.fd, mut c.inbox, 65535) {
+            .Got => false,
+            .Wait => false,
+            .Closed => true,
+            .Failed => true,
+        }
+    }
+    let idx = c.idx
+    let msgs = Vec.new<std.bytes.Bytes>()
+    loop {
+        let total = match artery.dnstransport.complete_frame(c.inbox.view_of()) {
+            .Some(v) => v,
+            .None => break (),
+        }
+        if total == 0 {
+            mut_over = true // a zero length prefix is garbage
+            break ()
+        }
+        msgs.push(artery.dnstransport.frame_payload(c.inbox.view_of(), total))
+        c.inbox.consume(total)
+        c.waiting = if c.waiting > 0 { c.waiting - 1 } else { 0 }
+        c.proven = true
+    }
+    if msgs.len() > 0 {
+        c.used_ns = now_ns()
+    }
+    // Put the connection away first: handling an answer may use it again.
+    if mut_over {
+        tcp_close(mut cl, move c)
+    } else {
+        settle_tcp(mut cl, move c)
+    }
+    for m in msgs.view_of() {
+        handle_dns_reply(mut cl, m.view_of(), Option.Some(idx))
+    }
+}
+
+/// Closes connections nobody uses, and those that never got through.
+fn sweep_tcp(mut cl: Client, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let dial_ns = artery.dialq.clamp_timeout(cl.cfg.dial_timeout_ms) * 1_000_000
+    loop {
+        match take_tcp(mut cl, |c: ResolverTcp| now >= c.used_ns + TCP_IDLE_NS || (c.connecting && now >= c.used_ns + dial_ns)) {
+            .Some(c) => tcp_close(mut cl, move c),
+            .None => break (),
+        }
+    }
+}

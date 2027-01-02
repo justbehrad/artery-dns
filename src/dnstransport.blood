@@ -1,27 +1,11 @@
-/// DNS transports beyond UDP/53.
+/// DNS over TCP (RFC 7766: every message has a two-byte length in front), and
+/// which transport to use for which resolver.
 ///
-/// Hostile networks increasingly blackhole or throttle plain UDP DNS. This
-/// module adds TCP DNS (RFC 7766 framing: a 2-byte big-endian length prefix
-/// before every DNS message) on both ends of the tunnel:
-///
-///   client  resolver entries may be "tcp://host:port" or "udp://host:port"
-///           (bare = udp). When a UDP resolver times out UDP_FAIL_LIMIT
-///           consecutive watchdog rounds, the client automatically retries the
-///           same resolver over TCP/53 and REMEMBERS the working transport; it
-///           reverts to UDP after TCP_FAIL_LIMIT consecutive TCP failures.
-///   server  when `listen_tcp` is configured, the server accepts TCP on that
-///           address and feeds framed queries through the SAME handle_query
-///           path, framing replies back. One connection may carry several
-///           sequential queries; our client uses one query per connection.
-///
-/// The event loop stays single-threaded and poller-driven: sockets are
-/// non-blocking, reads happen on readable events, writes drain until EAGAIN.
-///
-/// Honest limitation: the stdlib exposes only a blocking `std.sys.Net.connect`,
-/// so opening a TCP connection briefly blocks the loop (typically one RTT to
-/// the resolver). The fallback is opened lazily, only after UDP has failed
-/// four watchdog rounds, so this cost is paid rarely; everything after the
-/// connect is non-blocking.
+///   client  resolver entries are "udp://host:port", "tcp://host:port" or bare
+///           (= UDP). A resolver that never answers over UDP is tried over TCP,
+///           and the client remembers what works; "tcp://" always means TCP.
+///           The connections live in client_tcp.blood.
+///   server  `listen_tcp` accepts the same queries over TCP.
 namespace artery.dnstransport
 
 /// Consecutive UDP watchdog rounds before a resolver is retried over TCP.
@@ -34,12 +18,15 @@ pub const TCP_FAIL_LIMIT: u64 = 4
 /// that drive the automatic fallback in both directions.
 pub struct TransportState {
     pub prefer_tcp: bool
+    /// Configured as "tcp://": never falls back to UDP.
+    pub only_tcp: bool
     pub udp_fails: u64
     pub tcp_fails: u64
 }
 
-pub fn new_transport(prefer_tcp: bool) -> TransportState {
-    TransportState { prefer_tcp: prefer_tcp, udp_fails: 0, tcp_fails: 0 }
+/// `tcp` = the resolver is configured as "tcp://".
+pub fn new_transport(tcp: bool) -> TransportState {
+    TransportState { prefer_tcp: tcp, only_tcp: tcp, udp_fails: 0, tcp_fails: 0 }
 }
 
 /// Watchdog round elapsed with no reply while a UDP query was outstanding.
@@ -69,6 +56,9 @@ pub fn note_tcp_ok(mut st: TransportState) {
 /// A TCP exchange failed (connect refused/timeout, write error, EOF without a
 /// reply). Returns true when this deactivates the TCP preference (revert to UDP).
 pub fn note_tcp_fail(mut st: TransportState) -> bool {
+    if st.only_tcp {
+        return false
+    }
     st.tcp_fails = st.tcp_fails + 1
     if st.tcp_fails >= TCP_FAIL_LIMIT {
         st.tcp_fails = 0
@@ -76,17 +66,6 @@ pub fn note_tcp_fail(mut st: TransportState) -> bool {
         return true
     }
     false
-}
-
-/// One live TCP connection to a recursive resolver (client side). One in-flight
-/// query per connection: the connection is closed as soon as a reply arrives.
-pub struct ResolverTcp {
-    pub idx: u64
-    pub raw: u64
-    pub fd: std.os.Fd
-    pub outbox: std.bytes.Bytes
-    pub inbox: std.bytes.Bytes
-    pub awaiting: bool
 }
 
 /// Splits a resolver entry into (host, port, prefer_tcp) WITHOUT any network
@@ -211,6 +190,12 @@ test "transport fallback flips both ways" {
     }
     assert mut_reverted
     assert !mut_st.prefer_tcp
+    // "tcp://" in the config means it.
+    let fixed = new_transport(true)
+    for _ in 0..10 {
+        assert !note_tcp_fail(mut fixed)
+    }
+    assert fixed.prefer_tcp
 }
 
 test "udp timeout below the limit does not flip" {

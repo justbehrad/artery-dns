@@ -1,38 +1,40 @@
-/// Tunnel packet formats (protocol v2).
+/// Tunnel datagrams (protocol v3).
 ///
-/// Every datagram is one AES-256-GCM blob. Uplink blobs ride inside the QNAME as
-/// base32 (client -> server); downlink blobs ride inside TXT rdata as raw bytes
-/// (server -> client), avoiding base32 overhead on the reply path.
+/// Every datagram is one AES-256-GCM blob, carried uplink in a query name and
+/// downlink in a TXT record (frame.blood has the bytes around it). Its sequence
+/// number travels in front of the blob and is bound to it as part of the nonce
+/// and the associated data, so the plaintext does not repeat it.
 ///
-/// v2 FRAMING (outside the AEAD):
-///   uplink:   u8 key_id | u32 seq (BE) | ciphertext || 16B tag   (base32'd into QNAME)
-///   downlink: u32 seq (BE) | ciphertext || 16B tag               (TXT rdata)
-/// `key_id` selects the PSK on multi-PSK servers (see cryptoutil.key_id).
-///
-/// Plaintext datagram layout (what the AEAD protects):
+/// Plaintext layout (what the AEAD protects):
 ///
 ///   u8   kind            DATA=1 ACK=2 HELLO=3 HELLO_ACK=4 PING=5 PONG=6 OPEN_OK=7 OPEN_ERR=8 BYE=9
-///   u32  seq             send counter, also the AEAD nonce input
+///                        RESET=10
 ///   DATA      u16 stream, u32 offset, u8 flags, payload..
-///   ACK       u32 base (seq < base received), u64 mask (received at base+1..base+64)
-///   HELLO     u8 version=2, u64 ts_ms, u8 flags (bit0 = probe only), u16 down_hint
-///   HELLO_ACK u64 ts_ms (server clock, ms; probe replies echo the probe's ts), u8 flags
-///   PING/PONG echo payload (PONG seq rides the 0xB0000000 counter band, so matching
-///             is by echoed payload, never by seq)
-///   OPEN_OK/OPEN_ERR u16 stream, u8 reason (control band 0x80000001+)
-///   BYE       u16 stream (v2: the stream id rides in the payload)
+///   ACK       u32 base (seq < base received), u64 mask (received at base+1..base+64),
+///             then the ids (u16 each) of streams whose reader does not keep up: the
+///             peer sends nothing more for them until an ACK comes without the id
+///   HELLO     u8 version=3, u64 ts_ms, u8 flags (bit0 = probe only), u16 down_hint
+///   HELLO_ACK u64 ts_ms (when the session was created, server clock; the same for the
+///             session's whole life), u8 flags. With flags bit0 (CLOCK) no session was
+///             created: ts_ms echoes the HELLO's and a u64 server_ms follows
+///   PING/PONG echo payload (matching is by echoed payload, never by seq)
+///   RESET     empty: the server does not know this session, start a new one
+///   OPEN_OK/OPEN_ERR u16 stream, u8 reason (control band 0x80000001+). OPEN_OK is
+///             reserved: the first bytes from the target say as much
+///   BYE       u16 stream
 ///
 /// DATA flags: bit0 = EOF, bit1 = PADDED (last plaintext byte is the pad length),
 /// bit2 = COMPRESSED (payload is raw-deflate; see PROTOCOL.md).
 ///
-/// Sequence bands: DATA band 1,2,3.. (windowed, retransmitted); control band
-/// 0x80000001.. (ACK / PONG / OPEN results, fire-and-forget). HELLO_ACK rides the
-/// DATA band at the sender's next alloc_seq, so a client that resets its receive
-/// window to hello_ack.seq + 1 stays consistent on fresh sessions AND re-HELLOs.
+/// Sequence bands: DATA band, below 0x7F000000 (one slot per DATA, opening HELLO and
+/// HELLO_ACK; windowed, retransmitted byte for byte); control band 0x80000000.. (ACK,
+/// OPEN results, PING, BYE; fire-and-forget); stateless band 0xB0000000.. (everything the
+/// server says without a session: PONG, RESET, HELLO_ACK with CLOCK).
 ///
 /// Nonce (12B) = dir(1) || cid(5) || seq(4, BE) || zeros(2); AAD = cid || seq(BE).
 /// Keys are derived per direction from the PSK and the session cid, so (key, nonce)
-/// never repeats within a session and cid rotation gives every session fresh keys.
+/// never repeats as long as no side reuses a sequence number for the same cid: each side
+/// starts its bands at a point it has never used before (see docs/PROTOCOL.md).
 namespace artery.wire
 
 pub const KIND_DATA: u8 = 1
@@ -44,12 +46,19 @@ pub const KIND_PONG: u8 = 6
 pub const KIND_OPEN_OK: u8 = 7
 pub const KIND_OPEN_ERR: u8 = 8
 pub const KIND_BYE: u8 = 9
+pub const KIND_RESET: u8 = 10
 
 pub const DIR_UP: u8 = 1
 pub const DIR_DOWN: u8 = 2
 
-pub const PROTOCOL_VERSION: u8 = 2
+pub const PROTOCOL_VERSION: u8 = 3
 pub const HELLO_FLAG_PROBE: u8 = 1
+/// HELLO_ACK flag: no session, this only tells the server's clock.
+pub const HELLO_ACK_FLAG_CLOCK: u8 = 1
+
+/// First sequence number of the control band and of the server's stateless band.
+pub const CTRL_BAND: u32 = 2147483648 // 0x80000000
+pub const STATELESS_BAND: u32 = 2952790016 // 0xB0000000
 pub const DATA_FLAG_EOF: u8 = 1
 pub const DATA_FLAG_PADDED: u8 = 2
 pub const DATA_FLAG_COMPRESSED: u8 = 4
@@ -61,7 +70,7 @@ pub const REASON_UNSUPPORTED: u8 = 3
 pub const REASON_EGRESS_BLOCKED: u8 = 4
 pub const REASON_STREAM_LIMIT: u8 = 5
 
-/// How fresh a HELLO ts must be against the server clock (milliseconds).
+/// How far a HELLO ts may be from the server clock, either way (milliseconds).
 pub const HELLO_FRESHNESS_MS: u64 = 120_000
 
 /// A parsed plaintext datagram.
@@ -78,11 +87,13 @@ fn bytes_to_vec(move b: std.bytes.Bytes) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
-/// Serializes a datagram.
+/// Bytes of a DATA datagram besides its stream bytes.
+pub const DATA_HEADER: u64 = 8
+
+/// The plaintext of a datagram. Its sequence number is not part of it.
 pub fn encode(d: Datagram) -> std.bytes.Bytes {
-    let b = std.bytes.Bytes.with_capacity(12 + d.payload.len())
+    let b = std.bytes.Bytes.with_capacity(DATA_HEADER + d.payload.len())
     b.push_byte(d.kind)
-    b.push_u32_be(d.seq)
     if d.kind == KIND_DATA {
         b.push_u16_be(d.stream)
         b.push_u32_be(d.offset)
@@ -127,31 +138,32 @@ fn read_payload(buf: [u8], from: u64) -> Vec<u8> {
     payload
 }
 
-/// Parses a plaintext datagram. Fails on truncated input.
-pub fn decode(buf: [u8]) -> Datagram fails { std.Malformed } {
-    if buf.len() < 5 {
+/// Parses the plaintext that was sealed under `seq`. Fails on truncated input.
+pub fn decode(buf: [u8], seq: u32) -> Datagram fails { std.Malformed } {
+    if buf.len() < 1 {
         fail std.Malformed { at: 0 }
     }
     let kind = buf[0]
-    let seq = read_u32(buf, 1)?.to_u32()
     if kind == KIND_DATA {
-        if buf.len() < 12 {
+        if buf.len() < DATA_HEADER {
             fail std.Malformed { at: 0 }
         }
-        let stream = read_u16(buf, 5)?.to_u16()
-        let offset = read_u32(buf, 7)?.to_u32()
-        let flags = buf[11]
-        Datagram { kind: kind, seq: seq, stream: stream, offset: offset, flags: flags, payload: read_payload(buf, 12) }
+        let stream = read_u16(buf, 1)?.to_u16()
+        let offset = read_u32(buf, 3)?.to_u32()
+        Datagram { kind: kind, seq: seq, stream: stream, offset: offset, flags: buf[7], payload: read_payload(buf, DATA_HEADER) }
     } else {
-        Datagram { kind: kind, seq: seq, stream: 0, offset: 0, flags: 0, payload: read_payload(buf, 5) }
+        Datagram { kind: kind, seq: seq, stream: 0, offset: 0, flags: 0, payload: read_payload(buf, 1) }
     }
 }
 
-/// ACK datagram: payload = base(4 BE) || mask(8 BE).
-pub fn make_ack(seq: u32, base: u32, mask: u64) -> Datagram {
-    let b = std.bytes.Bytes.with_capacity(12)
+/// ACK datagram: payload = base(4 BE) || mask(8 BE) || paused stream ids (2 BE each).
+pub fn make_ack(seq: u32, base: u32, mask: u64, paused: [u16]) -> Datagram {
+    let b = std.bytes.Bytes.with_capacity(12 + 2 * paused.len())
     b.push_u32_be(base)
     b.push_u64_be(mask)
+    for sid in paused {
+        b.push_u16_be(sid)
+    }
     Datagram { kind: KIND_ACK, seq: seq, stream: 0, offset: 0, flags: 0, payload: bytes_to_vec(b) }
 }
 
@@ -173,6 +185,16 @@ pub fn ack_mask(d: Datagram) -> u64 {
     }
 }
 
+/// The streams the sender of this ACK wants paused.
+pub fn ack_paused(d: Datagram) -> Vec<u16> {
+    let out = Vec.new<u16>()
+    let n = if d.payload.len() > 12 { (d.payload.len() - 12) / 2 } else { 0 }
+    for i in 0..n {
+        out.push(((d.payload[12 + 2 * i].to_u64() << 8) | d.payload[13 + 2 * i].to_u64()).to_u16())
+    }
+    out
+}
+
 /// HELLO body: version(1) || ts_ms(8 BE) || flags(1) || down_hint(2 BE).
 pub fn make_hello(seq: u32, ts_ms: u64, flags: u8, down_hint: u16) -> Datagram {
     let b = std.bytes.Bytes.with_capacity(12)
@@ -189,6 +211,29 @@ pub fn make_hello_ack(ts_ms: u64) -> Datagram {
     b.push_u64_be(ts_ms)
     b.push_byte(0)
     Datagram { kind: KIND_HELLO_ACK, seq: 0, stream: 0, offset: 0, flags: 0, payload: bytes_to_vec(b) }
+}
+
+/// The answer to a probe, and to a HELLO whose timestamp is too far off: echoes
+/// the HELLO's timestamp and adds the server's clock, so a client with a wrong
+/// clock can correct for it instead of being ignored.
+pub fn make_clock_ack(echo_ts_ms: u64, server_ms: u64) -> Datagram {
+    let b = std.bytes.Bytes.with_capacity(17)
+    b.push_u64_be(echo_ts_ms)
+    b.push_byte(HELLO_ACK_FLAG_CLOCK)
+    b.push_u64_be(server_ms)
+    Datagram { kind: KIND_HELLO_ACK, seq: 0, stream: 0, offset: 0, flags: 0, payload: bytes_to_vec(b) }
+}
+
+/// The server's clock from a CLOCK answer; .None for a real HELLO_ACK.
+pub fn hello_ack_clock(d: Datagram) -> Option<u64> {
+    if d.payload.len() < 17 || d.payload[8] & HELLO_ACK_FLAG_CLOCK == 0 {
+        return .None
+    }
+    .Some(read_u64(d.payload.view_of(), 9) catch { std.Malformed { .. } => return .None })
+}
+
+pub fn make_reset() -> Datagram {
+    Datagram { kind: KIND_RESET, seq: 0, stream: 0, offset: 0, flags: 0, payload: Vec.new() }
 }
 
 /// HELLO_ACK carries ts at payload[0..8] (no version byte).
@@ -270,8 +315,8 @@ test "datagram roundtrip data" {
     let payload = [10u8, 20u8, 30u8]
     let d = Datagram { kind: KIND_DATA, seq: 77u32, stream: 3u16, offset: 900u32, flags: 0, payload: payload.to_vec() }
     let enc = encode(d)
-    assert enc.len() == 12 + 3
-    let back = decode(enc.view_of())?
+    assert enc.len() == DATA_HEADER + 3
+    let back = decode(enc.view_of(), d.seq)?
     assert back.kind == KIND_DATA
     assert back.seq == 77u32
     assert back.stream == 3u16
@@ -281,20 +326,25 @@ test "datagram roundtrip data" {
 }
 
 test "ack roundtrip" {
-    let d = make_ack(5, 40, 0b1011)
+    let d = make_ack(5, 40, 0b1011, [])
     let enc = encode(d)
-    assert enc.len() == 17
-    let back = decode(enc.view_of())?
+    assert enc.len() == 13
+    let back = decode(enc.view_of(), d.seq)?
     assert back.kind == KIND_ACK
     assert ack_base(back) == 40u32
     assert ack_mask(back) == 0b1011
+    assert ack_paused(back).len() == 0
+    let two = decode(encode(make_ack(5, 40, 0b1011, [3u16, 500])).view_of(), 5)?
+    assert ack_base(two) == 40u32
+    assert ack_mask(two) == 0b1011
+    assert ack_paused(two) == [3u16, 500].to_vec()
 }
 
 test "hello roundtrip" {
     let d = make_hello(1, 1700000000000, HELLO_FLAG_PROBE, 1232)
     let enc = encode(d)
-    assert enc.len() == 5 + 12
-    let back = decode(enc.view_of())?
+    assert enc.len() == 1 + 12
+    let back = decode(enc.view_of(), d.seq)?
     assert back.kind == KIND_HELLO
     assert hello_version(back) == PROTOCOL_VERSION
     assert hello_ts_ms(back) == 1700000000000
@@ -304,14 +354,14 @@ test "hello roundtrip" {
 
 test "hello ack roundtrip" {
     let d = make_hello_ack(1699999999999)
-    let back = decode(encode(d).view_of())?
+    let back = decode(encode(d).view_of(), d.seq)?
     assert back.kind == KIND_HELLO_ACK
     assert hello_ack_ts_ms(back) == 1699999999999
 }
 
 test "open result roundtrip" {
     let d = make_open_result(KIND_OPEN_OK, 9, 0)
-    let back = decode(encode(d).view_of())?
+    let back = decode(encode(d).view_of(), d.seq)?
     assert back.kind == KIND_OPEN_OK
     assert open_result_stream(back) == 9u16
     assert open_result_reason(back) == 0
@@ -320,7 +370,7 @@ test "open result roundtrip" {
 test "truncated datagrams fail cleanly" {
     let b = [1u8, 0, 0]
     let r = try {
-        let _ = decode(b)?
+        let _ = decode(b, 1)?
         false
     } catch {
         std.Malformed { .. } => true

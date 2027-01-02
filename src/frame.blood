@@ -1,0 +1,323 @@
+/// How a sealed datagram travels inside DNS (protocol v3).
+///
+/// Uplink, in the query name:
+///
+///   bytes = cid(5) | key_id(1) | seq(4, BE) | ciphertext | tag(16)
+///   name  = base32(bytes) cut into labels of 63 characters, then the domain
+///
+/// Downlink, in the TXT record:
+///
+///   bytes = seq(4, BE) | ciphertext | tag(16)
+///
+/// What stands in front of the ciphertext is XORed with the first bytes of the
+/// tag. That hides nothing from somebody who knows the format, but without it
+/// every query of a session starts with the same eight characters and every
+/// answer with a counter, which the simplest filter can pick out.
+///
+/// The session id has no label of its own, for a reason that matters more than
+/// the one byte saved. Resolvers that minimise names (RFC 9156: BIND, Unbound,
+/// PowerDNS, the large public ones) first ask for the last label alone whenever
+/// a name has more than one below the zone, which costs one more round trip to
+/// our server. An ACK comes to 39 bytes, exactly one label of 63 characters, so
+/// the queries of a download are spared that.
+///
+/// A datagram that is sent again must be sealed exactly as before (the nonce is
+/// the same), but under a name that differs: a resolver still busy with the first
+/// query answers a second one for the same name from that first query, so if our
+/// server never got it, repeating it changes nothing. Repeats therefore get one
+/// more label in front, a single character that counts the tries, and the other
+/// labels move round by that many places. The label next to the zone, which a
+/// minimising resolver asks for on its own, then differs as well.
+namespace artery.frame
+
+/// Bytes around the plaintext.
+pub const UP_OVERHEAD: u64 = 26
+pub const DOWN_OVERHEAD: u64 = 20
+
+const UP_HEADER: u64 = 10
+const DOWN_HEADER: u64 = 4
+
+/// What a query name says before it is decrypted.
+pub struct Uplink {
+    pub cid: [u8; 5]
+    pub key_id: u8
+    pub seq: u32
+    pub sealed: Vec<u8>
+}
+
+/// XORs the first `n` bytes of `b` with the first `n` of the tag at its end.
+fn mask(mut b: std.bytes.Bytes, n: u64) {
+    let tag_at = b.len() - artery.cryptoutil.TAG_LEN
+    let cells = b.slice_mut(0, b.len())
+    for i in 0..n {
+        cells[i] = (cells[i].to_u64() ^ cells[tag_at + i].to_u64()).to_u8()
+    }
+}
+
+/// Seals `d` and builds the query name (wire format) that carries it to the
+/// server of `zone` (wire format, zero-terminated). `repeat` counts how often
+/// this datagram has been sent before.
+pub fn seal_query(keys: artery.cryptoutil.SessionKeys, key_id: u8, cid: [u8; 5], d: artery.wire.Datagram, zone: [u8], repeat: u64) -> std.bytes.Bytes {
+    let plain = artery.wire.encode(d)
+    let sealed = artery.cryptoutil.seal_up(keys, cid, d.seq, plain.view_of())
+    let b = std.bytes.Bytes.with_capacity(UP_HEADER + sealed.len())
+    b.push_bytes(cid)
+    b.push_byte(key_id)
+    b.push_u32_be(d.seq)
+    b.push_bytes(sealed.view_of())
+    if sealed.len() >= artery.cryptoutil.TAG_LEN {
+        mask(mut b, UP_HEADER)
+    }
+    let name = std.bytes.Bytes.with_capacity(255)
+    let text = artery.b32.encode(b.view_of())
+    if repeat == 0 {
+        artery.b32.append_wire_labels(text, mut name)
+    } else {
+        let count = (repeat - 1) % 32 + 1
+        name.push_byte(1)
+        name.push_byte(artery.b32.ALPHABET.byte(count - 1))
+        let n = (text.len() + 62) / 63
+        for k in 0..n {
+            let at = (k + count) % n * 63
+            artery.b32.append_wire_labels(text[at..std.num.min(at + 63, text.len())], mut name)
+        }
+    }
+    name.push_bytes(zone)
+    name
+}
+
+/// Reads the labels in front of the zone. .None when they cannot be a datagram;
+/// whether they are one shows when it is decrypted.
+pub fn read_labels(labels: [u8]) -> Option<Uplink> {
+    // A first label this short only counts a repeat (see above).
+    let marked = labels.len() > 2 && labels[0] == 1u8
+    let count: u64 = if marked { repeat_count(labels[1])? } else { 0 }
+    let starts = Vec.new<u64>()
+    let mut_at: u64 = if marked { 2 } else { 0 }
+    while mut_at < labels.len() {
+        let n = labels[mut_at].to_u64()
+        if n == 0 || n > 63 || mut_at + 1 + n > labels.len() {
+            return .None
+        }
+        starts.push(mut_at)
+        mut_at = mut_at + 1 + n
+    }
+    let text = std.bytes.Bytes.with_capacity(labels.len())
+    let n = starts.len()
+    for k in 0..n {
+        let at = starts[(k + n - count % n) % n]
+        text.push_bytes(labels[at + 1..at + 1 + labels[at].to_u64()])
+    }
+    let ascii = text.to_str() catch { std.Malformed { .. } => return .None }
+    let bytes = artery.b32.decode(ascii) catch { std.Malformed { .. } => return .None }
+    if bytes.len() < UP_OVERHEAD + 1 {
+        return .None
+    }
+    let b = std.bytes.Bytes.with_capacity(bytes.len())
+    b.push_bytes(bytes.view_of())
+    mask(mut b, UP_HEADER)
+    let v = b.view_of()
+    let seq = ((v[6].to_u64() << 24) | (v[7].to_u64() << 16) | (v[8].to_u64() << 8) | v[9].to_u64()).to_u32()
+    .Some(Uplink { cid: [v[0], v[1], v[2], v[3], v[4]], key_id: v[5], seq: seq, sealed: v[UP_HEADER..v.len()].to_vec() })
+}
+
+/// What a repeat's first label counts: 1..32.
+fn repeat_count(c: u8) -> Option<u64> {
+    let digit = artery.b32.decode(std.text.from_utf8_lossy([c, 97u8])) catch { std.Malformed { .. } => return .None }
+    .Some((digit[0].to_u64() >> 3) + 1)
+}
+
+/// Seals `d` into the content of a TXT record.
+pub fn seal_answer(keys: artery.cryptoutil.SessionKeys, cid: [u8; 5], d: artery.wire.Datagram) -> std.bytes.Bytes {
+    let plain = artery.wire.encode(d)
+    let sealed = artery.cryptoutil.seal_down(keys, cid, d.seq, plain.view_of())
+    let b = std.bytes.Bytes.with_capacity(DOWN_HEADER + sealed.len())
+    b.push_u32_be(d.seq)
+    b.push_bytes(sealed.view_of())
+    if sealed.len() >= artery.cryptoutil.TAG_LEN {
+        mask(mut b, DOWN_HEADER)
+    }
+    b
+}
+
+/// Opens the content of a TXT record; .None for anything our server did not
+/// seal for this session.
+pub fn open_answer(keys: artery.cryptoutil.SessionKeys, cid: [u8; 5], txt: [u8]) -> Option<artery.wire.Datagram> {
+    if txt.len() < DOWN_OVERHEAD + 1 {
+        return .None
+    }
+    let b = std.bytes.Bytes.with_capacity(txt.len())
+    b.push_bytes(txt)
+    mask(mut b, DOWN_HEADER)
+    let v = b.view_of()
+    let seq = ((v[0].to_u64() << 24) | (v[1].to_u64() << 16) | (v[2].to_u64() << 8) | v[3].to_u64()).to_u32()
+    let plain = artery.cryptoutil.open_down(keys, cid, seq, v[DOWN_HEADER..v.len()])?
+    let d = artery.wire.decode(plain.view_of(), seq) catch { std.Malformed { .. } => return .None }
+    .Some(d)
+}
+
+/// The largest plaintext one query for `domain` carries. Names may be 255 bytes
+/// long on the wire; two of them are left for the label that marks a repeat.
+pub fn max_plaintext(domain: str) -> u64 {
+    let zone = artery.dnsauth.zone_wire(domain).len()
+    if zone >= 253 {
+        return 0
+    }
+    let room = 253 - zone
+    // c characters need c + ceil(c / 63) bytes on the wire.
+    let mut_chars = room
+    while mut_chars > 0 && mut_chars + (mut_chars + 62) / 63 > room {
+        mut_chars = mut_chars - 1
+    }
+    let bytes = artery.b32.decoded_len(mut_chars)
+    if bytes > UP_OVERHEAD { bytes - UP_OVERHEAD } else { 0 }
+}
+
+priv fn test_keys() -> artery.cryptoutil.SessionKeys {
+    artery.cryptoutil.derive_keys([0xABu8; 32], [1u8, 2, 3, 4, 5]) catch { _ => test_keys() }
+}
+
+priv fn label_count(name: [u8], zone_len: u64) -> u64 {
+    let mut_n: u64 = 0
+    let mut_at: u64 = 0
+    while mut_at < name.len() - zone_len {
+        mut_at = mut_at + 1 + name[mut_at].to_u64()
+        mut_n = mut_n + 1
+    }
+    mut_n
+}
+
+test "a query name carries a datagram there, whatever its size" {
+    let keys = test_keys()
+    let cid = [1u8, 2, 3, 4, 5]
+    let zone = artery.dnsauth.zone_wire("t.example.com")
+    for n in [1u64, 2, 30, 31, 32, 60, 111, 112] {
+        let d = artery.wire.Datagram { kind: artery.wire.KIND_DATA, seq: 0x01020304u32, stream: 9, offset: 77, flags: 1, payload: Vec.filled<u8>(n, 5u8) }
+        let name = seal_query(keys, 0x42u8, cid, d, zone.view_of(), 0)
+        assert name.len() <= 253
+        let assert .Some(up) = read_labels(name.view_of()[0..name.len() - zone.len()])
+        assert up.cid == cid
+        assert up.key_id == 0x42u8
+        assert up.seq == 0x01020304u32
+        let plain = artery.cryptoutil.open_up(keys, cid, up.seq, up.sealed.view_of()) ?? Vec.new()
+        assert plain == artery.wire.encode(d).view_of().to_vec()
+    }
+}
+
+test "a poll fits one label, so minimising resolvers ask once" {
+    let keys = test_keys()
+    let zone = artery.dnsauth.zone_wire("t.example.com")
+    let ack = artery.wire.make_ack(0x80000001u32, 5, std.u64.MAX, [])
+    let name = seal_query(keys, 1u8, [1u8, 2, 3, 4, 5], ack, zone.view_of(), 0)
+    assert label_count(name.view_of(), zone.len()) == 1
+    assert name.view_of()[0] == 63u8
+    // With a paused stream it is longer, and that is fine.
+    let more = seal_query(keys, 1u8, [1u8, 2, 3, 4, 5], artery.wire.make_ack(0x80000002u32, 5, 0, [7u16]), zone.view_of(), 0)
+    assert label_count(more.view_of(), zone.len()) == 2
+}
+
+test "nothing in a session's names or answers repeats" {
+    let keys = test_keys()
+    let cid = [1u8, 2, 3, 4, 5]
+    let zone = artery.dnsauth.zone_wire("t.example.com")
+    let starts = Map.new<str, bool>()
+    for i in 0..64 {
+        let d = artery.wire.make_ack(0x80000000u32 + i.to_u32(), 5, 0, [])
+        let name = seal_query(keys, 1u8, cid, d, zone.view_of(), 0)
+        starts.insert("up${std.enc.hex_str(name.view_of()[1..7])}", true)
+        let txt = seal_answer(keys, cid, d)
+        starts.insert("down${std.enc.hex_str(txt.view_of()[0..4])}", true)
+        let assert .Some(back) = open_answer(keys, cid, txt.view_of())
+        assert back.seq == d.seq
+        assert back.payload == d.payload
+    }
+    assert starts.len() == 128
+}
+
+test "a repeat has another name and the same content" {
+    let keys = test_keys()
+    let cid = [1u8, 2, 3, 4, 5]
+    let zone = artery.dnsauth.zone_wire("t.example.com")
+    let most = max_plaintext("t.example.com") - artery.wire.DATA_HEADER
+    for size in [1u64, 40, most] {
+        let d = artery.wire.Datagram { kind: artery.wire.KIND_DATA, seq: 9, stream: 1, offset: 0, flags: 0, payload: Vec.filled<u8>(size, 5u8) }
+        let names = Map.new<str, bool>()
+        let mut_first = Vec.new<u8>()
+        for repeat in 0..20 {
+            let name = seal_query(keys, 1u8, cid, d, zone.view_of(), repeat)
+            assert name.len() <= 255
+            names.insert(std.enc.hex_str(name.view_of()), true)
+            let assert .Some(up) = read_labels(name.view_of()[0..name.len() - zone.len()])
+            assert up.seq == 9
+            if repeat == 0 {
+                mut_first = up.sealed
+            } else {
+                assert up.sealed == mut_first
+            }
+        }
+        assert names.len() == 20
+    }
+}
+
+test "a repeat ends in another label, and case does not matter" {
+    let keys = test_keys()
+    let zone = artery.dnsauth.zone_wire("t.example.com")
+    let most = max_plaintext("t.example.com") - artery.wire.DATA_HEADER
+    let d = artery.wire.Datagram { kind: artery.wire.KIND_DATA, seq: 9, stream: 1, offset: 0, flags: 0, payload: Vec.filled<u8>(most, 5u8) }
+    let ends = Map.new<str, bool>()
+    for repeat in 0..4 {
+        let name = seal_query(keys, 1u8, [1u8, 2, 3, 4, 5], d, zone.view_of(), repeat)
+        let to = name.len() - zone.len()
+        ends.insert(std.text.from_utf8_lossy(name.view_of()[to - 20..to]), true)
+        // Resolvers may change the letter case on the way (DNS 0x20).
+        let up = std.bytes.Bytes.new()
+        for c in name.view_of()[0..to] {
+            up.push_byte(if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c })
+        }
+        let assert .Some(got) = read_labels(up.view_of())
+        assert artery.cryptoutil.open_up(keys, got.cid, got.seq, got.sealed.view_of()) is .Some
+    }
+    assert ends.len() == 4
+}
+
+test "names that are not ours are turned away" {
+    assert read_labels([]) is .None
+    assert read_labels([3u8, 97, 98]) is .None
+    assert read_labels([64u8, 97]) is .None
+    assert read_labels([3u8, 119, 119, 119]) is .None // www
+    let r = std.rand.seeded(5)
+    for _ in 0..200 {
+        let b = std.bytes.Bytes.new()
+        for _ in 0..r.below(120) {
+            b.push_byte(r.next().to_u8())
+        }
+        let _ = read_labels(b.view_of())
+        assert open_answer(test_keys(), [1u8, 2, 3, 4, 5], b.view_of()) is .None
+    }
+    // A flipped bit anywhere is noticed.
+    let keys = test_keys()
+    let txt = seal_answer(keys, [1u8, 2, 3, 4, 5], artery.wire.make_reset())
+    for i in 0..txt.len() {
+        let bad = txt.clone()
+        let cell = bad.slice_mut(i, i + 1)
+        cell[0] = (cell[0].to_u64() ^ 1).to_u8()
+        assert open_answer(keys, [1u8, 2, 3, 4, 5], bad.view_of()) is .None
+    }
+}
+
+test "the plaintext budget is exact" {
+    let keys = test_keys()
+    for domain in ["t.io", "t.example.com", "t.yourdomain.com", "tunnel.some-longer-name.example.co.uk"] {
+        let zone = artery.dnsauth.zone_wire(domain)
+        let most = max_plaintext(domain)
+        let sizes = Vec.new<u64>()
+        for n in [most, most + 1] {
+            let d = artery.sess.make_ping(1, Vec.filled<u8>(n - 1, 7u8))
+            sizes.push(seal_query(keys, 1u8, [1u8, 2, 3, 4, 5], d, zone.view_of(), 0).len())
+        }
+        assert sizes[0] <= 253
+        assert sizes[1] > 251
+    }
+    assert max_plaintext("t.example.com") == 120
+    assert max_plaintext(std.text.repeat("abcdefgh.", 29)) == 0
+}
