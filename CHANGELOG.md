@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Desktop GUI** (`gui/desktop/`): `artery-gui` — profiles, one-click
+  connect/disconnect, live rates from `status.json`, resolver-scan button,
+  Persian RTL + English, Windows system-proxy toggle with restore.
+  Std-only Rust serving a loopback-only page with a per-launch token.
+  Optional MasterDnsVPN sidecar profiles generate a hardened
+  `client_config.toml` and spawn the user-supplied client; WhiteDNS is
+  proprietary and nothing of it is used (`docs/EXTERNAL-ENGINES.md`).
+
 - **Windows installer** (`installer/windows/`): `artery-windows-setup.exe` —
   per-user, no-admin install with `client.json` generation (existing config
   never overwritten), Start-Menu/Desktop shortcuts, autostart, optional

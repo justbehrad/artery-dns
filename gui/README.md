@@ -7,6 +7,7 @@
 |---|---|
 | [`ROADMAP-GUI.md`](ROADMAP-GUI.md) / [`ROADMAP-GUI.fa.md`](ROADMAP-GUI.fa.md) | milestones GUI-0…GUI-8, screen inventory, security rules, risks |
 | [`STATUS-CONTRACT.md`](STATUS-CONTRACT.md) | **the GUI-0 status.json v1 schema (frozen)** — every field, type, unit, writer/reader, additive-only policy |
+| [`desktop/`](desktop/) | **artery-gui** — easy desktop GUI (profiles, one-click connect, live status, optional MasterDnsVPN sidecar); std-only Rust, loopback-only page |
 | [`prototype/`](prototype/) | the original standalone pkg/tui dashboard (4 tabs, demo data) — kept as the *teaching artifact / design reference*; `blood check && blood test && blood run` |
 | [`screenshots/`](screenshots/) | real renders of the prototype (all 4 tabs), produced by the prototype's own `--snapshot` ANSI through a terminal emulator — still the **layout design spec** |
 | [`TUTORIAL-GUI.fa.md`](TUTORIAL-GUI.fa.md) | Persian tutorial: install the toolchain (Linux/Windows/Termux), build & run the dashboard, how the Elm-style draw/update code works, troubleshooting |

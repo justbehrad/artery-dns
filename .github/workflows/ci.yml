@@ -75,6 +75,13 @@ jobs:
       - name: Installer starts
         run: installer\windows\target\release\artery-setup.exe --version
         shell: cmd
+      - name: Desktop GUI unit tests + build
+        run: |
+          cargo test --release
+          cargo build --release
+          target\release\artery-gui.exe --version
+        working-directory: gui/desktop
+        shell: cmd
       - name: PowerShell installers parse
         shell: powershell
         run: |

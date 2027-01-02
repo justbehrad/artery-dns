@@ -60,10 +60,15 @@ jobs:
           cargo build --release
           cp target/release/artery-setup.exe "$GITHUB_WORKSPACE/artery-windows-setup.exe"
           "$GITHUB_WORKSPACE/artery-windows-setup.exe" --version
+          cd "$GITHUB_WORKSPACE/gui/desktop"
+          cargo test --release
+          cargo build --release
+          cp target/release/artery-gui.exe "$GITHUB_WORKSPACE/artery-gui-windows-x86_64.exe"
+          "$GITHUB_WORKSPACE/artery-gui-windows-x86_64.exe" --version
       - name: Checksum (per-target file; combined in the release job)
         shell: bash
         run: |
-          for f in artery-${{ matrix.target }} artery-${{ matrix.target }}.exe artery-windows-setup.exe; do
+          for f in artery-${{ matrix.target }} artery-${{ matrix.target }}.exe artery-windows-setup.exe artery-gui-windows-x86_64.exe; do
             if [ -f "$f" ]; then sha256sum "$f" >> sums-${{ matrix.target }}.txt; fi
           done
           cat sums-${{ matrix.target }}.txt
