@@ -352,6 +352,29 @@ fn install(o: &Opts) {
         Err(e) => die(&e),
     }
 
+    // GUI: if artery-gui.exe was downloaded beside this installer, install it
+    // beside the engine too - the GUI looks for the engine next to itself,
+    // so one download folder = one working install.
+    if let Ok(self_exe) = env::current_exe() {
+        if let Some(beside_dir) = self_exe.parent() {
+            let gui_src = beside_dir.join("artery-gui.exe");
+            let gui_dst = dir.join("artery-gui.exe");
+            if gui_src.is_file() && gui_src != gui_dst {
+                match fs::copy(&gui_src, &gui_dst) {
+                    Ok(_) => println!("gui: artery-gui.exe installed beside the engine"),
+                    Err(e) => {
+                        eprintln!("artery-setup: warning: cannot copy {}: {e}", gui_src.display())
+                    }
+                }
+            }
+        }
+    }
+    write_launcher(
+        dir,
+        "artery-gui.cmd",
+        "@echo off\r\ncd /d \"%~dp0\"\r\n\"%~dp0artery-gui.exe\" %*\r\n",
+    );
+
     // Config: prompt when interactive and not supplied; never overwrite.
     let cfg = dir.join("client.json");
     if cfg.is_file() {

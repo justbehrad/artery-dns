@@ -90,6 +90,8 @@
       <div class="row">
         <div class="grow"><label data-i="socksPort"></label>
           <input id="fPort" type="number" min="1024" max="65535" value="1080"></div>
+        <div class="grow"><label data-i="httpPort"></label>
+          <input id="fHttpPort" type="number" min="1024" max="65535" value="8080"></div>
         <div class="grow"><label data-i="preset"></label>
           <select id="fPreset">
             <option value="survival"></option>
@@ -97,6 +99,7 @@
             <option value="speed"></option>
           </select></div>
       </div>
+      <div class="muted" id="portHint" style="margin-top:6px"></div>
       <label class="row" style="gap:8px"><input id="fSysProxy" type="checkbox" style="width:auto">
         <span data-i="sysProxy"></span></label>
       <div class="row" style="margin-top:14px">
@@ -126,7 +129,7 @@ const T = {
   fa:{subtitle:"تونل از راه سامانه نام دامنه",down:"دریافت",up:"ارسال",resolvers:"حل‌کننده‌های سالم",
     proxy:"پروکسی محلی",profiles:"پروفایل‌ها",newP:"پروفایل تازه",name:"نام",engine:"موتور",
     domain:"دامنه تونل",key:"کلید",keyKeep:"خالی بگذار تا کلید قبلی بماند؛ کلید هیچ‌وقت نمایش داده نمی‌شود.",
-    resolversList:"حل‌کننده‌ها، هر کدام در یک خط",socksPort:"درگاه پروکسی محلی",preset:"حالت",
+    resolversList:"حل‌کننده‌ها، هر کدام در یک خط",socksPort:"درگاه پروکسی SOCKS",httpPort:"درگاه پروکسی HTTP",portHint:"اگر این دو درگاه را برنامهٔ دیگری (مثل یک پراکسی دیگر) اشغال کرده باشد، موتور موقع استارت می‌میرد؛ درگاه را عوض کن یا آن برنامه را ببند.",preset:"حالت",
     survival:"بقا، برای شبکه بسیار خراب",balanced:"متعادل",speed:"سرعت",
     sysProxy:"پروکسی سراسری ویندوز هنگام اتصال، فقط موتور اصلی و با برگرداندن تنظیم قبلی هنگام قطع",
     save:"ذخیره",importLabel:"وارد کردن کانفیگ موجود",importBtn:"ساخت پروفایل از کانفیگ",importHint:"کانفیگ را همین‌جا روی رایانه خودت بگذار؛ کلید نمایش داده نمی‌شود.",imported:"پروفایل از کانفیگ ساخته شد.",scan:"پیدا کردن حل‌کننده سالم",del:"حذف",log:"گزارش موتور",
@@ -139,7 +142,7 @@ const T = {
   en:{subtitle:"DNS tunnel",down:"Download",up:"Upload",resolvers:"Healthy resolvers",
     proxy:"Local proxy",profiles:"Profiles",newP:"New profile",name:"Name",engine:"Engine",
     domain:"Tunnel domain",key:"Key",keyKeep:"Leave empty to keep the stored key; keys are never shown.",
-    resolversList:"Resolvers, one per line",socksPort:"Local proxy port",preset:"Preset",
+    resolversList:"Resolvers, one per line",socksPort:"Local SOCKS proxy port",httpPort:"Local HTTP proxy port",portHint:"If another program (e.g. another proxy) already uses these ports, the engine dies at startup - change the ports here or close that program.",preset:"Preset",
     survival:"Survival, for very hostile networks",balanced:"Balanced",speed:"Speed",
     sysProxy:"Windows system proxy while connected (artery engine only; previous setting restored on disconnect)",
     save:"Save",importLabel:"Import an existing config",importBtn:"Create profile from config",importHint:"Paste the config here on your own computer; the key is never shown.",imported:"Profile created from config.",scan:"Find working resolvers",del:"Delete",log:"Engine log",
@@ -194,6 +197,7 @@ function fillForm(p){
   $("fKey").value = "";
   $("fResolvers").value = p ? p.resolvers.join("\n") : "1.1.1.1\n8.8.8.8\n9.9.9.9";
   $("fPort").value = p ? p.socks_port : 1080;
+  $("fHttpPort").value = p ? (p.http_port || 8080) : 8080;
   $("fPreset").value = p ? p.preset : "survival";
   $("fSysProxy").checked = p ? !!p.system_proxy : false;
 }
@@ -245,7 +249,7 @@ $("form").addEventListener("submit", async ev => {
   const body = {id:selectedId || "", name:$("fName").value.trim(), engine:$("fEngine").value,
     domain:$("fDomain").value.trim(), key:$("fKey").value,
     resolvers:$("fResolvers").value.split(/\s+/).filter(Boolean),
-    socks_port:Number($("fPort").value), preset:$("fPreset").value,
+    socks_port:Number($("fPort").value), http_port:Number($("fHttpPort").value), preset:$("fPreset").value,
     system_proxy:$("fSysProxy").checked};
   try{
     const r = await api("/api/profiles", body);

@@ -49,6 +49,7 @@ struct Profile {
     key: String,
     resolvers: Vec<String>,
     socks_port: u64,
+    http_port: u64, // local HTTP proxy listener (system proxy points here)
     preset: String, // "survival" | "balanced" | "speed"
     system_proxy: bool,
 }
@@ -66,6 +67,7 @@ impl Profile {
                 Json::Arr(self.resolvers.iter().cloned().map(Json::Str).collect()),
             ),
             ("socks_port", Json::Num(self.socks_port as f64)),
+            ("http_port", Json::Num(self.http_port as f64)),
             ("preset", Json::Str(self.preset.clone())),
             ("system_proxy", Json::Bool(self.system_proxy)),
         ];
@@ -92,6 +94,9 @@ impl Profile {
                 .filter_map(|r| r.as_str().map(|s| s.to_string()))
                 .collect(),
             socks_port: v.get("socks_port")?.as_u64()?,
+            // Profiles saved before http_port existed keep working (8080 was
+            // the only possible value back then).
+            http_port: v.get("http_port").and_then(|v| v.as_u64()).unwrap_or(8080),
             preset: v.get("preset")?.as_str()?.to_string(),
             system_proxy: v.get("system_proxy").and_then(|b| b.as_bool()).unwrap_or(false),
         })
@@ -142,10 +147,42 @@ fn validate(p: &Profile) -> Result<(), String> {
     if !(1024..=65535).contains(&p.socks_port) {
         return Err("socks_port must be 1024..65535".into());
     }
+    if !(1024..=65535).contains(&p.http_port) {
+        return Err("http_port must be 1024..65535".into());
+    }
+    if p.http_port == p.socks_port {
+        return Err("http_port must differ from socks_port".into());
+    }
     if !matches!(p.preset.as_str(), "survival" | "balanced" | "speed") {
         return Err("preset must be survival, balanced or speed".into());
     }
+    // The #1 "the GUI does not work" cause: a mistyped PSK. The engine would
+    // exit at startup and the GUI looked broken with no explanation. The
+    // artery PSK is exactly the 43-char base64 (32 bytes) from `artery keygen`.
+    if p.engine == "artery" && !p.key.is_empty() && !valid_artery_psk(&p.key) {
+        return Err("artery PSK must be the 43-character base64 string printed by `artery keygen` (32 bytes) - copy it exactly, without a leading \"psk:\"".into());
+    }
     Ok(())
+}
+
+/// Standard-alphabet base64, no padding, decoding to exactly 32 bytes
+/// (43 chars) - the exact format of `artery keygen` output.
+fn valid_artery_psk(k: &str) -> bool {
+    const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let t = k.trim();
+    if t.chars().count() != 43 || !t.chars().all(|c| ALPHABET.contains(c)) {
+        return false;
+    }
+    let mut bits = 0u32;
+    let mut out = 0usize;
+    for c in t.chars() {
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out += 1;
+        }
+    }
+    out == 32
 }
 
 // ------------------------------------------------------------- config files
@@ -163,8 +200,9 @@ fn render_artery_client_json(p: &Profile, status_path: &Path) -> String {
         _ => "failover",
     };
     format!(
-        "{{\n  \"socks_listen\": \"127.0.0.1:{}\",\n  \"http_listen\": \"127.0.0.1:8080\",\n  \"domain\": {},\n  \"psk\": {},\n  \"resolvers\": [\n{}\n  ],\n  \"mode\": \"{}\",\n  \"query_payload\": 110,\n  \"down_payload\": 1100,\n  \"pad_pow2\": true,\n  \"pacing\": true,\n  \"status_json_path\": {},\n  \"status_json_interval_ms\": 1000\n}}\n",
+        "{{\n  \"socks_listen\": \"127.0.0.1:{}\",\n  \"http_listen\": \"127.0.0.1:{}\",\n  \"domain\": {},\n  \"psk\": {},\n  \"resolvers\": [\n{}\n  ],\n  \"mode\": \"{}\",\n  \"query_payload\": 110,\n  \"down_payload\": 1100,\n  \"pad_pow2\": true,\n  \"pacing\": true,\n  \"status_json_path\": {},\n  \"status_json_interval_ms\": 1000\n}}\n",
         p.socks_port,
+        p.http_port,
         json::escape(&p.domain),
         json::escape(&p.key),
         resolvers,
@@ -279,6 +317,7 @@ fn parse_import(text: &str, name: &str) -> Result<Profile, String> {
         key: String::new(),
         resolvers: Vec::new(),
         socks_port: 1080,
+        http_port: 8080,
         preset: "survival".into(),
         system_proxy: false,
     };
@@ -306,6 +345,11 @@ fn parse_import(text: &str, name: &str) -> Result<Profile, String> {
         if let Some(listen) = doc.get("socks_listen").and_then(|v| v.as_str()) {
             if let Some(port) = listen.rsplit(':').next().and_then(|p| p.parse::<u64>().ok()) {
                 profile.socks_port = port;
+            }
+        }
+        if let Some(listen) = doc.get("http_listen").and_then(|v| v.as_str()) {
+            if let Some(port) = listen.rsplit(':').next().and_then(|p| p.parse::<u64>().ok()) {
+                profile.http_port = port;
             }
         }
         if let Some(engine) = doc.get("engine").and_then(|v| v.as_str()) {
@@ -415,7 +459,12 @@ impl App {
             .unwrap_or_default()
     }
     fn engine_binary(&self, engine: &str) -> Option<PathBuf> {
-        // Fixed allowlist beside this binary. No PATH, no API-supplied path.
+        // Fixed allowlist of FILE NAMES (no PATH, no API-supplied path),
+        // searched in every place a real install puts them: beside this
+        // binary, the working dir, the data dir, and (Windows) the
+        // artery-setup install dirs. This is the fix for "the GUI opens but
+        // connect always says engine not found": the release shipped
+        // artery-gui.exe and artery.exe as two separate downloads.
         let names: &[&str] = match engine {
             "artery" => &["artery.exe", "artery"],
             _ => &[
@@ -427,10 +476,28 @@ impl App {
                 "MasterDnsVPN_Client_MacOS_AMD64",
             ],
         };
+        let mut dirs: Vec<PathBuf> = vec![self.exe_dir.clone(), self.data_dir.clone()];
+        if let Ok(cwd) = std::env::current_dir() {
+            dirs.push(cwd);
+        }
+        #[cfg(windows)]
+        if let Some(v) = std::env::var_os("LOCALAPPDATA") {
+            let base = PathBuf::from(v);
+            dirs.push(base.join("artery"));
+            dirs.push(base.join("Programs").join("artery"));
+        }
         names
             .iter()
-            .map(|n| self.exe_dir.join(n))
+            .flat_map(|n| dirs.iter().map(move |d| d.join(n)))
             .find(|p| p.is_file())
+    }
+
+    fn engine_not_found_msg(&self, engine: &str) -> String {
+        format!(
+            "{} engine binary not found - looked beside artery-gui, in the working dir, in {} and on Windows in %LOCALAPPDATA%\\artery and %LOCALAPPDATA%\\Programs\\artery. Download artery-windows-x86_64.exe (or the artery-gui bundle zip) and put artery.exe beside artery-gui.exe, then retry",
+            engine,
+            self.data_dir.display()
+        )
     }
     fn redact(&self, text: &str) -> String {
         let mut out = text.to_string();
@@ -591,7 +658,7 @@ const INET_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet
 
 /// Set the Windows system proxy to artery's HTTP listener, remembering the
 /// previous values in the data dir so disconnect restores them exactly.
-fn system_proxy_on(app: &App) -> bool {
+fn system_proxy_on(app: &App, http_port: u64) -> bool {
     #[cfg(windows)]
     {
         let prev_enable = reg(&["query", INET_KEY, "/v", "ProxyEnable"])
@@ -614,13 +681,24 @@ fn system_proxy_on(app: &App) -> bool {
             saved.to_string_compact().as_bytes(),
         );
         reg(&["add", INET_KEY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f"]);
-        reg(&["add", INET_KEY, "/v", "ProxyServer", "/t", "REG_SZ", "/d", "127.0.0.1:8080", "/f"]);
+        reg(&[
+            "add",
+            INET_KEY,
+            "/v",
+            "ProxyServer",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &format!("127.0.0.1:{http_port}"),
+            "/f",
+        ]);
         reg(&["add", INET_KEY, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", "<local>;localhost;127.0.0.1", "/f"]);
         return true;
     }
     #[allow(unreachable_code)]
     {
         let _ = app;
+        let _ = http_port;
         false
     }
 }
@@ -826,15 +904,27 @@ fn spawn_engine(app: &App, profile: &Profile) -> Result<(), (u16, String)> {
     if profile.key.is_empty() {
         return Err((400, "profile has no key stored".into()));
     }
-    let bin = app.engine_binary(&profile.engine).ok_or_else(|| {
-        (
-            409,
-            format!(
-                "{} engine binary not found beside artery-gui; place it there and retry",
-                profile.engine
-            ),
-        )
-    })?;
+    let bin = app
+        .engine_binary(&profile.engine)
+        .ok_or_else(|| (409, app.engine_not_found_msg(&profile.engine)))?;
+    // Preflight: both listeners must be free BEFORE we write configs, set
+    // the system proxy or spawn. The engine exits at startup otherwise, and
+    // the GUI looked like "connect does nothing". 8080/1080 are the classic
+    // collisions for people running other proxy tools.
+    for (port, what) in [(profile.socks_port, "SOCKS"), (profile.http_port, "HTTP")] {
+        match std::net::TcpListener::bind(("127.0.0.1", port as u16)) {
+            Ok(l) => drop(l),
+            Err(_) => {
+                return Err((
+                    409,
+                    format!(
+                        "port {} (local {} proxy) is already used by another program - close that program or change the port in the profile, then connect again",
+                        port, what
+                    ),
+                ))
+            }
+        }
+    }
     ensure_private_dir(&app.data_dir).map_err(|e| (500, e))?;
     // Bound the log: start each run with a fresh, private log file.
     let log = fs::File::create(app.log_path()).map_err(|e| (500, e.to_string()))?;
@@ -863,11 +953,40 @@ fn spawn_engine(app: &App, profile: &Profile) -> Result<(), (u16, String)> {
             cmd.arg("-config").arg(&cfg).arg("-resolvers").arg(&resolvers);
         }
     }
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| (500, format!("cannot start engine: {e}")))?;
+    // Early-exit surfacing: an engine that dies within ~1.5 s of launch
+    // (wrong PSK, port grabbed between the check and the engine's bind,
+    // malformed config) used to look like "connect did nothing" - the spawn
+    // succeeded, the first refresh showed disconnected again. Wait briefly,
+    // and if it died, show WHY (last redacted log lines) instead of a
+    // meaningless success.
+    std::thread::sleep(Duration::from_millis(1500));
+    let exited = match child.try_wait() {
+        Ok(Some(code)) => Some(
+            code.code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signaled".into()),
+        ),
+        _ => None,
+    };
+    if let Some(code) = exited {
+        let tail = app.log_tail();
+        let last: Vec<&str> = tail.lines().rev().take(6).collect();
+        let mut last_lines = last;
+        last_lines.reverse();
+        return Err((
+            500,
+            format!(
+                "the engine exited immediately (code {}) - last log lines: {}",
+                code,
+                last_lines.join(" | ")
+            ),
+        ));
+    }
     let system_proxy_set =
-        profile.system_proxy && profile.engine == "artery" && system_proxy_on(app);
+        profile.system_proxy && profile.engine == "artery" && system_proxy_on(app, profile.http_port);
     *app.running.lock().unwrap() = Some(Running {
         child,
         engine: profile.engine.clone(),
@@ -945,6 +1064,7 @@ fn handle(app: &App, req: &Request, stream: &mut TcpStream) {
                     })
                     .unwrap_or_default(),
                 socks_port: body.get("socks_port").and_then(|v| v.as_u64()).unwrap_or(0),
+                http_port: body.get("http_port").and_then(|v| v.as_u64()).unwrap_or(8080),
                 preset: body.get("preset").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                 system_proxy: body
                     .get("system_proxy")
@@ -1072,7 +1192,7 @@ fn handle(app: &App, req: &Request, stream: &mut TcpStream) {
                 return error_json(stream, 400, "profile has no key stored");
             }
             let Some(bin) = app.engine_binary("artery") else {
-                return error_json(stream, 409, "artery engine binary not found beside artery-gui");
+                return error_json(stream, 409, &app.engine_not_found_msg("artery"));
             };
             let cfg = app.data_dir.join("client.json");
             let rendered = render_artery_client_json(&p, &app.status_path());
@@ -1241,12 +1361,36 @@ mod tests {
             name: "خانه".into(),
             engine: engine.into(),
             domain: "t.example.com".into(),
-            key: "secret-key-value".into(),
+            // The exact artery keygen shape (43 base64 chars = 32 bytes);
+            // validate() rejects anything else for the artery engine.
+            key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
             resolvers: vec!["1.1.1.1".into(), "8.8.8.8:53".into()],
             socks_port: 1080,
+            http_port: 8080,
             preset: "survival".into(),
             system_proxy: false,
         }
+    }
+
+    #[test]
+    fn artery_psk_shape_is_enforced() {
+        let mut p = sample("artery");
+        p.key = "short".into();
+        assert!(validate(&p).is_err());
+        // 43 chars of the standard alphabet: the exact keygen shape.
+        let ok = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"; // 43 chars
+        p.key = ok.into();
+        assert!(validate(&p).is_ok());
+        let mut p2 = sample("masterdns");
+        p2.key = "whatever-masterdns-key".into();
+        assert!(validate(&p2).is_ok()); // non-artery engines are not b64-checked
+    }
+
+    #[test]
+    fn ports_must_differ() {
+        let mut p = sample("artery");
+        p.http_port = 1080;
+        assert!(validate(&p).is_err());
     }
 
     #[test]
@@ -1267,7 +1411,7 @@ mod tests {
     fn api_profile_never_carries_key() {
         let p = sample("masterdns");
         let text = p.to_json(false).to_string_compact();
-        assert!(!text.contains("secret-key-value"));
+        assert!(!text.contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
         assert!(text.contains("\"has_key\":true"));
     }
 
@@ -1293,10 +1437,11 @@ mod tests {
     #[test]
     fn import_artery_json_and_masterdns_toml() {
         let p = parse_import(
-            r#"{"domain":"T.Example.com","psk":"abc12345","resolvers":["1.1.1.1"],"socks_listen":"127.0.0.1:1081"}"#,
+            r#"{"domain":"T.Example.com","psk":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","resolvers":["1.1.1.1"],"socks_listen":"127.0.0.1:1081","http_listen":"127.0.0.1:8090"}"#,
             "home",
         )
         .unwrap();
+        assert_eq!(p.http_port, 8090);
         assert_eq!(p.engine, "artery");
         assert_eq!(p.domain, "t.example.com");
         assert_eq!(p.socks_port, 1081);

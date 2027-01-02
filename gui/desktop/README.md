@@ -22,6 +22,21 @@ artery-gui --port 9000 --no-open
 - **One-click connect/disconnect** — generates the engine config and starts
   the engine as a child process. Closing the GUI does not stop a running
   tunnel; only the disconnect button does.
+- **Connect preflight** — before spawning, the GUI checks both proxy ports
+  (SOCKS + HTTP) are free and that an artery PSK is the exact 43-char base64
+  shape from `artery keygen`; if the engine still dies within the first
+  seconds, the error message carries the last redacted log lines, so
+  failures are readable instead of silent.
+- **Ports** — each profile has a SOCKS port (default 1080) and an HTTP port
+  (default 8080). If another proxy tool on your machine already uses those
+  ports, change them in the profile (the engine would otherwise exit at
+  startup).
+- **Engine discovery** — the GUI looks for `artery.exe`/`artery` beside
+  itself, in the working dir, in the data dir, and on Windows also in
+  `%LOCALAPPDATA%\artery` and `%LOCALAPPDATA%\Programs\artery` (the
+  artery-setup install dirs). The easiest install is the
+  `artery-gui-bundle-windows-x86_64.zip` from Releases: engine + GUI
+  already side by side.
 - **Two engines**
   - *Artery* (default): writes `client.json` with `status_json_path` set, so
     the page shows live download/upload rates and healthy-resolver count

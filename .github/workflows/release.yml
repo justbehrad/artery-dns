@@ -65,10 +65,20 @@ jobs:
           cargo build --release
           cp target/release/artery-gui.exe "$GITHUB_WORKSPACE/artery-gui-windows-x86_64.exe"
           "$GITHUB_WORKSPACE/artery-gui-windows-x86_64.exe" --version
+          # One-download bundle: engine + GUI side by side (the GUI looks for
+          # the engine beside itself; two separate downloads made every
+          # connect fail with "engine binary not found").
+          python3 - <<'PY'
+          import zipfile
+          z = zipfile.ZipFile("$GITHUB_WORKSPACE/artery-gui-bundle-windows-x86_64.zip", "w")
+          for f in ("artery-windows-x86_64.exe", "artery-gui-windows-x86_64.exe"):
+              z.write(f, f)
+          z.close()
+          PY
       - name: Checksum (per-target file; combined in the release job)
         shell: bash
         run: |
-          for f in artery-${{ matrix.target }} artery-${{ matrix.target }}.exe artery-windows-setup.exe artery-gui-windows-x86_64.exe; do
+          for f in artery-${{ matrix.target }} artery-${{ matrix.target }}.exe artery-windows-setup.exe artery-gui-windows-x86_64.exe artery-gui-bundle-windows-x86_64.zip; do
             if [ -f "$f" ]; then sha256sum "$f" >> sums-${{ matrix.target }}.txt; fi
           done
           cat sums-${{ matrix.target }}.txt
