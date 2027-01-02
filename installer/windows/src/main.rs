@@ -370,7 +370,7 @@ fn install(o: &Opts) {
         }
     }
     write_launcher(
-        dir,
+        &dir,
         "artery-gui.cmd",
         "@echo off\r\ncd /d \"%~dp0\"\r\n\"%~dp0artery-gui.exe\" %*\r\n",
     );
