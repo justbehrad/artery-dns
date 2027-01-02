@@ -51,6 +51,7 @@ pub struct App {
     profiles: Mutex<Vec<Profile>>,
     settings: Mutex<Settings>,
     codes: Mutex<Vec<(String, Instant)>>,
+    /// One per window that came in. Only the newest window counts.
     tokens: Mutex<Vec<String>>,
     /// When a page last asked for something.
     seen: Mutex<Instant>,
@@ -211,8 +212,11 @@ impl App {
             }
             (method, path) => {
                 let token = request.header("x-artery-token").unwrap_or("");
-                if !self.tokens.lock().unwrap().iter().any(|t| same_secret(t, token)) {
-                    return refuse(stream, "401 Unauthorized");
+                let window = self.tokens.lock().unwrap().iter().rev().position(|t| same_secret(t, token));
+                match window {
+                    None => return refuse(stream, "401 Unauthorized"),
+                    Some(0) => {}
+                    Some(_) => return refuse(stream, "410 Gone"), // that page closes now
                 }
                 *self.seen.lock().unwrap() = Instant::now();
                 match self.answer(method, path, &request.query, &body) {
@@ -441,6 +445,8 @@ pub fn poke(data: &Path) -> bool {
     let (Some(port), Some(secret)) = (v.u64_at("port"), v.str_at("secret")) else { return false };
     let body = obj([("secret", secret.into())]).to_string();
     let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port as u16)) else { return false };
+    #[cfg(windows)]
+    crate::win::let_others_come_to_the_front();
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let request = format!("POST /api/open HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Artery: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
     let mut answer = String::new();
@@ -509,6 +515,16 @@ mod tests {
         assert_eq!(form("X-Artery: 1\r\nContent-Type: text/plain\r\n"), 403);
         assert_eq!(form("X-Artery: 1\r\nContent-Type: application/json\r\nOrigin: http://evil.example\r\n"), 403);
         assert_eq!(form("X-Artery: 1\r\nContent-Type: application/json\r\n"), 200);
+        std::fs::remove_dir_all(&s.app.data).unwrap();
+    }
+
+    #[test]
+    fn a_new_window_replaces_the_old_one() {
+        let s = site("windows");
+        let (old, new) = (s.token(), s.token());
+        let ask = |token: &str| s.raw(&format!("GET /api/state HTTP/1.1\r\nHost: HOST\r\nX-Artery-Token: {token}\r\n\r\n")).0;
+        assert_eq!((ask(&old), ask(&new), ask("nonsense")), (410, 200, 401));
+        assert_eq!(s.post(&old, "/api/disconnect", "{}").0, 410);
         std::fs::remove_dir_all(&s.app.data).unwrap();
     }
 

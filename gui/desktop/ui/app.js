@@ -10,6 +10,7 @@ const store = {
 let token = store.get("token") || "";
 let state = null;
 let misses = 0;
+let replaced = false;
 
 /** Asks the program. Problems come back as {code, detail}. */
 async function call(path, body) {
@@ -21,6 +22,11 @@ async function call(path, body) {
     options.body = JSON.stringify(body);
   }
   const r = await fetch(path, options);
+  if (r.status === 410) {
+    // Artery was opened again: that window takes over and this one goes.
+    replaced = true;
+    window.close();
+  }
   const v = await r.json().catch(() => null);
   if (r.status === 400 && v) throw v;
   if (!r.ok) throw { code: "other", detail: `HTTP ${r.status}` };
@@ -45,7 +51,7 @@ async function refresh() {
     misses = 0;
   } catch {
     misses += 1;
-    if (misses < 3 && state) return;
+    if (misses < 3 && state && !replaced) return;
     state = null;
   }
   track();
@@ -55,7 +61,7 @@ async function refresh() {
 async function poll() {
   await refresh();
   if (state && view === "activity") await readLog();
-  setTimeout(poll, document.hidden ? 5000 : 1000);
+  if (!replaced) setTimeout(poll, document.hidden ? 5000 : 1000);
 }
 
 // ---- words and numbers ----
@@ -287,6 +293,7 @@ const notice = () => live(() => [state.run.outdated, state.run.restarts, state.h
 ]);
 
 function gone() {
+  if (replaced) return h("div", { class: "center" }, h("h1", {}, t("gone.moved")), h("p", {}, t("gone.moved.text")));
   return h("div", { class: "center" }, h("h1", {}, t("gone.title")), h("p", {}, t("gone.text")));
 }
 

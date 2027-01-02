@@ -99,6 +99,7 @@ export const words = {
     "srv.folder": "Show the file",
 
     "gone.title": "Artery is not running", "gone.text": "Start it again from your programs. You can close this window.",
+    "gone.moved": "Open in another window", "gone.moved.text": "You can close this one.",
     "no_engine": "The engine is missing: the program \"artery\" has to be next to this one. Install Artery again.",
 
     "err.name": "Enter a name.", "err.domain": "\"{x}\" is not a tunnel domain. It looks like t.example.com.", "err.no_key": "The key is missing.",
@@ -215,6 +216,7 @@ export const words = {
     "srv.folder": "نمایش فایل",
 
     "gone.title": "آرتری اجرا نیست", "gone.text": "آن را دوباره از فهرست برنامه‌ها اجرا کنید. می‌توانید این پنجره را ببندید.",
+    "gone.moved": "در پنجرهٔ دیگری باز است", "gone.moved.text": "می‌توانید این پنجره را ببندید.",
     "no_engine": "موتور پیدا نشد: برنامهٔ artery باید کنار این برنامه باشد. آرتری را دوباره نصب کنید.",
 
     "err.name": "یک نام وارد کنید.", "err.domain": "«{x}» دامنهٔ تونل نیست. شکل درست: t.example.com", "err.no_key": "کلید وارد نشده است.",

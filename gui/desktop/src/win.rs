@@ -36,6 +36,7 @@ extern "system" {
 }
 #[link(name = "user32")]
 extern "system" {
+    fn AllowSetForegroundWindow(process: u32) -> i32;
     fn MessageBoxW(window: Handle, text: *const u16, title: *const u16, kind: u32) -> i32;
 }
 
@@ -56,6 +57,12 @@ pub fn use_console_of_parent() {
 
 pub fn message(text: &str) {
     unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), wide("Artery").as_ptr(), 0x10) };
+}
+
+/// The program that the user starts may take the front; it passes that right on,
+/// else the window of the copy that runs already would open behind the others.
+pub fn let_others_come_to_the_front() {
+    unsafe { AllowSetForegroundWindow(u32::MAX) };
 }
 
 /// Opens an address or a folder with the program in charge of it.
