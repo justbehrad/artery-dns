@@ -56,7 +56,7 @@ jobs:
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
           blood build -o artery
-      - name: End-to-end tunnel test (8 live checks)
+      - name: End-to-end tunnel test
         run: bash tests/e2e/e2e.sh ./artery
       # e2e.sh relays raw datagrams, so it passes even when no real resolver
       # would accept the server's replies. These are real resolvers.

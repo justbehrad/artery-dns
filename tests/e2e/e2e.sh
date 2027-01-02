@@ -20,6 +20,8 @@ cleanup() {
   [[ -n "${FWD_PID:-}" ]] && kill "$FWD_PID" 2>/dev/null || true
   [[ -n "${SRV_PID:-}" ]] && kill "$SRV_PID" 2>/dev/null || true
   [[ -n "${CLI_PID:-}" ]] && kill "$CLI_PID" 2>/dev/null || true
+  [[ -n "${HOLD_PID:-}" ]] && kill "$HOLD_PID" 2>/dev/null || true
+  [[ -n "${SRV2_PID:-}" ]] && kill "$SRV2_PID" 2>/dev/null || true
   wait 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -110,7 +112,6 @@ if [[ -z "$BODY2" ]]; then
   tail -5 /tmp/artery-e2e/client.log >&2
 fi
 [[ "$BODY2" == "hello from artery e2e"* ]] || fail "wrong body through HTTP proxy: $BODY2"
-[[ "$BODY2" == "hello from artery e2e"* ]] || fail "wrong body through HTTP proxy: $BODY2"
 ok "HTTP CONNECT tunnel returned the origin body"
 
 step "plain-HTTP forward proxy (absolute-URI GET — the shape every client sends)"
@@ -157,6 +158,36 @@ assert c["resolvers"] == ["127.0.0.1:15353"], c
 print("share link roundtrip preserved domain/psk/resolvers")
 EOF
 ok "share/import roundtrip"
+
+step "a server next to systemd-resolved, checked with its own server.json"
+# Ubuntu's resolver sits on 127.0.0.53:53, which makes 0.0.0.0:53 unavailable.
+if [[ -n "$(ip -4 -o addr show scope global 2>/dev/null)" ]]; then
+  python3 - <<'EOF' &
+import socket, time
+u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(("127.0.0.53", 53531))
+t = socket.socket(); t.bind(("127.0.0.53", 53531)); t.listen()
+time.sleep(60)
+EOF
+  HOLD_PID=$!
+  python3 -c 'import json; c = json.load(open("/tmp/artery-e2e/server.json")); c["listen"] = "0.0.0.0:53531"; c["listen_tcp"] = "same"; json.dump(c, open("/tmp/artery-e2e/server2.json", "w"))'
+  sleep 1
+  "$ARTERY" server --config /tmp/artery-e2e/server2.json >/tmp/artery-e2e/server2.log 2>&1 &
+  SRV2_PID=$!
+  sleep 1
+  grep -q "systemd-resolved" /tmp/artery-e2e/server2.log || { cat /tmp/artery-e2e/server2.log >&2; fail "the server did not move to its own address"; }
+  grep -q "TCP DNS listener active" /tmp/artery-e2e/server2.log || fail "no TCP listener at that address"
+  "$ARTERY" check --config /tmp/artery-e2e/server2.json --resolvers 127.0.0.1:15353 --json >/tmp/artery-e2e/check2.json || fail "check with a server.json found nothing"
+  python3 - <<'EOF' || fail "check did not reach the server at its own address"
+import json
+rows = [json.loads(l) for l in open("/tmp/artery-e2e/check2.json")]
+own = [r for r in rows if r.get("addr", "").endswith(":53531")]
+assert own and own[0]["verdict"] == "works" and not own[0]["addr"].startswith("127."), rows
+EOF
+  "$ARTERY" share --config /tmp/artery-e2e/server2.json 2>/dev/null | grep -q '^artery://' || fail "share with a server.json gave no link"
+  ok "the server takes its own address, and check and share work with server.json"
+else
+  echo "SKIP: this machine has only a loopback address"
+fi
 
 step "summary"
 grep -c "" /tmp/artery-e2e/client.log >/dev/null

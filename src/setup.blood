@@ -163,7 +163,7 @@ pub fn run(move answers: SetupAnswers, out_dir: str, lang: str, unattended: bool
         }
     }
     if unattended {
-        for need in [("--domain", answers.domain.len()), ("--server-ip", answers.server_ip.len()), ("--resolvers/--resolver-file", answers.resolvers.len())] {
+        for need in [("--domain", answers.domain.len()), ("--server-ip", answers.server_ip.len())] {
             if need.1 == 0 {
                 std.sys.Stdio.eprintln(artery.i18n.t(lang, "setup.need_flag").replace("{flag}", need.0))
                 return 1
@@ -181,10 +181,9 @@ pub fn run(move answers: SetupAnswers, out_dir: str, lang: str, unattended: bool
             let is_file = typed.len() > 0 && (std.sys.Fs.exists(typed) catch { std.sys.IoError { .. } => false })
             answers.resolvers = if is_file { artery.load.list_lines(std.sys.Fs.read_text(typed)?) } else { artery.load.split_list(typed) }
         }
-        if answers.resolvers.len() == 0 {
-            std.sys.Stdio.eprintln(artery.i18n.t(lang, "setup.no_resolvers"))
-            return 1
-        }
+    }
+    if answers.resolvers.len() == 0 {
+        answers.resolvers = artery.config.DEFAULT_RESOLVERS.to_vec()
     }
     if answers.psk_b64.len() == 0 {
         answers.psk_b64 = artery.config.b64_encode(artery.cryptoutil.new_psk()?.view_of())
@@ -284,5 +283,9 @@ test "the wizard asks for what is missing, and keeps what is there" {
         std.sys.Stdio.Capture.feed_text("t.example.com\n")
         assert run(SetupAnswers {}, "/elsewhere", "en", false, false)? == 1
         assert !std.sys.Fs.exists("/elsewhere/server.json")?
+        // Resolvers are optional: on a server nobody knows yet which ones work.
+        assert run(SetupAnswers { domain: "t.example.com", server_ip: "203.0.113.10" }, "/new", "en", true, false)? == 0
+        let client = std.json.decode<artery.config.ClientConfig>(std.sys.Fs.read_text("/new/client.json")?)?
+        assert client.resolvers == artery.config.DEFAULT_RESOLVERS.to_vec()
     }
 }

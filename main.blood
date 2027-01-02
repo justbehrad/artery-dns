@@ -286,11 +286,18 @@ fn scan_cmd(o: artery.args.Options) -> u8 needs { std.sys.Net, std.sys.Poll, std
 }
 
 /// Is the tunnel alive? A scan of the configured resolvers; 0 when at least one
-/// of them reaches the server.
+/// of them reaches the server. With a server.json, on the server: first the
+/// server itself, then the way through the world's resolvers and back.
 fn check_cmd(o: artery.args.Options) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.TlsRoots, std.os.Libc, tls.Tls } fails { std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
     let cfg = match scan_config(o) {
         .Some(v) => v,
         .None => return 1,
+    }
+    if artery.load.server_address(o) is .Some(listen) {
+        let mine = std.sys.Net.local_addrs() catch { std.sys.IoError { .. } => Vec.new() }
+        let all = [artery.netio.reachable_at(listen, mine)].to_vec()
+        all.append_cloned(cfg.resolvers)
+        cfg.resolvers = all
     }
     let json = artery.args.has(o, "--json")
     if !json {

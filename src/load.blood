@@ -7,7 +7,7 @@ namespace artery.load
 /// Options that change a client config.
 pub fn client_options() -> artery.args.Known {
     artery.args.known(
-        ["--config", "--profile", "--preset", "--domain", "--psk", "--socks", "--http", "--dns", "--rules", "--mode", "--socks-user", "--socks-pass", "--log-level", "--resolvers", "--resolver-file", "--tls-sni-override", "--status-json"],
+        ["--config", "--profile", "--user", "--preset", "--domain", "--psk", "--socks", "--http", "--dns", "--rules", "--mode", "--socks-user", "--socks-pass", "--log-level", "--resolvers", "--resolver-file", "--tls-sni-override", "--status-json"],
         ["--query-payload", "--down-payload", "--window", "--scan-interval", "--status-json-interval"],
         ["--hud", "--verbose", "--tls-insecure"],
     )
@@ -79,6 +79,55 @@ fn config_path(o: artery.args.Options) -> str needs { std.sys.Env } {
     }
 }
 
+/// Whether the text is a server.json: only those say where to `listen`.
+fn is_server_config(text: str) -> bool {
+    let doc = std.json.decode<std.json.Value>(text) catch { std.json.Bad { .. } => return false }
+    let _ = std.json.Value.get(doc, "listen") catch { std.NotFound {} => return false }
+    true
+}
+
+/// A client for the server of this server.json: on the server, `artery check`
+/// and `artery share` work without a client.json. With several keys, `--user`
+/// says whose.
+fn client_of_server(path: str, text: str, o: artery.args.Options) -> Option<artery.config.ClientConfig> needs { std.sys.Stdio } {
+    let server = std.json.decode<artery.config.ServerConfig>(text) catch { bad => {
+        artery.log.error(config_problem(path, text, bad))
+        return .None
+    } }
+    let keys = server.psks
+    if server.psk.len() > 0 {
+        keys.push(artery.config.PskEntry { name: "default", key: server.psk.clone() })
+    }
+    let names = keys.map(|k| k.name.clone())
+    let wanted = artery.args.text(o, "--user") ?? (if names.len() == 1 { names.view_of()[0].clone() } else { "default" })
+    let mine = keys.filter(|k| k.name == wanted)
+    if mine.len() == 0 {
+        artery.log.error("${path}: whose key? Add --user with one of: ${std.text.join(names, ", ")}")
+        return .None
+    }
+    .Some(artery.config.ClientConfig {
+        http_listen: "127.0.0.1:8080",
+        domain: server.domain.clone(),
+        psk: mine.view_of()[0].key.clone(),
+        resolvers: artery.config.DEFAULT_RESOLVERS.to_vec(),
+    })
+}
+
+/// The address at which the server of `--config` listens, if that is a
+/// server.json.
+pub fn server_address(o: artery.args.Options) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let path = config_path(o)
+    if path.len() == 0 {
+        return .None
+    }
+    let text = read_file(path)?
+    if !is_server_config(text) {
+        return .None
+    }
+    let server = std.json.decode<artery.config.ServerConfig>(text) catch { std.json.Bad { .. } => return .None }
+    .Some(server.listen.clone())
+}
+
 /// The client config: the file or profile, then `--preset`, then the options.
 /// .None after an error.
 pub fn client(o: artery.args.Options) -> Option<artery.config.ClientConfig> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
@@ -86,6 +135,9 @@ pub fn client(o: artery.args.Options) -> Option<artery.config.ClientConfig> need
     let mut_cfg = artery.config.default_client_cfg()
     if path.len() > 0 {
         let text = read_file(path)?
+        if is_server_config(text) {
+            return client_overrides(client_of_server(path, text, o)?, o)
+        }
         mut_cfg = std.json.decode<artery.config.ClientConfig>(text) catch { bad => {
             artery.log.error(config_problem(path, text, bad))
             return .None
@@ -204,6 +256,29 @@ test "a file from a Windows editor loads, a misspelled key is mentioned" {
         assert cfg.domain == "t.example.com"
         assert cfg.resolvers.len() == 0
         assert std.sys.Stdio.Capture.stderr_text()?.contains("no setting called \"resolver\"")
+    }
+}
+
+test "a server.json makes a client for itself" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("/s.json", std.bytes.of_str("{\"listen\": \"0.0.0.0:53\", \"domain\": \"t.example.com\", \"psk\": \"AAAA\"}"))?
+        let o = options(["--config", "/s.json"], client_options())
+        let assert .Some(cfg) = client(o)
+        assert cfg.domain == "t.example.com"
+        assert cfg.psk == "AAAA"
+        assert cfg.resolvers == artery.config.DEFAULT_RESOLVERS.to_vec()
+        assert server_address(o) == .Some("0.0.0.0:53")
+        assert std.sys.Stdio.Capture.stderr_text()? == "" // it used to call half of the settings unknown
+        // Several people, each with a key.
+        std.sys.Fs.write("/m.json", std.bytes.of_str("{\"listen\": \"0.0.0.0:53\", \"domain\": \"t.example.com\", \"psks\": [{\"name\": \"ali\", \"key\": \"AAAA\"}, {\"name\": \"sara\", \"key\": \"BBBB\"}]}"))?
+        assert client(options(["--config", "/m.json"], client_options())) is .None
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("ali, sara")
+        let assert .Some(cfg) = client(options(["--config", "/m.json", "--user", "sara", "--resolvers", "9.9.9.9"], client_options()))
+        assert cfg.psk == "BBBB"
+        assert cfg.resolvers == ["9.9.9.9"].to_vec()
+        // A client.json is none.
+        std.sys.Fs.write("/c.json", std.bytes.of_str("{\"domain\": \"t.example.com\"}"))?
+        assert server_address(options(["--config", "/c.json"], client_options())) is .None
     }
 }
 

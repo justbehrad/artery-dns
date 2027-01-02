@@ -416,7 +416,9 @@ impl App {
         let resolvers = v.strs_at("resolvers").unwrap_or_default().join(",");
         let mut command = Command::new(engine);
         command.args(["setup", "--yes", "--domain", &domain, "--server-ip", &address, "--out-dir"]).arg(&dir);
-        command.args(["--resolvers", if resolvers.is_empty() { "1.1.1.1,8.8.8.8,9.9.9.9" } else { &resolvers }]);
+        if !resolvers.is_empty() {
+            command.args(["--resolvers", &resolvers]);
+        }
         // An existing server keeps its key: the files are shown again.
         if !dir.join("server.json").is_file() {
             files::private_dir(&dir).map_err(|e| problem("disk", e))?;

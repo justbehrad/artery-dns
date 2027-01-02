@@ -10,6 +10,10 @@ namespace artery.config
 /// `listen_tcp` default: serve TCP on the same address and port as UDP.
 pub const LISTEN_TCP_SAME: str = "same"
 
+/// What a client starts with when nobody named any. Networks differ: `artery scan
+/// --builtin` finds more.
+pub const DEFAULT_RESOLVERS: [str; 4] = ["1.1.1.1", "8.8.8.8", "9.9.9.9", "tcp://1.1.1.1"]
+
 /// One configured PSK on the server (multi-user). `key` is base64, 32 raw bytes.
 @derive(std.Json)
 pub struct PskEntry {
