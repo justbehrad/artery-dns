@@ -1,0 +1,18 @@
+[package]
+name = "artery-setup"
+version = "2.1.0"
+edition = "2021"
+description = "Per-user Windows installer for the artery DNS-tunnel client (no admin, std-only)"
+license = "MIT"
+
+# Deliberately dependency-free: the installer must build offline on a clean
+# windows runner and stay auditable in one sitting. SHA-256 is implemented
+# in src/sha256.rs and pinned by published test vectors.
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

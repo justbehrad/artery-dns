@@ -449,11 +449,22 @@ fn sample_stride(move list: Vec<str>, limit: u64) -> Vec<str> {
     out
 }
 
-fn scan_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
+/// Domain/PSK/resolvers for scan+check: from `--config`/`--profile` when
+/// given (so the Windows launchers and installed users can run
+/// `artery scan --config client.json` without re-typing the PSK), else
+/// from the plain --domain/--psk/--resolvers flags. Flag overrides still
+/// win over the config file via load_client_cfg.
+fn scan_inputs(args: Vec<str>) -> (str, str, Vec<str>) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    if has_flag(args, "--config") || has_flag(args, "--profile") {
+        let cfg = load_client_cfg(args)?
+        return (cfg.domain, cfg.psk, cfg.resolvers)
+    }
+    (flag_value(args, "--domain") ?? "", flag_value(args, "--psk") ?? "", collect_resolvers(args))
+}
+
+fn scan_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
     let lang = lang_from(args)
-    let domain = flag_value(args, "--domain") ?? ""
-    let psk = flag_value(args, "--psk") ?? ""
-    let resolvers = collect_resolvers(args)
+    let (domain, psk, resolvers) = scan_inputs(args)?
     let timeout_ms = match flag_value(args, "--timeout") {
         .Some(v) => parse_u64_or(v, 2000),
         .None => 2000,
@@ -477,12 +488,10 @@ fn scan_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Ran
 /// the tunnel path actually works through at least one of them. Honors
 /// `--timeout MS` like scan does (default 1500, the historical hardcoded
 /// value).
-fn check_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
+fn check_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.crypto.AeadError, std.crypto.Blake2bError, std.Malformed } {
     let lang = lang_from(args)
     std.sys.Stdio.eprintln(artery.i18n.t(lang, "check.header"))
-    let domain = flag_value(args, "--domain") ?? ""
-    let psk = flag_value(args, "--psk") ?? ""
-    let resolvers = collect_resolvers(args)
+    let (domain, psk, resolvers) = scan_inputs(args)?
     let timeout_ms = match flag_value(args, "--timeout") {
         .Some(v) => parse_u64_or(v, 1500),
         .None => 1500,

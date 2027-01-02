@@ -7,3 +7,7 @@ artery.exe
 *.out
 # logs
 *.log
+
+# Rust installer build output
+installer/windows/target/
+artery-windows-setup.exe
