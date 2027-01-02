@@ -481,37 +481,48 @@ pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.
     let poll = std.sys.Poll.open() catch {
         std.sys.IoError { .. } => die_poller("artery-server: cannot open poll queue")
     }
-    let udp = std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram) catch {
+    let udp = std.sys.Net.socket(std.sys.SocketAddr.family(bind_addr), std.sys.SockKind.Datagram) catch {
         std.sys.IoError { .. } => {
             std.sys.Poll.close(mut poll) catch { std.sys.IoError { .. } => () }
             die_fd("artery-server: cannot open UDP socket")
         }
     }
-    std.sys.Net.bind(udp, bind_addr) catch { std.sys.IoError { .. } => die_unit("artery-server: cannot bind listen address (root/CAP_NET_BIND_SERVICE needed for :53?)") }
+    std.sys.Net.bind(udp, bind_addr) catch { std.sys.IoError { .. } => die_unit("artery-server: cannot bind UDP ${cfg.listen}: the port is in use (systemd-resolved? see docs/DEPLOY.md) or needs root/CAP_NET_BIND_SERVICE") }
     std.sys.Net.set_nonblocking(udp, true) catch { std.sys.IoError { .. } => () }
     let udp_raw = udp.borrow().raw_fd().to_u64()
     watch_fd(mut poll, udp_raw, TOKEN_UDP, false) catch { std.sys.IoError { .. } => () }
-    // Optional TCP DNS listener (RFC 7766). Built as an expression so the
-    // linear Option<Fd> has exactly one definition point and every exit path
-    // consumes it.
+    // TCP DNS listener (RFC 7766), by default on the same address as UDP:
+    // resolvers repeat a query over TCP when a UDP reply says TC. Built as an
+    // expression so the linear Option<Fd> has exactly one definition point and
+    // every exit path consumes it.
+    let tcp_same = cfg.listen_tcp == artery.config.LISTEN_TCP_SAME
+    let tcp_text = if tcp_same { cfg.listen.clone() } else { cfg.listen_tcp.clone() }
     let tcp_pair: Option<std.os.Fd> = if cfg.listen_tcp.len() > 0 {
-        let tpair = artery.config.parse_host_port(cfg.listen_tcp, 5353)
-        let taddr = match tpair {
+        let taddr = match artery.config.parse_host_port(tcp_text, 53) {
             .Some(pair) => std.sys.SocketAddr.from_ip(pair.0, pair.1),
             .None => {
                 die_unit("artery-server: invalid listen_tcp address")
-                std.sys.SocketAddr.from_ip(artery.config.stub_ip(), 5353)
+                std.sys.SocketAddr.from_ip(artery.config.stub_ip(), 53)
             },
         }
-        let tfd = std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Stream) catch {
-            std.sys.IoError { .. } => die_fd("artery-server: cannot open TCP socket for listen_tcp")
+        let opened = open_tcp_listener(taddr)
+        match opened {
+            .Some(tfd) => {
+                let traw = tfd.borrow().raw_fd().to_u64()
+                watch_fd(mut poll, traw, TOKEN_TCP_LISTEN, false) catch { std.sys.IoError { .. } => () }
+                artery.log.info("artery-server: TCP DNS listener active on ${tcp_text}")
+                Option.Some(tfd)
+            },
+            .None => {
+                // An address the operator asked for must work; the default one
+                // is a fallback transport and may be missing.
+                if !tcp_same {
+                    die_unit("artery-server: cannot listen on listen_tcp ${tcp_text}")
+                }
+                artery.log.warn("artery-server: no TCP listener on ${tcp_text} (port in use?); continuing with UDP only")
+                Option.None
+            },
         }
-        std.sys.Net.bind(tfd, taddr) catch { std.sys.IoError { .. } => die_unit("artery-server: cannot bind listen_tcp") }
-        std.sys.Net.set_nonblocking(tfd, true) catch { std.sys.IoError { .. } => () }
-        let traw = tfd.borrow().raw_fd().to_u64()
-        watch_fd(mut poll, traw, TOKEN_TCP_LISTEN, false) catch { std.sys.IoError { .. } => () }
-        artery.log.info("artery-server: TCP DNS listener active on ${cfg.listen_tcp}")
-        Option.Some(tfd)
     } else {
         Option.None
     }
@@ -537,12 +548,7 @@ pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.
                 std.sys.SocketAddr.from_ip(artery.config.stub_ip(), 9053)
             },
         }
-        let afam = std.sys.SocketAddr.family(aaddr)
-        let afd = std.sys.Net.socket(afam, std.sys.SockKind.Stream) catch {
-            std.sys.IoError { .. } => die_fd("artery-server: cannot open admin socket")
-        }
-        std.sys.Net.bind(afd, aaddr) catch { std.sys.IoError { .. } => die_unit("artery-server: cannot bind admin_listen") }
-        std.sys.Net.set_nonblocking(afd, true) catch { std.sys.IoError { .. } => () }
+        let afd = open_tcp_listener(aaddr) ?? die_fd("artery-server: cannot listen on admin_listen ${cfg.admin_listen}")
         let araw = afd.borrow().raw_fd().to_u64()
         watch_fd(mut poll, araw, araw + 16, false) catch { std.sys.IoError { .. } => () }
         artery.log.info("artery-server: admin control listener active on ${cfg.admin_listen}")
@@ -619,6 +625,47 @@ pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.
         std.sys.Net.close_quiet(move pfd)
     })
     code
+}
+
+/// Opens a non-blocking TCP listener (SO_REUSEADDR, so a restart does not wait
+/// for TIME_WAIT), or .None when the address cannot be used.
+fn open_tcp_listener(addr: std.sys.SocketAddr) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let got: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.listen(addr, std.sys.ListenOptions {})?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    match got {
+        .Some(fd) => {
+            std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => () }
+            .Some(fd)
+        },
+        .None => .None,
+    }
+}
+
+test "the TCP listeners really accept connections" {
+    // listen_tcp and admin_listen were bound but never put into the listening
+    // state: the log said "active" and every connect was refused.
+    provide { std.sys.Net.Live } {
+        let assert .Some(l) = open_tcp_listener(std.sys.SocketAddr.localhost(0))
+        let port = std.sys.Net.local_port(l) catch { std.sys.IoError { .. } => 0 }
+        let mut_connected: bool = false
+        let dialed: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        match dialed {
+            .Some(c) => {
+                mut_connected = true
+                std.sys.Net.close_quiet(move c)
+            },
+            .None => (),
+        }
+        std.sys.Net.close_quiet(move l)
+        assert mut_connected
+    }
 }
 
 /// Consumes one session, closing every upstream socket it holds.

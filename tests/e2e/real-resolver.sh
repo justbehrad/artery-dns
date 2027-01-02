@@ -56,6 +56,7 @@ w, psk, domain = sys.argv[1:]
 json.dump({
     "listen": "127.0.0.1:53530", "domain": domain, "psk": psk,
     "ns_host": "ns.example.test", "log_level": "info",
+    "admin_listen": "127.0.0.1:19053", "control_token": "e2e-control-token-0123",
 }, open(f"{w}/server.json", "w"), indent=1)
 json.dump({
     "socks_listen": "127.0.0.1:11080", "http_listen": "127.0.0.1:11081",
@@ -135,6 +136,17 @@ grep -q "flags: qr aa rd;" "$W/nx.txt" || fail "reply must be authoritative (aa)
 grep -qE "IN[[:space:]]+SOA" "$W/nx.txt" || fail "negative answer without SOA"
 $D example.org A | grep -q "status: REFUSED" || fail "names outside the zone must be REFUSED"
 ok "apex NS/SOA, NXDOMAIN with SOA, AA set, REFUSED outside the zone"
+
+step "TCP and the admin socket accept connections"
+$D +tcp "nope.$DOMAIN" TXT | grep -q "status: NXDOMAIN" || fail "no answer over TCP"
+python3 - <<'PY' || fail "admin socket"
+import json, socket
+s = socket.create_connection(("127.0.0.1", 19053), timeout=3)
+s.sendall(b'{"token":"e2e-control-token-0123","op":"stats"}\n')
+r = json.loads(s.makefile().readline())
+assert "uptime_s" in r, r
+PY
+ok "DNS over TCP and the admin control socket"
 
 for r in "${RESOLVERS[@]}"; do
   step "artery scan through $r"

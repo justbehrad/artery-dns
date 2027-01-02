@@ -7,6 +7,9 @@
 /// mode that produced 0.0.0.0 stub addresses and doomed queries).
 namespace artery.config
 
+/// `listen_tcp` default: serve TCP on the same address and port as UDP.
+pub const LISTEN_TCP_SAME: str = "same"
+
 /// One configured PSK on the server (multi-user). `key` is base64, 32 raw bytes.
 @derive(std.Json)
 pub struct PskEntry {
@@ -18,7 +21,7 @@ pub struct PskEntry {
 @derive(std.Json)
 pub struct ServerConfig {
     pub listen: str = "0.0.0.0:53"
-    pub listen_tcp: str = ""       // e.g. "0.0.0.0:5353"; empty = TCP transport off
+    pub listen_tcp: str = LISTEN_TCP_SAME  // "same" = the `listen` address over TCP; "ip:port"; empty = off
     pub domain: str = ""
     pub psk: str = ""              // base64, 32 raw bytes (single-user; legacy)
     pub psks: Vec<PskEntry> = Vec.new()  // multi-user; each derives its own key_id
@@ -543,8 +546,8 @@ pub fn validate_server(cfg: ServerConfig) -> Vec<str> {
     if parse_host_port(cfg.listen.clone(), 53) is .None {
         problems.push("bad listen address: ${cfg.listen}")
     }
-    if cfg.listen_tcp.len() > 0 {
-        if parse_host_port(cfg.listen_tcp.clone(), 5353) is .None {
+    if cfg.listen_tcp.len() > 0 && cfg.listen_tcp != LISTEN_TCP_SAME {
+        if parse_host_port(cfg.listen_tcp.clone(), 53) is .None {
             problems.push("bad listen_tcp address: ${cfg.listen_tcp}")
         }
     }
@@ -867,7 +870,7 @@ pub fn default_client_cfg() -> ClientConfig {
 pub fn default_server_cfg() -> ServerConfig {
     ServerConfig {
         listen: "0.0.0.0:53",
-        listen_tcp: "",
+        listen_tcp: LISTEN_TCP_SAME,
         domain: "",
         psk: "",
         psks: Vec.new(),
