@@ -1,20 +1,20 @@
-# gui/ — the GUI track (Windows & Android)
-
-**Start here:** [`ROADMAP-GUI.fa.md`](ROADMAP-GUI.fa.md) (فارسی) ·
-[`ROADMAP-GUI.md`](ROADMAP-GUI.md) (English contract).
+# gui/: the user interfaces
 
 | Path | What it is |
 |---|---|
-| [`ROADMAP-GUI.md`](ROADMAP-GUI.md) / [`ROADMAP-GUI.fa.md`](ROADMAP-GUI.fa.md) | milestones GUI-0…GUI-8, screen inventory, security rules, risks |
-| [`STATUS-CONTRACT.md`](STATUS-CONTRACT.md) | **the GUI-0 status.json v1 schema (frozen)** — every field, type, unit, writer/reader, additive-only policy |
-| [`desktop/`](desktop/) | **artery-gui** — easy desktop GUI (profiles, one-click connect, live status, optional MasterDnsVPN sidecar); std-only Rust, loopback-only page |
-| [`prototype/`](prototype/) | the original standalone pkg/tui dashboard (4 tabs, demo data) — kept as the *teaching artifact / design reference*; `blood check && blood test && blood run` |
-| [`screenshots/`](screenshots/) | real renders of the prototype (all 4 tabs), produced by the prototype's own `--snapshot` ANSI through a terminal emulator — still the **layout design spec** |
-| [`TUTORIAL-GUI.fa.md`](TUTORIAL-GUI.fa.md) | Persian tutorial: install the toolchain (Linux/Windows/Termux), build & run the dashboard, how the Elm-style draw/update code works, troubleshooting |
+| [`desktop/`](desktop/) | **The desktop app.** `artery-gui` for Windows, Linux and macOS: profiles, one-click connect, resolver scans, rules, system proxy. English and Persian. |
+| `artery hud` | **The terminal dashboard**, part of the engine ([`src/hud_tui.blood`](../src/hud_tui.blood)). For servers, SSH and Termux. |
+| [`STATUS-CONTRACT.md`](STATUS-CONTRACT.md) | The `status.json` that both of them read. Additions only. |
+| [`pulse/`](pulse/) | Where the look of the desktop app comes from: a native Windows preview written in Blood. All its data is **simulated**; it opens no sockets and runs no engine. |
+| [`prototype/`](prototype/), [`screenshots/`](screenshots/) | The first terminal dashboard with demo data, kept as teaching material, and its pictures. |
+| [`BUILD-GUIDE.md`](BUILD-GUIDE.md), [`ROADMAP-GUI.md`](ROADMAP-GUI.md) ([فارسی](ROADMAP-GUI.fa.md)), [`TUTORIAL-GUI.fa.md`](TUTORIAL-GUI.fa.md) | How the interfaces were planned, and a Persian tutorial for the terminal dashboard. |
 
-## Where the TUI actually ships (GUI-1)
+There is no Android app. On Android the engine runs in Termux
+([guide, Persian](../docs/GUIDE-FA.md)).
 
-The dashboard **moved into the engine** as the `artery hud` subcommand
+## The terminal dashboard
+
+The dashboard is part of the engine, as the `artery hud` subcommand
 (`src/hud_tui.blood`) and renders the REAL `status.json` written by the
 client engine (GUI-0, `src/status.blood`) — no demo data:
 
