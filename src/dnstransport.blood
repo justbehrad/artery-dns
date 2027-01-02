@@ -68,74 +68,14 @@ pub fn note_tcp_fail(mut st: TransportState) -> bool {
     false
 }
 
-/// Splits a resolver entry into (host, port, prefer_tcp) WITHOUT any network
-/// access: "udp://host:port" / "tcp://host:port" / bare "host[:port]" (bare =
-/// udp, default `default_port`). An out-of-range or non-numeric port keeps the
-/// default; an empty host yields .None. Pure, so resolver-entry forms (including
-/// nonstandard ports like tcp://host:5353) are testable without a resolver.
-pub fn split_resolver_entry(entry: str, default_port: u16) -> Option<(str, u16, bool)> {
-    let mut_rest = entry.clone()
-    let mut_tcp: bool = false
-    if mut_rest.starts_with("udp://") {
-        mut_rest = mut_rest[6..mut_rest.len()].clone()
-    } else if mut_rest.starts_with("tcp://") {
-        mut_rest = mut_rest[6..mut_rest.len()].clone()
-        mut_tcp = true
-    }
-    // Split host[:port], honoring bare IPv6 (more than one ':', no brackets in
-    // our configs — handled by falling back to the default port).
-    let mut_host = mut_rest.clone()
-    let mut_port = default_port
-    let parts = mut_rest.split(":")
-    if parts.len() == 2 {
-        mut_host = parts[0].clone()
-        let p = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } => 0, std.Overflow {} => 0 }
-        if p > 0 && p <= 65535 {
-            mut_port = p.to_u16()
-        }
-    }
-    if mut_host.len() == 0 {
-        return .None
-    }
-    .Some((mut_host, mut_port, mut_tcp))
-}
-
-/// Parses a resolver entry: "udp://ip:port", "tcp://host:port" or bare
-/// "host[:port]" (bare = udp). Returns (ip, port, prefer_tcp). Bare hostnames
-/// are resolved once at startup via the system resolver (blocking — startup
-/// only); unresolvable entries return .None.
-pub fn parse_resolver(entry: str, default_port: u16) -> Option<(std.sys.IpAddr, u16, bool)> needs { std.sys.Dns } {
-    let parts = match split_resolver_entry(entry, default_port) {
-        .Some(v) => v,
-        .None => return .None,
-    }
-    let host = parts.0
-    let parsed: Option<std.sys.IpAddr> = try {
-        Option.Some(std.sys.IpAddr.parse(host)?)
-    } catch {
-        std.Malformed { .. } => resolve_host(host)
-    }
-    let got = match parsed {
-        .Some(v) => v,
-        .None => return .None,
-    }
-    .Some((got, parts.1, parts.2))
-}
-
-/// Resolves a hostname to its first A/AAAA record via the system resolver.
-/// Startup-only (blocking); runtime code must never call this.
-fn resolve_host(host: str) -> Option<std.sys.IpAddr> needs { std.sys.Dns } {
-    let addrs = std.sys.Dns.resolve(host) catch { _ => Vec.new() }
-    if addrs.len() == 0 {
-        return .None
-    }
-    let first = addrs.get(0) ?? ""
-    let parsed: Option<std.sys.IpAddr> = try {
-        Option.Some(std.sys.IpAddr.parse(first)?)
-    } catch {
-        std.Malformed { .. } => Option.None
-    }
-    parsed
+/// Parses a resolver entry over plain DNS: an address with an optional port
+/// ("1.1.1.1", "9.9.9.9:5353", "[2001:db8::1]:53") and optionally "udp://" or
+/// "tcp://" in front. Returns (address, port, tcp).
+pub fn parse_resolver(entry: str, default_port: u16) -> Option<(std.sys.IpAddr, u16, bool)> {
+    let tcp = entry.starts_with("tcp://")
+    let rest = if tcp || entry.starts_with("udp://") { entry[6..entry.len()].clone() } else { entry.clone() }
+    let at = artery.config.parse_host_port(rest, default_port)?
+    .Some((at.0, at.1, tcp))
 }
 
 /// Frames one DNS message for TCP: 2-byte big-endian length prefix.
@@ -230,34 +170,13 @@ test "tcp framing roundtrip" {
     assert (complete_frame(zero.view_of()) ?? 0) == 0
 }
 
-test "resolver entries parse with nonstandard ports" {
-    // tcp:// and udp:// with a nonstandard port keep it (and set the transport).
-    let tcp = split_resolver_entry("tcp://resolver.example:5353", 53) ?? ("", 0, false)
-    assert tcp.0 == "resolver.example"
-    assert tcp.1 == 5353u16
-    assert tcp.2
-    let udp = split_resolver_entry("udp://10.0.0.1:5353", 53) ?? ("", 0, false)
-    assert udp.0 == "10.0.0.1"
-    assert udp.1 == 5353u16
-    assert !udp.2
-    // Bare host[:port] rides UDP on the default or the explicit port.
-    let bare = split_resolver_entry("10.0.0.2", 53) ?? ("", 0, false)
-    assert bare.0 == "10.0.0.2"
-    assert bare.1 == 53u16
-    assert !bare.2
-    let bare_port = split_resolver_entry("10.0.0.2:5353", 53) ?? ("", 0, false)
-    assert bare_port.1 == 5353u16
-    // Out-of-range and non-numeric ports fall back to the default.
-    let big = split_resolver_entry("tcp://resolver.example:70000", 53) ?? ("", 0, false)
-    assert big.1 == 53u16
-    assert big.2
-    let junk = split_resolver_entry("tcp://resolver.example:dns", 53) ?? ("", 0, false)
-    assert junk.1 == 53u16
-    // Empty host is rejected.
-    assert split_resolver_entry("tcp://:5353", 53) is .None
-    assert split_resolver_entry("", 53) is .None
-    // A bare IPv6-ish entry (more than one colon) keeps the default port.
-    let v6 = split_resolver_entry("2001:db8::1", 53) ?? ("", 0, false)
-    assert v6.0 == "2001:db8::1"
-    assert v6.1 == 53u16
+test "resolver entries: schemes, ports, IPv6" {
+    for c in [("1.1.1.1", "1.1.1.1:53", false), ("udp://8.8.8.8:5353", "8.8.8.8:5353", false), ("tcp://9.9.9.9", "9.9.9.9:53", true), ("[2001:db8::1]:54", "[2001:db8::1]:54", false), ("tcp://[2001:db8::1]", "[2001:db8::1]:53", true), ("2001:db8::1", "[2001:db8::1]:53", false)] {
+        let assert .Some(p) = parse_resolver(c.0, 53)
+        assert std.sys.SocketAddr.text(std.sys.SocketAddr.from_ip(p.0, p.1)) == c.1
+        assert p.2 == c.2
+    }
+    for bad in ["", "tcp://", "dns.google", "1.1.1.1:x", "1.1.1:53"] {
+        assert parse_resolver(bad, 53) is .None
+    }
 }

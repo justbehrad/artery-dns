@@ -563,32 +563,24 @@ pub fn validate_server(cfg: ServerConfig) -> Vec<str> {
     problems
 }
 
-/// Cheap syntax check for a resolver entry (udp://, tcp://, tls:// (DoT),
-/// https:// (DoH), bare host[:port]).
+/// Syntax check for a resolver entry: an address, optionally with a port, with
+/// "udp://" or "tcp://" in front, or a "tls://" (DoT) or "https://" (DoH)
+/// endpoint, which may also be a name. Resolvers over plain DNS must be given as
+/// addresses: looking their names up would need a resolver first.
 pub fn resolver_entry_ok(entry: str) -> bool {
-    if entry.starts_with("udp://") {
-        return parse_host_port(entry[6..entry.len()].clone(), 53) is .Some
-    }
-    if entry.starts_with("tcp://") {
-        return parse_host_port(entry[6..entry.len()].clone(), 53) is .Some
-    }
-    if entry.starts_with("tls://") {
-        return parse_host_port(entry[6..entry.len()].clone(), 853) is .Some
-    }
-    if entry.starts_with("https://") {
-        // DoH: https://host[:port][/path] — authority must parse; path optional.
-        let rest0 = entry[8..entry.len()].clone()
-        let slash = rest0.find("/") catch { std.NotFound {} => std.u64.MAX }
-        let authority = if slash == std.u64.MAX {
-            rest0.clone()
-        } else {
-            rest0[0..slash].clone()
+    if entry.starts_with("tls://") || entry.starts_with("https://") {
+        return match artery.dotransport.parse_endpoint(entry) {
+            .Some(ep) => domain_ok(ep.host) || is_ip(ep.host),
+            .None => false,
         }
-        // DoH endpoints are usually hostnames (cloudflare-dns.com); accept IP
-        // literals too. Port 443 default; /path is allowed after the authority.
-        return parse_host_port(authority, 443) is .Some || domain_ok(authority)
     }
-    parse_host_port(entry.clone(), 53) is .Some
+    let plain = entry.starts_with("udp://") || entry.starts_with("tcp://")
+    parse_host_port(if plain { entry[6..entry.len()].clone() } else { entry.clone() }, 53) is .Some
+}
+
+fn is_ip(text: str) -> bool {
+    let _ = std.sys.IpAddr.parse(text) catch { std.Malformed { .. } => return false }
+    true
 }
 
 /// Builds an `artery://` share link from the essential client settings. The
@@ -666,6 +658,12 @@ test "resolver entry check" {
     assert resolver_entry_ok("tls://9.9.9.9")
     assert resolver_entry_ok("tls://9.9.9.9:853")
     assert resolver_entry_ok("https://cloudflare-dns.com/dns-query")
+    for good in ["tls://dns.google", "tls://dns.google:8853", "https://dns.example:8443/q", "https://1.1.1.1", "https://[2606:4700:4700::1111]/dns-query", "[2001:db8::1]:53", "2001:db8::1", "tcp://[2001:db8::1]:5353"] {
+        assert resolver_entry_ok(good) // the first three used to be refused
+    }
+    for bad in ["", "dns.google", "1.1.1.1:0", "1.1.1.1:70000", "tls://", "tls://a b", "https://x:0/", "https://Bad_Host/", "ftp://1.1.1.1", "https://h/?q=1"] {
+        assert !resolver_entry_ok(bad)
+    }
     assert resolver_entry_ok("https://1.1.1.1")
     assert !resolver_entry_ok("nonsense ip")
     assert !resolver_entry_ok("https://")
