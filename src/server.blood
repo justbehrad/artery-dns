@@ -243,19 +243,19 @@ pub fn now_ns() -> u64 needs { std.sys.Clock } {
 }
 
 fn die_unit(msg: str) needs { std.sys.Stdio, std.os.Libc } {
-    std.sys.Stdio.eprintln(msg)
+    artery.log.error(msg)
     std.os.exit(1)
 }
 
 fn die_fd(msg: str) -> std.os.Fd needs { std.sys.Stdio, std.os.Libc } {
-    std.sys.Stdio.eprintln(msg)
+    artery.log.error(msg)
     std.os.exit(1)
     let never = std.os.Fd.virtual(0) ?? die_fd(msg)
     never
 }
 
 fn die_poller(msg: str) -> std.sys.Poller needs { std.sys.Stdio, std.os.Libc } {
-    std.sys.Stdio.eprintln(msg)
+    artery.log.error(msg)
     std.os.exit(1)
     let never = die_poller(msg)
     never
@@ -431,10 +431,47 @@ fn sess_label(key_id: u8, domain_tag: str, cid_label: str) -> str {
     mut_s
 }
 
+fn socket_addr(text: str) -> std.sys.SocketAddr {
+    // validate_server has checked the text.
+    let at = artery.config.parse_host_port(text, 53) ?? (artery.config.stub_ip(), 53)
+    std.sys.SocketAddr.from_ip(at.0, at.1)
+}
+
+/// Where the server may listen: at `listen`, and if that is every address, at
+/// the machine's own one. On Ubuntu, systemd-resolved has 127.0.0.53:53 from the
+/// start, and then nobody else gets 0.0.0.0:53.
+fn listen_choices(listen: str) -> Vec<str> needs { std.sys.Net } {
+    let mine = std.sys.Net.local_addrs() catch { std.sys.IoError { .. } => Vec.new() }
+    [listen.clone(), artery.netio.reachable_at(listen, mine)].to_vec()
+}
+
+/// Binds the server's socket to the first of `choices` that is free, and says
+/// which one that was.
+fn bind_udp(udp: std.os.Fd, choices: Vec<str>) -> str needs { std.sys.Net, std.sys.Stdio, std.os.Libc } {
+    let mut_why = ""
+    for text in choices.view_of() {
+        let refused = try {
+            std.sys.Net.bind(udp, socket_addr(text))?
+            ""
+        } catch {
+            std.sys.IoError { kind: kind, .. } => "${kind}"
+        }
+        if refused.len() == 0 {
+            if mut_why.len() > 0 {
+                artery.log.info("another program has this port on some address (systemd-resolved?); listening on ${text} only")
+            }
+            return text.clone()
+        }
+        mut_why = refused
+    }
+    die_unit("cannot listen on UDP ${choices.view_of()[0]} (${mut_why}): the port is in use (see: ss -lunp) or needs root or CAP_NET_BIND_SERVICE")
+    ""
+}
+
 /// Runs the server; never returns under normal operation.
 pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { std.Malformed, std.crypto.Blake2bError } {
     if !artery.config.domain_ok(cfg.domain) {
-        artery.log.error("artery-server: invalid domain in config")
+        artery.log.error("invalid domain in config")
         return 1
     }
     // Multi-PSK table: entries from cfg.psks plus the legacy psk string.
@@ -458,24 +495,20 @@ pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.
         psk_dir.insert("default", legacy)
     }
     if psk_rows.len() == 0 {
-        artery.log.error("artery-server: no usable psk configured")
+        artery.log.error("no usable psk configured")
         return 1
     }
-    let listen_pair = artery.config.parse_host_port(cfg.listen, 53)
-    let bind_addr = match listen_pair {
-        .Some(pair) => std.sys.SocketAddr.from_ip(pair.0, pair.1),
-        .None => std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([0u8, 0, 0, 0]), port: 53 },
-    }
     let poll = std.sys.Poll.open() catch {
-        std.sys.IoError { .. } => die_poller("artery-server: cannot open poll queue")
+        std.sys.IoError { .. } => die_poller("cannot open poll queue")
     }
-    let udp = std.sys.Net.socket(std.sys.SocketAddr.family(bind_addr), std.sys.SockKind.Datagram) catch {
+    let choices = listen_choices(cfg.listen)
+    let udp = std.sys.Net.socket(std.sys.SocketAddr.family(socket_addr(cfg.listen)), std.sys.SockKind.Datagram) catch {
         std.sys.IoError { .. } => {
             std.sys.Poll.close(mut poll) catch { std.sys.IoError { .. } => () }
-            die_fd("artery-server: cannot open UDP socket")
+            die_fd("cannot open UDP socket")
         }
     }
-    std.sys.Net.bind(udp, bind_addr) catch { std.sys.IoError { .. } => die_unit("artery-server: cannot bind UDP ${cfg.listen}: the port is in use (systemd-resolved? see docs/DEPLOY.md) or needs root/CAP_NET_BIND_SERVICE") }
+    let listen = bind_udp(udp, choices)
     std.sys.Net.set_nonblocking(udp, true) catch { std.sys.IoError { .. } => () }
     let udp_raw = udp.borrow().raw_fd().to_u64()
     artery.netio.watch(mut poll, udp_raw, TOKEN_UDP, true, false)
@@ -484,30 +517,23 @@ pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.
     // expression so the linear Option<Fd> has exactly one definition point and
     // every exit path consumes it.
     let tcp_same = cfg.listen_tcp == artery.config.LISTEN_TCP_SAME
-    let tcp_text = if tcp_same { cfg.listen.clone() } else { cfg.listen_tcp.clone() }
+    let tcp_text = if tcp_same { listen.clone() } else { cfg.listen_tcp.clone() }
     let tcp_pair: Option<std.os.Fd> = if cfg.listen_tcp.len() > 0 {
-        let taddr = match artery.config.parse_host_port(tcp_text, 53) {
-            .Some(pair) => std.sys.SocketAddr.from_ip(pair.0, pair.1),
-            .None => {
-                die_unit("artery-server: invalid listen_tcp address")
-                std.sys.SocketAddr.from_ip(artery.config.stub_ip(), 53)
-            },
-        }
-        let opened = open_tcp_listener(taddr)
+        let opened = open_tcp_listener(socket_addr(tcp_text))
         match opened {
             .Some(tfd) => {
                 let traw = tfd.borrow().raw_fd().to_u64()
                 artery.netio.watch(mut poll, traw, TOKEN_TCP_LISTEN, true, false)
-                artery.log.info("artery-server: TCP DNS listener active on ${tcp_text}")
+                artery.log.info("TCP DNS listener active on ${tcp_text}")
                 Option.Some(tfd)
             },
             .None => {
                 // An address the operator asked for must work; the default one
                 // is a fallback transport and may be missing.
                 if !tcp_same {
-                    die_unit("artery-server: cannot listen on listen_tcp ${tcp_text}")
+                    die_unit("cannot listen on listen_tcp ${tcp_text}")
                 }
-                artery.log.warn("artery-server: no TCP listener on ${tcp_text} (port in use?); continuing with UDP only")
+                artery.log.warn("no TCP listener on ${tcp_text} (port in use?); continuing with UDP only")
                 Option.None
             },
         }
@@ -519,7 +545,7 @@ pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.
     let tcp_on = tcp_pair is .Some
     let tcp_fd = match tcp_pair {
         .Some(f) => f,
-        .None => std.os.Fd.virtual(0) ?? die_fd("artery-server: internal fd error"),
+        .None => std.os.Fd.virtual(0) ?? die_fd("internal fd error"),
     }
     // ---- admin control surface (Track D1) ---------------------------------
     // Loopback JSON control listener (admin_listen + control_token): one
@@ -532,14 +558,14 @@ pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.
         let aaddr = match apair {
             .Some(pair) => std.sys.SocketAddr.from_ip(pair.0, pair.1),
             .None => {
-                die_unit("artery-server: invalid admin_listen address")
+                die_unit("invalid admin_listen address")
                 std.sys.SocketAddr.from_ip(artery.config.stub_ip(), 9053)
             },
         }
-        let afd = open_tcp_listener(aaddr) ?? die_fd("artery-server: cannot listen on admin_listen ${cfg.admin_listen}")
+        let afd = open_tcp_listener(aaddr) ?? die_fd("cannot listen on admin_listen ${cfg.admin_listen}")
         let araw = afd.borrow().raw_fd().to_u64()
         artery.netio.watch(mut poll, araw, araw + 16, true, false)
-        artery.log.info("artery-server: admin control listener active on ${cfg.admin_listen}")
+        artery.log.info("admin control listener active on ${cfg.admin_listen}")
         Option.Some(afd)
     } else {
         Option.None
@@ -547,7 +573,7 @@ pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.
     let admin_on = admin_pair is .Some
     let admin_listener = match admin_pair {
         .Some(f) => f,
-        .None => std.os.Fd.virtual(0) ?? die_fd("artery-server: internal fd error"),
+        .None => std.os.Fd.virtual(0) ?? die_fd("internal fd error"),
     }
     let tag = hex2(domain_hash_byte(cfg.domain))
     let zone = artery.dnsauth.zone_wire(cfg.domain)
@@ -589,7 +615,7 @@ pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.
         admin_listener: admin_listener,
         admin_on: admin_on,
         admin_raw: admin_listener.borrow().raw_fd().to_u64(),
-        admin_client: std.os.Fd.virtual(0) ?? die_fd("artery-server: internal fd error"),
+        admin_client: std.os.Fd.virtual(0) ?? die_fd("internal fd error"),
         admin_client_on: false,
         admin_client_raw: 0,
         admin_inbox: std.bytes.Bytes.new(),
@@ -1275,7 +1301,7 @@ fn admin_close_client(mut sv: Server) needs { std.sys.Net, std.sys.Poll, std.sys
     }
     let raw = sv.admin_client.borrow().raw_fd().to_u64()
     artery.netio.unwatch(mut sv.poll, raw)
-    let fresh = std.os.Fd.virtual(0) ?? die_fd("artery-server: internal fd error")
+    let fresh = std.os.Fd.virtual(0) ?? die_fd("internal fd error")
     let old = std.mem.replace(mut sv.admin_client, fresh)
     std.sys.Net.close_quiet(move old)
     sv.admin_client_on = false

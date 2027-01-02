@@ -134,3 +134,41 @@ priv fn exercise_live(a: std.os.Fd, b: std.os.Fd) -> (bool, bool, bool) needs { 
     }
     (waits, got, mut_closed)
 }
+
+/// Where a server that listens at `listen` can be reached. "0.0.0.0:53" is every
+/// address of this machine; the answer is then the one others know it by.
+pub fn reachable_at(listen: str, addrs: Vec<std.sys.Ipv4Addr>) -> str {
+    if !listen.starts_with("0.0.0.0:") {
+        return listen.clone()
+    }
+    let own = match own_address(addrs) { .Some(ip) => ip.text(), .None => "127.0.0.1" }
+    "${own}:${listen[8..listen.len()]}"
+}
+
+/// The address by which others reach this machine: a public one if it has one,
+/// else the first that is not loopback, for clouds that translate addresses.
+fn own_address(addrs: Vec<std.sys.Ipv4Addr>) -> Option<std.sys.Ipv4Addr> {
+    let mut_second: Option<std.sys.Ipv4Addr> = .None
+    for ip in addrs.view_of() {
+        if !artery.egress.is_private(std.sys.IpAddr.V4(ip)) {
+            return .Some(ip)
+        }
+        if mut_second is .None && ip.octets()[0] != 127 {
+            mut_second = .Some(ip)
+        }
+    }
+    mut_second
+}
+
+priv fn ip(a: u8, b: u8) -> std.sys.Ipv4Addr {
+    std.sys.Ipv4Addr.from_octets([a, b, 0, 9])
+}
+
+test "the machine's own address" {
+    assert own_address([ip(127, 0), ip(10, 15), ip(203, 0), ip(172, 17)].to_vec()) == .Some(ip(203, 0))
+    assert own_address([ip(127, 0), ip(10, 0), ip(172, 17)].to_vec()) == .Some(ip(10, 0))
+    assert own_address([ip(127, 0)].to_vec()) == .None
+    assert reachable_at("0.0.0.0:53", [ip(127, 0), ip(10, 15), ip(203, 0)].to_vec()) == "203.0.0.9:53"
+    assert reachable_at("0.0.0.0:53", Vec.new()) == "127.0.0.1:53"
+    assert reachable_at("10.0.0.5:5353", [ip(203, 0)].to_vec()) == "10.0.0.5:5353"
+}
