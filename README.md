@@ -261,6 +261,7 @@ reproducibly (pinned toolchain, committed `package.lock`, `SOURCE_DATE_EPOCH`).
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | wire format, crypto, interop vectors |
 | [docs/DEPLOY.md](docs/DEPLOY.md) / [DEPLOY.fa.md](docs/DEPLOY.fa.md) | server ops, DNS records, CDN-fronted L3, rotation runbook |
 | [docs/GUIDE-FA.md](docs/GUIDE-FA.md) | راهنمای گام‌به‌گام فارسی |
+| [docs/AGENT-RUNBOOK.fa.md](docs/AGENT-RUNBOOK.fa.md) | راهنمای اجرای کامل برای ایجنت/اپراتور: سرور، DNS، کلاینت، عیب‌یابی |
 | [docs/ADMIN.md](docs/ADMIN.md) | loopback control protocol (`stats`, PSK ops) |
 | [gui/BUILD-GUIDE.md](gui/BUILD-GUIDE.md) | the complete GUI contract for contributors |
 | [gui/ROADMAP-GUI.md](gui/ROADMAP-GUI.md) · [فارسی](gui/ROADMAP-GUI.fa.md) | GUI milestones GUI-0…GUI-8 (what shipped, what's next) |

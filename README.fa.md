@@ -260,6 +260,7 @@ bash tests/e2e/e2e.sh ./artery                       # پایپ‌لاین وا�
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | قالب wire، رمز، وکتورهای interop |
 | [docs/DEPLOY.fa.md](docs/DEPLOY.fa.md) / [DEPLOY.md](docs/DEPLOY.md) | عملیات سرور، رکوردهای DNS، L3 پشت CDN، ران‌بوک چرخش کلید |
 | [docs/GUIDE-FA.md](docs/GUIDE-FA.md) | راهنمای گام‌به‌گام فارسی برای کاربر عادی |
+| [docs/AGENT-RUNBOOK.fa.md](docs/AGENT-RUNBOOK.fa.md) | راهنمای اجرای کامل برای ایجنت/اپراتور: سرور، DNS، کلاینت، عیب‌یابی |
 | [docs/ADMIN.md](docs/ADMIN.md) | پروتکل کنترل loopback (`stats`، عملیات PSK) |
 | [gui/BUILD-GUIDE.md](gui/BUILD-GUIDE.md) | قرارداد کامل ساخت GUI برای مشارکت‌کنندهٔ بعدی |
 | [gui/ROADMAP-GUI.fa.md](gui/ROADMAP-GUI.fa.md) · [English](gui/ROADMAP-GUI.md) | مایل‌استون‌های GUI-0…GUI-8 |
