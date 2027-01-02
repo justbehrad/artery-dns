@@ -6,8 +6,8 @@
 <meta name="artery-token" content="__ARTERY_TOKEN__">
 <title>Artery</title>
 <style>
-  :root{--bg:#14100f;--card:#211a18;--line:#3a2c28;--text:#f3ece8;--muted:#b8a79f;
-        --accent:#c0392b;--accent2:#e74c3c;--ok:#2ecc71;--bad:#e67e22}
+  :root{--bg:#0a0a0c;--card:#121216;--line:#3a2a2c;--text:#ececf0;--muted:#94a3b8;
+        --accent:#e5484d;--accent2:#fca5a5;--ok:#4ade80;--bad:#f87171;--warn:#fbbf24}
   *{box-sizing:border-box}
   body{margin:0;font-family:system-ui,"Segoe UI",Tahoma,sans-serif;background:var(--bg);color:var(--text)}
   header{display:flex;align-items:center;gap:12px;padding:16px 20px;border-bottom:1px solid var(--line)}
@@ -17,7 +17,7 @@
          border-radius:10px;padding:9px 16px;cursor:pointer;font-size:14px}
   button:hover{border-color:var(--accent2)}
   button.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700}
-  button.primary.on{background:#1e7a46;border-color:#1e7a46}
+  button.primary.on{background:#1f6f3d;border-color:#4ade80}
   main{max-width:920px;margin:0 auto;padding:20px;display:grid;gap:16px}
   .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px}
   .row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
@@ -26,10 +26,10 @@
   .dot{width:12px;height:12px;border-radius:50%;background:var(--bad);display:inline-block}
   .dot.ok{background:var(--ok)}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
-  .stat{background:#191312;border:1px solid var(--line);border-radius:10px;padding:12px}
+  .stat{background:#121216;border:1px solid var(--line);border-radius:10px;padding:12px}
   .stat b{display:block;font-size:18px;margin-top:4px;direction:ltr;text-align:end}
   label{display:block;font-size:13px;color:var(--muted);margin:10px 0 4px}
-  input,select,textarea{width:100%;background:#191312;color:var(--text);border:1px solid var(--line);
+  input,select,textarea{width:100%;background:#101014;color:var(--text);border:1px solid var(--line);
     border-radius:10px;padding:10px;font-size:14px}
   textarea{min-height:84px;direction:ltr;text-align:left;font-family:ui-monospace,monospace}
   .ltr{direction:ltr;text-align:left}
@@ -37,10 +37,10 @@
   .profile.sel{border-color:var(--accent2)}
   .profile .name{font-weight:700}
   .badge{font-size:11px;border:1px solid var(--line);border-radius:20px;padding:2px 8px;color:var(--muted)}
-  pre{background:#100c0b;border:1px solid var(--line);border-radius:10px;padding:12px;
+  pre{background:#0e0e12;border:1px solid var(--line);border-radius:10px;padding:12px;
       max-height:220px;overflow:auto;font-size:12px;white-space:pre-wrap;word-break:break-all}
   #msg{min-height:20px}
-  .err{color:#ff9c8a}.good{color:#8fe6b0}
+  .err{color:#f87171}.good{color:#4ade80}
   @media (max-width:640px){main{padding:12px}header{padding:12px}}
 </style>
 </head>

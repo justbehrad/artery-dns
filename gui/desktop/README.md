@@ -58,6 +58,15 @@ WhiteDNS is proprietary source-available software; nothing of it (code, UI,
 assets, config format, branding) is used here. See
 [`docs/EXTERNAL-ENGINES.md`](../../docs/EXTERNAL-ENGINES.md).
 
+## Theme
+
+The palette follows the شاهرگ arterial design language from
+[`gui/BUILD-GUIDE.md`](../BUILD-GUIDE.md): near-black `#0a0a0c` background,
+arterial red `#e5484d` accents, functional green only for healthy state —
+the same tokens the `artery hud` TUI uses, so the two GUIs read as one
+product. First-run guide for operators/agents:
+[`docs/AGENT-RUNBOOK.fa.md`](../../docs/AGENT-RUNBOOK.fa.md).
+
 ## Build
 
 ```sh
