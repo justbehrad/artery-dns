@@ -43,6 +43,10 @@ pub struct ServerConfig {
     // deadline fails with the normal connect-failure semantics. Appended at the
     // END so parallel server/config branches merge textually.
     pub dial_timeout_ms: u64 = artery.dialq.DEFAULT_TIMEOUT_MS
+    /// The name server's own host name, exactly as in the parent zone's NS
+    /// record (e.g. "ns1.yourdomain.com"). Answered for NS queries on the
+    /// tunnel domain; empty = no NS answer (the delegation still works).
+    pub ns_host: str = ""
 }
 
 /// Client configuration (`client.json`).
@@ -523,6 +527,9 @@ pub fn validate_server(cfg: ServerConfig) -> Vec<str> {
     }
     if !mut_have_psk {
         problems.push("server needs --psk or psks entries")
+    }
+    if cfg.ns_host.len() > 0 && !domain_ok(cfg.ns_host) {
+        problems.push("ns_host must be a host name like ns1.yourdomain.com (got ${cfg.ns_host})")
     }
     if cfg.down_payload > 65000 {
         problems.push("down_payload above 65000 overflows the DNS TXT length field")

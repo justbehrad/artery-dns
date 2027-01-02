@@ -1,0 +1,493 @@
+/// The authoritative side of DNS: read a query the way a name server has to,
+/// and build replies that a recursive resolver will accept.
+///
+/// A resolver checks every reply before it uses it. The question section must
+/// repeat the question it asked, byte for byte (it may have randomised the
+/// letter case). The authoritative-answer bit must be set, or the server is
+/// marked lame. The reply must fit the UDP size the resolver advertised. A reply
+/// that misses any of these is thrown away: BIND logs "question section
+/// mismatch", Unbound logs "upstream response failed scrub", and the client
+/// behind the resolver only ever sees SERVFAIL.
+///
+/// Everything here is pure. `server.blood` decides what to answer; this module
+/// decides what the bytes look like.
+namespace artery.dnsauth
+
+pub const RT_NS: u16 = 2
+pub const RT_SOA: u16 = 6
+
+pub const RCODE_NOTIMP: u8 = 4
+
+/// The largest UDP reply a requester without EDNS0 accepts (RFC 1035).
+pub const UDP_MIN: u64 = 512
+
+/// Wire size of the OPT record every reply to an EDNS0 query carries.
+pub const OPT_LEN: u64 = 11
+
+/// How long resolvers may remember a negative answer, seconds. Tunnel names
+/// are unique per packet, so this only matters for names typed by hand.
+pub const NEGATIVE_TTL: u32 = 60
+
+/// One DNS query as the authoritative side needs it.
+pub struct Query {
+    pub id: u16
+    /// Raw header flags; opcode and RD are copied into the reply.
+    pub flags: u16
+    /// QNAME + QTYPE + QCLASS exactly as received (letter case included).
+    pub question: Vec<u8>
+    pub qname_len: u64
+    pub qtype: u16
+    pub qclass: u16
+    /// Whether the query carried an OPT record, and what it said.
+    pub edns: bool
+    pub edns_version: u8
+    pub edns_do: bool
+    pub udp_size: u64
+}
+
+/// Placeholder for a reply path whose query has not been parsed yet.
+pub fn no_query() -> Query {
+    Query { id: 0, flags: 0, question: Vec.new(), qname_len: 0, qtype: 0, qclass: 0, edns: false, edns_version: 0, edns_do: false, udp_size: UDP_MIN }
+}
+
+fn u16_at(buf: [u8], at: u64) -> u64 fails { std.Malformed } {
+    if at + 2 > buf.len() {
+        fail std.Malformed { at: at }
+    }
+    (buf[at].to_u64() << 8) | buf[at + 1].to_u64()
+}
+
+/// Offset just past the name at `at`. Queries never compress their QNAME, so a
+/// pointer is only accepted in the records after the question.
+fn name_end(buf: [u8], at: u64, pointers: bool) -> u64 fails { std.Malformed } {
+    loop (pos: u64 = at) {
+        if pos >= buf.len() {
+            fail std.Malformed { at: pos }
+        }
+        let len = buf[pos].to_u64()
+        if len == 0 {
+            return pos + 1
+        }
+        if len >= 64 {
+            if pointers && len >= 192 && pos + 2 <= buf.len() {
+                return pos + 2
+            }
+            fail std.Malformed { at: pos }
+        }
+        continue(pos + 1 + len)
+    }
+}
+
+/// Parses one query. Fails on replies (QR set), on anything but exactly one
+/// question, and on truncated messages.
+pub fn parse_query(buf: [u8]) -> Query fails { std.Malformed } {
+    if buf.len() < 17 {
+        fail std.Malformed { at: 0 }
+    }
+    let flags = u16_at(buf, 2)?
+    if flags & 0x8000 != 0 {
+        fail std.Malformed { at: 2 }
+    }
+    if u16_at(buf, 4)? != 1 {
+        fail std.Malformed { at: 4 }
+    }
+    let qend = name_end(buf, 12, false)?
+    if qend - 12 > 255 || qend + 4 > buf.len() {
+        fail std.Malformed { at: qend }
+    }
+    let question = Vec.with_capacity<u8>(qend + 4 - 12)
+    for i in 12..qend + 4 {
+        question.push(buf[i])
+    }
+    let mut_q = Query {
+        id: u16_at(buf, 0)?.to_u16(),
+        flags: flags.to_u16(),
+        question: question,
+        qname_len: qend - 12,
+        qtype: u16_at(buf, qend)?.to_u16(),
+        qclass: u16_at(buf, qend + 2)?.to_u16(),
+        edns: false,
+        edns_version: 0,
+        edns_do: false,
+        udp_size: UDP_MIN,
+    }
+    // Walk the remaining records for the OPT pseudo-record.
+    let records = u16_at(buf, 6)? + u16_at(buf, 8)? + u16_at(buf, 10)?
+    let at: u64 = qend + 4
+    for _ in 0..records {
+        let body = name_end(buf, at, true)?
+        if body + 10 > buf.len() {
+            fail std.Malformed { at: body }
+        }
+        let rdlen = u16_at(buf, body + 8)?
+        if u16_at(buf, body)? == artery.dnsmsg.RT_OPT.to_u64() {
+            let size = u16_at(buf, body + 2)?
+            mut_q.edns = true
+            mut_q.udp_size = if size < UDP_MIN { UDP_MIN } else { size }
+            mut_q.edns_version = buf[body + 5]
+            mut_q.edns_do = buf[body + 6] & 128u8 != 0
+        }
+        at = body + 10 + rdlen
+        if at > buf.len() {
+            fail std.Malformed { at: at }
+        }
+    }
+    mut_q
+}
+
+/// The query's operation code (0 = a normal QUERY).
+pub fn opcode(q: Query) -> u64 {
+    (q.flags.to_u64() >> 11) & 15
+}
+
+/// The zone name as wire labels, lowercase, zero-terminated.
+pub fn zone_wire(domain: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for label in std.text.ascii_lower_str(domain).split(".") {
+        if label.len() > 0 {
+            out.push_byte(label.len().to_u8())
+            out.push_str(label)
+        }
+    }
+    out.push_byte(0)
+    out
+}
+
+fn lower(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { c + 32u8 } else { c }
+}
+
+/// Where the zone starts inside the query's QNAME: 0 means the query is for the
+/// zone apex itself, .None means the name is not in our zone. The comparison
+/// is per label and ignores case, so "nott.example.com" is not in
+/// "t.example.com" and "T.Example.COM" is.
+pub fn zone_offset(q: Query, zone: [u8]) -> Option<u64> {
+    let name = q.question.view_of()
+    loop (at: u64 = 0) {
+        if at >= q.qname_len || q.qname_len - at < zone.len() {
+            return .None
+        }
+        if q.qname_len - at == zone.len() {
+            for i in 0..zone.len() {
+                if lower(name[at + i]) != lower(zone[i]) {
+                    return .None
+                }
+            }
+            return .Some(at)
+        }
+        continue(at + 1 + name[at].to_u64())
+    }
+}
+
+/// The largest reply this requester accepts over UDP, capped by `ours`.
+pub fn udp_limit(q: Query, ours: u64) -> u64 {
+    if q.udp_size < ours { q.udp_size } else { ours }
+}
+
+/// How many payload bytes fit in one TXT answer when the whole reply may use
+/// `limit` bytes. Accounts for the echoed question, the answer header, the OPT
+/// record and the length byte in front of every 255-byte TXT string.
+pub fn txt_capacity(q: Query, limit: u64) -> u64 {
+    capacity_for(q.question.len(), q.edns, limit)
+}
+
+/// `txt_capacity` for a question of `question_len` bytes.
+pub fn capacity_for(question_len: u64, edns: bool, limit: u64) -> u64 {
+    // Header, question, then pointer(2) type(2) class(2) ttl(4) rdlen(2).
+    let fixed = 12 + question_len + 12 + (if edns { OPT_LEN } else { 0 })
+    if limit <= fixed {
+        return 0
+    }
+    let room = limit - fixed
+    room - (room + 255) / 256
+}
+
+/// Header plus the echoed question. RD and the opcode are copied, RA stays
+/// clear: this server does not recurse.
+fn start(q: Query, rcode: u8, aa: bool, tc: bool, answers: u64, authority: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(600)
+    b.push_u16_be(q.id)
+    let flags = 0x8000 | (q.flags.to_u64() & 0x7900) | (if aa { 0x0400 } else { 0 }) | (if tc { 0x0200 } else { 0 }) | rcode.to_u64()
+    b.push_u16_be(flags.to_u16())
+    b.push_u16_be(1)
+    b.push_u16_be(answers.to_u16())
+    b.push_u16_be(authority.to_u16())
+    b.push_u16_be(if q.edns { 1 } else { 0 })
+    b.push_bytes(q.question.view_of())
+    b
+}
+
+/// Appends the OPT record when the query had one (RFC 6891: a reply to an
+/// EDNS0 query must carry one too).
+fn finish(q: Query, mut b: std.bytes.Bytes, our_size: u16, extended_rcode: u8) {
+    if !q.edns {
+        return ()
+    }
+    b.push_byte(0)
+    b.push_u16_be(artery.dnsmsg.RT_OPT)
+    b.push_u16_be(our_size)
+    b.push_byte(extended_rcode)
+    b.push_byte(0)
+    b.push_u16_be(if q.edns_do { 0x8000 } else { 0 })
+    b.push_u16_be(0)
+}
+
+/// The TXT answer that carries one downlink datagram. The caller sizes
+/// `payload` with `txt_capacity`; nothing is cut here, because a shortened
+/// datagram cannot be decrypted.
+pub fn build_txt(q: Query, payload: [u8], our_size: u16) -> std.bytes.Bytes {
+    let b = start(q, artery.dnsmsg.RCODE_NOERROR, true, false, 1, 0)
+    push_rr_head(mut b, 0, artery.dnsmsg.RT_TXT, 0, payload.len() + (payload.len() + 254) / 255)
+    loop (at: u64 = 0) {
+        if at >= payload.len() {
+            break ()
+        }
+        let take = if payload.len() - at > 255 { 255 } else { payload.len() - at }
+        b.push_byte(take.to_u8())
+        b.push_bytes(payload[at..at + take])
+        continue(at + take)
+    }
+    finish(q, mut b, our_size, 0)
+    b
+}
+
+/// Owner (a pointer to byte `name_at` of the question), type, class, TTL and
+/// rdata length.
+fn push_rr_head(mut b: std.bytes.Bytes, name_at: u64, rtype: u16, ttl: u32, rdlen: u64) {
+    push_pointer(mut b, name_at)
+    b.push_u16_be(rtype)
+    b.push_u16_be(artery.dnsmsg.CLASS_IN)
+    b.push_u32_be(ttl)
+    b.push_u16_be(rdlen.to_u16())
+}
+
+fn push_pointer(mut b: std.bytes.Bytes, name_at: u64) {
+    b.push_u16_be((0xC000 | (12 + name_at)).to_u16())
+}
+
+/// An empty reply with TC set: "ask again over TCP". Used when a datagram that
+/// has to be retransmitted cannot fit this requester's UDP size.
+pub fn build_truncated(q: Query, our_size: u16) -> std.bytes.Bytes {
+    let b = start(q, artery.dnsmsg.RCODE_NOERROR, true, true, 0, 0)
+    finish(q, mut b, our_size, 0)
+    b
+}
+
+/// A bare status reply (REFUSED for names outside the zone, NOTIMP for
+/// operations other than QUERY). Not authoritative for anything.
+pub fn build_status(q: Query, rcode: u8, our_size: u16) -> std.bytes.Bytes {
+    let b = start(q, rcode, false, false, 0, 0)
+    finish(q, mut b, our_size, 0)
+    b
+}
+
+/// BADVERS: the query used an EDNS version newer than 0 (RFC 6891 §6.1.3).
+pub fn build_badvers(q: Query, our_size: u16) -> std.bytes.Bytes {
+    let b = start(q, 0, false, false, 0, 0)
+    finish(q, mut b, our_size, 1)
+    b
+}
+
+/// NXDOMAIN, or NOERROR without data when the name exists but the type does
+/// not. The SOA in the authority section is what makes it a valid negative
+/// answer (RFC 2308). `ns` is the wire name of our name server, empty = unset.
+pub fn build_negative(q: Query, rcode: u8, zone_at: u64, ns: [u8], our_size: u16) -> std.bytes.Bytes {
+    let b = start(q, rcode, true, false, 0, 1)
+    push_soa(mut b, zone_at, ns)
+    finish(q, mut b, our_size, 0)
+    b
+}
+
+/// The apex SOA as an answer.
+pub fn build_soa(q: Query, zone_at: u64, ns: [u8], our_size: u16) -> std.bytes.Bytes {
+    let b = start(q, artery.dnsmsg.RCODE_NOERROR, true, false, 1, 0)
+    push_soa(mut b, zone_at, ns)
+    finish(q, mut b, our_size, 0)
+    b
+}
+
+/// The apex NS as an answer. Only call this with a configured name: resolvers
+/// that prefer the child's NS set would follow a made-up one and lose the zone.
+pub fn build_ns(q: Query, zone_at: u64, ns: [u8], our_size: u16) -> std.bytes.Bytes {
+    let b = start(q, artery.dnsmsg.RCODE_NOERROR, true, false, 1, 0)
+    push_rr_head(mut b, zone_at, RT_NS, 3600, ns.len())
+    b.push_bytes(ns)
+    finish(q, mut b, our_size, 0)
+    b
+}
+
+fn push_soa(mut b: std.bytes.Bytes, zone_at: u64, ns: [u8]) {
+    let mname_len = if ns.len() > 0 { ns.len() } else { 2 }
+    push_rr_head(mut b, zone_at, RT_SOA, NEGATIVE_TTL, mname_len + 13 + 20)
+    if ns.len() > 0 {
+        b.push_bytes(ns)
+    } else {
+        push_pointer(mut b, zone_at)
+    }
+    b.push_byte(10)
+    b.push_str("hostmaster")
+    push_pointer(mut b, zone_at)
+    b.push_u32_be(1) // serial
+    b.push_u32_be(3600) // refresh
+    b.push_u32_be(600) // retry
+    b.push_u32_be(86400) // expire
+    b.push_u32_be(NEGATIVE_TTL)
+}
+
+// ---- tests ----
+
+/// A query as a case-randomising resolver would send it.
+priv fn sample_query(name: str, qtype: u16, edns_size: u16) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(0xBEEF)
+    b.push_u16_be(0x0100)
+    b.push_u16_be(1)
+    b.push_u16_be(0)
+    b.push_u16_be(0)
+    b.push_u16_be(if edns_size > 0 { 1 } else { 0 })
+    for label in name.split(".") {
+        b.push_byte(label.len().to_u8())
+        b.push_str(label)
+    }
+    b.push_byte(0)
+    b.push_u16_be(qtype)
+    b.push_u16_be(1)
+    if edns_size > 0 {
+        b.push_byte(0)
+        b.push_u16_be(41)
+        b.push_u16_be(edns_size)
+        b.push_u32_be(0x00008000)
+        b.push_u16_be(12)
+        // COOKIE option, as BIND sends it: must be skipped, not choked on.
+        b.push_u16_be(10)
+        b.push_u16_be(8)
+        b.push_u64_be(0x0102030405060708)
+    }
+    b
+}
+
+test "a reply repeats the question byte for byte, letter case included" {
+    // The bug that kept the tunnel from working through any real resolver: the
+    // reply named only the zone ("t.example.com"), so BIND refused it with
+    // "question section mismatch" and Unbound with "failed scrub".
+    let raw = sample_query("AbCdEfGh.MzXw6.T.eXaMpLe.CoM", 16, 1232)
+    let q = parse_query(raw.view_of())?
+    let reply = build_txt(q, [1u8, 2, 3], 1232)
+    let v = reply.view_of()
+    let asked = raw.view_of()
+    for i in 12..12 + q.question.len() {
+        assert v[i] == asked[i]
+    }
+    assert v[0] == 0xBEu8
+    assert v[1] == 0xEFu8
+}
+
+test "replies are authoritative and do not claim recursion" {
+    let q = parse_query(sample_query("x.t.example.com", 16, 1232).view_of())?
+    let v = build_txt(q, [9u8], 1232)
+    let flags = (v.byte(2).to_u64() << 8) | v.byte(3).to_u64()
+    assert flags & 0x8000 != 0 // QR
+    assert flags & 0x0400 != 0 // AA: without it resolvers mark the server lame
+    assert flags & 0x0100 != 0 // RD copied
+    assert flags & 0x0080 == 0 // RA clear
+    // The query had EDNS0, so the reply must too: one additional record.
+    assert v.byte(11) == 1u8
+    let plain = build_txt(parse_query(sample_query("x.t.example.com", 16, 0).view_of())?, [9u8], 1232)
+    assert plain.byte(11) == 0u8
+}
+
+test "query parsing reads the EDNS size and refuses what is not a query" {
+    let q = parse_query(sample_query("a.b", 16, 4096).view_of())?
+    assert q.edns
+    assert q.edns_do
+    assert q.udp_size == 4096
+    assert q.qtype == 16
+    assert q.qname_len == 5
+    assert udp_limit(q, 1232) == 1232
+    let old = parse_query(sample_query("a.b", 16, 0).view_of())?
+    assert !old.edns
+    assert udp_limit(old, 1232) == 512
+    // A reply must never be answered (two servers would ping-pong forever).
+    let reply = build_txt(q, [1u8], 1232)
+    let bounced = try {
+        let _ = parse_query(reply.view_of())?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    assert !bounced
+}
+
+test "capacity is exact: a full payload lands on the limit, never past it" {
+    for limit in [512u64, 600, 1232, 1400, 4096] {
+        for edns in [true, false] {
+            let raw = sample_query("abcdefgh.mzxw6ytbmzxw6ytb.t.example.com", 16, if edns { 1232 } else { 0 })
+            let q = parse_query(raw.view_of())?
+            let cap = txt_capacity(q, limit)
+            let full = build_txt(q, Vec.filled<u8>(cap, 7u8).view_of(), 1232)
+            assert full.len() <= limit
+            assert full.len() + 2 > limit
+            let ans = artery.dnsmsg.parse_response(full.view_of())?
+            assert ans.txt.len() == cap
+        }
+    }
+    assert capacity_for(259, true, 200) == 0
+    assert capacity_for(0, false, 24) == 0
+    assert capacity_for(0, false, 25) == 0
+    assert capacity_for(0, false, 26) == 1
+}
+
+test "zone matching is per label and ignores case" {
+    let zone = zone_wire("T.example.com")
+    let at = fn_offset("abcdefgh.payload.T.EXAMPLE.com", zone.view_of())
+    assert at == Option.Some(17)
+    assert fn_offset("t.example.com", zone.view_of()) == Option.Some(0)
+    assert fn_offset("nott.example.com", zone.view_of()) is .None
+    assert fn_offset("example.com", zone.view_of()) is .None
+    assert fn_offset("t.example.com.evil.org", zone.view_of()) is .None
+}
+
+priv fn fn_offset(name: str, zone: [u8]) -> Option<u64> {
+    let q = parse_query(sample_query(name, 1, 0).view_of()) catch { std.Malformed { .. } => no_query() }
+    zone_offset(q, zone)
+}
+
+test "negative answers carry a well-formed SOA" {
+    let raw = sample_query("nope.t.example.com", 1, 1232)
+    let q = parse_query(raw.view_of())?
+    for ns in [zone_wire("ns.example.com"), std.bytes.Bytes.new()] {
+        let r = build_negative(q, artery.dnsmsg.RCODE_NXDOMAIN, 5, ns.view_of(), 1232)
+        let v = r.view_of()
+        assert v[3] & 15u8 == 3u8
+        assert v[9] == 1u8 // one authority record
+        // The SOA's rdlen must cover exactly what was written before the OPT.
+        let rr = 12 + q.question.len()
+        assert v[rr] == 0xC0u8
+        assert v[rr + 1].to_u64() == 12 + 5
+        let rdlen = (v[rr + 10].to_u64() << 8) | v[rr + 11].to_u64()
+        assert rr + 12 + rdlen + OPT_LEN == r.len()
+    }
+}
+
+test "fuzz: mutated queries parse or fail, never trap" {
+    let r = std.rand.seeded(53053)
+    let base = sample_query("abcdefgh.mzxw6ytb.t.example.com", 16, 1232)
+    let zone = zone_wire("t.example.com")
+    for _ in 0..2000 {
+        let m = std.bytes.Bytes.with_capacity(base.len())
+        m.push_bytes(base.view_of())
+        for _ in 0..1 + r.below(6) {
+            let at = r.below(m.len())
+            let cell = m.slice_mut(at, at + 1)
+            cell[0] = r.next().to_u8()
+        }
+        let cut = if r.below(3) == 0 { r.below(m.len()) } else { m.len() }
+        let q = parse_query(m.view_of()[0..cut]) catch { std.Malformed { .. } => no_query() }
+        if q.qname_len > 0 {
+            let at = zone_offset(q, zone.view_of()) ?? 0
+            let neg = build_negative(q, 3, at, [], 1232)
+            assert neg.len() > 12 + q.question.len()
+            let _ = build_txt(q, [1u8], 1232)
+        }
+    }
+}

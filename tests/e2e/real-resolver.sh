@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# artery end-to-end through REAL recursive resolvers (Unbound and BIND):
+#
+#   curl ──► artery client ──► unbound / named ──► artery server ──► origin.py
+#
+# e2e.sh relays raw datagrams and therefore accepts replies that no real
+# resolver would. This test is the one that proves the server is a name server
+# a resolver will talk to: echoed question, AA bit, EDNS, size limits, negative
+# answers, TCP. No root and no network needed; everything runs on loopback.
+#
+# Usage:    tests/e2e/real-resolver.sh [PATH_TO_ARTERY_BINARY]
+# Requires: python3, curl, dig, and unbound and/or named
+#           (Debian/Ubuntu: apt install unbound bind9 bind9-dnsutils)
+set -euo pipefail
+
+cd "$(dirname "$0")/../.."
+ARTERY="$(realpath "${1:-./artery}")"
+W="$(mktemp -d /tmp/artery-rr.XXXXXX)"
+DOMAIN=t.example.test
+PASS=0
+PIDS=()
+
+# Loopback only: a proxy configured in the environment must not see any of it.
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
+
+cleanup() {
+  for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
+  wait 2>/dev/null || true
+}
+trap cleanup EXIT
+
+step() { printf '\n=== %s ===\n' "$*"; }
+ok() { printf 'PASS: %s\n' "$*"; PASS=$((PASS + 1)); }
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  for f in "$W"/*.log; do printf -- '--- %s\n' "$f" >&2; tail -8 "$f" >&2; done
+  exit 1
+}
+bg() { # LOGNAME CMD...
+  local log="$W/$1.log"; shift
+  "$@" >"$log" 2>&1 &
+  PIDS+=("$!")
+}
+
+step "preflight"
+[[ -x "$ARTERY" ]] || fail "no binary at $ARTERY (build with: blood build -o artery)"
+"$ARTERY" version
+for c in python3 curl dig; do command -v "$c" >/dev/null || fail "$c required"; done
+PATH="$PATH:/usr/sbin:/usr/local/sbin"
+RESOLVERS=()
+
+PSK=$("$ARTERY" keygen 2>/dev/null | sed -n 's/^psk: //p')
+python3 - "$W" "$PSK" "$DOMAIN" <<'PY'
+import json, sys
+w, psk, domain = sys.argv[1:]
+json.dump({
+    "listen": "127.0.0.1:53530", "domain": domain, "psk": psk,
+    "ns_host": "ns.example.test", "log_level": "info",
+}, open(f"{w}/server.json", "w"), indent=1)
+json.dump({
+    "socks_listen": "127.0.0.1:11080", "http_listen": "127.0.0.1:11081",
+    "domain": domain, "psk": psk,
+    "resolvers": ["127.0.0.1:15301", "127.0.0.1:15302"],
+    "log_level": "info",
+}, open(f"{w}/client.json", "w"), indent=1)
+PY
+
+step "start origin, artery server and the resolvers"
+bg origin python3 tests/e2e/origin.py 127.0.0.1 18080 18081
+bg server "$ARTERY" server --config "$W/server.json"
+
+if command -v unbound >/dev/null; then
+  cat >"$W/unbound.conf" <<CONF
+server:
+  interface: 127.0.0.1@15301
+  access-control: 127.0.0.0/8 allow
+  do-daemonize: no
+  do-not-query-localhost: no
+  do-ip6: no
+  username: ""
+  chroot: ""
+  directory: "$W"
+  pidfile: ""
+  logfile: ""
+  use-syslog: no
+  verbosity: 1
+  log-servfail: yes
+  module-config: "iterator"
+  local-zone: "test." nodefault
+remote-control:
+  control-enable: no
+stub-zone:
+  name: "$DOMAIN"
+  stub-addr: 127.0.0.1@53530
+CONF
+  # Run a copy: distribution AppArmor profiles are tied to the original path
+  # and would stop the daemon from reading a config in \$W.
+  cp "$(command -v unbound)" "$W/unbound"
+  bg unbound "$W/unbound" -d -c "$W/unbound.conf"
+  RESOLVERS+=("127.0.0.1:15301")
+fi
+if command -v named >/dev/null; then
+  mkdir -p "$W/named.d"
+  cat >"$W/named.conf" <<CONF
+options {
+  directory "$W/named.d";
+  port 53530;                       // where authoritative servers live
+  listen-on port 15302 { 127.0.0.1; };
+  listen-on-v6 { none; };
+  recursion yes;
+  allow-query { any; };
+  allow-recursion { any; };
+  pid-file none;
+  session-keyfile none;
+  dnssec-validation no;
+};
+controls { };
+zone "$DOMAIN" { type static-stub; server-addresses { 127.0.0.1; }; };
+CONF
+  cp "$(command -v named)" "$W/named"
+  bg named "$W/named" -g -c "$W/named.conf"
+  RESOLVERS+=("127.0.0.1:15302")
+fi
+[[ ${#RESOLVERS[@]} -gt 0 ]] || fail "neither unbound nor named is installed"
+sleep 2
+
+step "the server answers like a name server"
+D="dig +time=3 +tries=1 @127.0.0.1 -p 53530"
+$D "$DOMAIN" NS +short | grep -qx "ns.example.test." || fail "no apex NS answer"
+$D "$DOMAIN" SOA +noall +answer | grep -q "SOA" || fail "no apex SOA answer"
+$D "$DOMAIN" A | grep -q "status: NOERROR" || fail "the apex must be NOERROR, never NXDOMAIN"
+$D "nope.$DOMAIN" TXT >"$W/nx.txt"
+grep -q "status: NXDOMAIN" "$W/nx.txt" || fail "unknown name must be NXDOMAIN"
+grep -q "flags: qr aa rd;" "$W/nx.txt" || fail "reply must be authoritative (aa) and not claim recursion (ra)"
+grep -qE "IN[[:space:]]+SOA" "$W/nx.txt" || fail "negative answer without SOA"
+$D example.org A | grep -q "status: REFUSED" || fail "names outside the zone must be REFUSED"
+ok "apex NS/SOA, NXDOMAIN with SOA, AA set, REFUSED outside the zone"
+
+for r in "${RESOLVERS[@]}"; do
+  step "artery scan through $r"
+  "$ARTERY" scan --domain "$DOMAIN" --psk "$PSK" --resolvers "$r" --timeout 4000 | tee "$W/scan.txt"
+  grep -qE "^$r .*yes" "$W/scan.txt" || fail "the tunnel does not work through $r"
+  ok "tunnel verified end to end through $r"
+done
+
+step "start the client on all resolvers"
+python3 - "$W" "${RESOLVERS[@]}" <<'PY'
+import json, sys
+p = f"{sys.argv[1]}/client.json"
+c = json.load(open(p)); c["resolvers"] = sys.argv[2:]
+json.dump(c, open(p, "w"), indent=1)
+PY
+bg client "$ARTERY" client --config "$W/client.json"
+sleep 3
+SOCKS=(--socks5-hostname 127.0.0.1:11080)
+
+step "fetch through the tunnel"
+GOT=$(curl -fsS --max-time 30 "${SOCKS[@]}" http://127.0.0.1:18080/) || fail "no answer through the tunnel"
+[[ "$GOT" == "hello from origin" ]] || fail "wrong body: $GOT"
+ok "HTTP over SOCKS5 through a real resolver"
+
+printf '\nALL %d REAL-RESOLVER CHECKS PASSED\n' "$PASS"

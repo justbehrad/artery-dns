@@ -58,6 +58,14 @@ jobs:
           blood build -o artery
       - name: End-to-end tunnel test (8 live checks)
         run: bash tests/e2e/e2e.sh ./artery
+      # e2e.sh relays raw datagrams, so it passes even when no real resolver
+      # would accept the server's replies. These are real resolvers.
+      - name: Install Unbound and BIND
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends unbound bind9 bind9-dnsutils
+      - name: End-to-end through real resolvers
+        run: bash tests/e2e/real-resolver.sh ./artery
 
   # Windows installer: unit tests + a bootstrapper build on a real Windows
   # runner (the release workflow embeds the engine; CI just proves it builds

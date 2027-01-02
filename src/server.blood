@@ -160,18 +160,29 @@ pub struct PendDial {
 /// framed onto a TCP client connection's outbox (listen_tcp path).
 /// `key_id` is set once the query's PSK byte is parsed; the admin stats
 /// surface uses it for per-key_id byte counters (Track D1).
+/// `q` is the parsed query (its question is echoed into the reply) and `limit`
+/// the largest reply this requester accepts on this path.
 pub struct ReplyPath {
     pub via_tcp: bool
     pub tcp_raw: u64
     pub addr: std.sys.SocketAddr
     pub outbox: std.bytes.Bytes
     pub key_id: u8
+    pub q: artery.dnsauth.Query
+    pub limit: u64
+}
+
+fn new_via(via_tcp: bool, tcp_raw: u64, addr: std.sys.SocketAddr) -> ReplyPath {
+    ReplyPath { via_tcp: via_tcp, tcp_raw: tcp_raw, addr: addr, outbox: std.bytes.Bytes.new(), key_id: 0, q: artery.dnsauth.no_query(), limit: artery.dnsauth.UDP_MIN }
 }
 
 pub struct Server {
     pub cfg: artery.config.ServerConfig
     pub psks: Vec<PskRow>
     pub domain_tag: str
+    /// The tunnel domain and the configured name-server name as wire labels.
+    pub zone: std.bytes.Bytes
+    pub ns_wire: std.bytes.Bytes
     pub udp: std.os.Fd
     pub poll: std.sys.Poller
     pub sessions: Vec<Sess>
@@ -546,10 +557,14 @@ pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.
     }
     let tag = hex2(domain_hash_byte(cfg.domain))
     let wm = WmLru { map: Map.new(), order: Vec.new() }
+    let zone = artery.dnsauth.zone_wire(cfg.domain)
+    let ns_wire = if cfg.ns_host.len() > 0 { artery.dnsauth.zone_wire(cfg.ns_host) } else { std.bytes.Bytes.new() }
     let sv = Server {
         cfg: cfg,
         psks: psk_rows,
         domain_tag: tag,
+        zone: zone,
+        ns_wire: ns_wire,
         udp: udp,
         poll: poll,
         sessions: Vec.new(),
@@ -587,7 +602,7 @@ pub fn run(move cfg: artery.config.ServerConfig) -> u8 needs { std.sys.Net, std.
     let code = serve(mut sv)
     // Unreachable in practice (serve loops forever); cleanup satisfies the
     // ownership checker.
-    let Server { cfg: _cfg, psks: _psks, domain_tag: _tag, udp: udp2, poll: poll2, sessions: sessions, session_idx: _sidx, wm: _wm, pong: _pong, pong_order: _po, qps: _qps, tcp_listener: tcp_listener, tcp_on: _ton, tcp_conns: tcp_conns, tcp_raws: _traws, up_idx: _uidx, last_gc_ns: _l, stats_up: _su, stats_down: _sd, queries_seen: _q, foreign_seen: _f, dials: dials, started_ns: _sns, psk_up: _pu, psk_down: _pd, psk_dir: _pdir, admin_listener: admin_listener, admin_on: _aon, admin_raw: _araw, admin_client: admin_client, admin_client_on: _acon, admin_client_raw: _acraw, admin_inbox: _ainbox, admin_outbox: _aoutbox, admin_err_streak: _aes } = sv
+    let Server { cfg: _cfg, psks: _psks, domain_tag: _tag, zone: _zone, ns_wire: _nsw, udp: udp2, poll: poll2, sessions: sessions, session_idx: _sidx, wm: _wm, pong: _pong, pong_order: _po, qps: _qps, tcp_listener: tcp_listener, tcp_on: _ton, tcp_conns: tcp_conns, tcp_raws: _traws, up_idx: _uidx, last_gc_ns: _l, stats_up: _su, stats_down: _sd, queries_seen: _q, foreign_seen: _f, dials: dials, started_ns: _sns, psk_up: _pu, psk_down: _pd, psk_dir: _pdir, admin_listener: admin_listener, admin_on: _aon, admin_raw: _araw, admin_client: admin_client, admin_client_on: _acon, admin_client_raw: _acraw, admin_inbox: _ainbox, admin_outbox: _aoutbox, admin_err_streak: _aes } = sv
     std.sys.Net.close_quiet(move udp2)
     std.sys.Net.close_quiet(move tcp_listener)
     std.sys.Net.close_quiet(move admin_listener)
@@ -707,7 +722,7 @@ fn drain_dns(mut sv: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std
             break ()
         }
         if info is .Some(di) {
-            let via = ReplyPath { via_tcp: false, tcp_raw: 0, addr: di.addr, outbox: std.bytes.Bytes.new(), key_id: 0 }
+            let via = new_via(false, 0, di.addr)
             let _ = handle_query(mut sv, buf.view_of(), di.addr, di.len, move via)
         }
     }
@@ -861,7 +876,7 @@ fn tcp_readable(mut sv: Server, raw: u64) needs { std.sys.Net, std.sys.Poll, std
             mut_admit = step.0
         }
         if mut_admit {
-            let via = ReplyPath { via_tcp: true, tcp_raw: raw, addr: zero_addr(), outbox: std.bytes.Bytes.new(), key_id: 0 }
+            let via = new_via(true, raw, zero_addr())
             let via2 = handle_query_admitted(mut sv, msg.view_of(), total - 2, move via)
             mut_c.outbox.push_bytes(via2.outbox.view_of())
         }
@@ -1143,18 +1158,39 @@ fn handle_query_admitted(mut sv: Server, buf: [u8], dlen: u64, move via: ReplyPa
 
 /// Shared query body after rate admission.
 fn handle_admitted(mut sv: Server, buf: [u8], dlen: u64, move via: ReplyPath) -> ReplyPath needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Stdio } {
-    let qid = ((buf[0].to_u64() << 8) | buf[1].to_u64()).to_u16()
+    // Anything that is not one well-formed query (replies, garbage) is dropped.
+    let q = artery.dnsauth.parse_query(buf) catch { std.Malformed { .. } => return via }
+    via.limit = if via.via_tcp { MAX_DGRAM } else { artery.dnsauth.udp_limit(q, sv.cfg.edns_size.to_u64()) }
+    via.q = q
+    if artery.dnsauth.opcode(via.q) != 0 {
+        return answer_status(mut sv, move via, artery.dnsauth.RCODE_NOTIMP)
+    }
+    if via.q.edns_version > 0 {
+        let resp = artery.dnsauth.build_badvers(via.q, sv.cfg.edns_size)
+        ship_reply(mut sv, mut via, resp.view_of())
+        return via
+    }
+    let zone_at = match artery.dnsauth.zone_offset(via.q, sv.zone.view_of()) {
+        .Some(v) => v,
+        .None => return answer_status(mut sv, move via, artery.dnsmsg.RCODE_REFUSED),
+    }
+    if zone_at == 0 {
+        return answer_apex(mut sv, move via)
+    }
+    if via.q.qtype != artery.dnsmsg.RT_TXT {
+        return answer_foreign(mut sv, move via)
+    }
     let label_raw = first_label(buf)
     if label_raw.len() != 8 {
-        return answer_foreign(mut sv, move via, qid, buf)
+        return answer_foreign(mut sv, move via)
     }
     let payload_b32 = qname_payload(buf, sv.cfg.domain)
     if payload_b32.len() < 24 {
-        return answer_foreign(mut sv, move via, qid, buf)
+        return answer_foreign(mut sv, move via)
     }
     let framed = artery.b32.decode(payload_b32) catch { std.Malformed { .. } => Vec.new() }
     if framed.len() < 21 {
-        return answer_foreign(mut sv, move via, qid, buf)
+        return answer_foreign(mut sv, move via)
     }
     // v2 uplink framing: u8 key_id | u32 seq BE | ciphertext || tag.
     let key_id = framed[0]
@@ -1168,7 +1204,7 @@ fn handle_admitted(mut sv: Server, buf: [u8], dlen: u64, move via: ReplyPath) ->
     }
     let cid_bytes = artery.b32.decode(label_raw) catch { std.Malformed { .. } => Vec.new() }
     if cid_bytes.len() != 5 {
-        return answer_foreign(mut sv, move via, qid, buf)
+        return answer_foreign(mut sv, move via)
     }
     let cid = cid_to_array(cid_bytes)
     let label = sess_label(key_id, sv.domain_tag, label_raw)
@@ -1190,7 +1226,7 @@ fn handle_admitted(mut sv: Server, buf: [u8], dlen: u64, move via: ReplyPath) ->
     let opened = open_up_fallback_rows(sess_keys, sv.psks.view_of(), key_id, cid, seq, blob.view_of())
     let res = match opened {
         .Some(v) => v,
-        .None => return answer_foreign(mut sv, move via, qid, buf),
+        .None => return answer_foreign(mut sv, move via),
     }
     let keys = res.1
     if res.2 > 1 {
@@ -1212,29 +1248,54 @@ fn handle_admitted(mut sv: Server, buf: [u8], dlen: u64, move via: ReplyPath) ->
     if d.seq != seq {
         return via
     }
-    session_turn(mut sv, label, cid, move keys, d, qid, move via)
+    session_turn(mut sv, label, cid, move keys, d, move via)
 }
 
-/// NXDOMAIN for anything that is not a valid tunnel datagram.
-fn answer_foreign(mut sv: Server, move via: ReplyPath, qid: u16, buf: [u8]) -> ReplyPath needs { std.sys.Net } {
+/// NXDOMAIN for a name in our zone that is not a valid tunnel datagram. It is
+/// also what a resolver gets when it minimises the name ("does the last label
+/// exist?"); every resolver in its default mode then asks for the full name.
+fn answer_foreign(mut sv: Server, move via: ReplyPath) -> ReplyPath needs { std.sys.Net } {
     sv.foreign_seen = sv.foreign_seen + 1
-    let question = artery.dnsmsg.question_bytes(buf) catch { std.Malformed { .. } => Vec.new() }
-    let resp = artery.dnsmsg.build_nxdomain(qid, question.view_of())
+    let zone_at = artery.dnsauth.zone_offset(via.q, sv.zone.view_of()) ?? 0
+    let resp = artery.dnsauth.build_negative(via.q, artery.dnsmsg.RCODE_NXDOMAIN, zone_at, sv.ns_wire.view_of(), sv.cfg.edns_size)
     ship_reply(mut sv, mut via, resp.view_of())
     via
 }
 
-/// Builds the TXT answer for a qid and ships it on the reply path.
-fn answer_txt(mut sv: Server, mut via: ReplyPath, qid: u16, payload: [u8]) needs { std.sys.Net } {
-    let name = std.bytes.Bytes.new()
-    for label in sv.cfg.domain.split(".") {
-        if label.len() > 0 {
-            name.push_byte(label.len().to_u8())
-            name.push_str(label)
-        }
+/// REFUSED (not our zone) or NOTIMP (not a QUERY).
+fn answer_status(mut sv: Server, move via: ReplyPath, rcode: u8) -> ReplyPath needs { std.sys.Net } {
+    sv.foreign_seen = sv.foreign_seen + 1
+    let resp = artery.dnsauth.build_status(via.q, rcode, sv.cfg.edns_size)
+    ship_reply(mut sv, mut via, resp.view_of())
+    via
+}
+
+/// Queries for the zone name itself. They must never get NXDOMAIN: that says
+/// "nothing exists at or below this name", and a resolver that believes it
+/// (RFC 8020) stops asking about the tunnel names underneath.
+fn answer_apex(mut sv: Server, move via: ReplyPath) -> ReplyPath needs { std.sys.Net } {
+    sv.foreign_seen = sv.foreign_seen + 1
+    let ours = sv.cfg.edns_size
+    let resp = if via.q.qtype == artery.dnsauth.RT_NS && sv.ns_wire.len() > 0 {
+        artery.dnsauth.build_ns(via.q, 0, sv.ns_wire.view_of(), ours)
+    } else if via.q.qtype == artery.dnsauth.RT_SOA {
+        artery.dnsauth.build_soa(via.q, 0, sv.ns_wire.view_of(), ours)
+    } else {
+        artery.dnsauth.build_negative(via.q, artery.dnsmsg.RCODE_NOERROR, 0, sv.ns_wire.view_of(), ours)
     }
-    name.push_byte(0)
-    let resp = artery.dnsmsg.build_txt_response(qid, name.view_of(), payload, 255, false, sv.cfg.edns_size.to_u64())
+    ship_reply(mut sv, mut via, resp.view_of())
+    via
+}
+
+/// Ships one TXT answer. `reply_budget` keeps every datagram within the
+/// requester's limit; TC is the safety net for a retransmission that cannot
+/// shrink (the resolver then repeats the query over TCP).
+fn answer_txt(mut sv: Server, mut via: ReplyPath, payload: [u8]) needs { std.sys.Net } {
+    let resp = if payload.len() > artery.dnsauth.txt_capacity(via.q, via.limit) {
+        artery.dnsauth.build_truncated(via.q, sv.cfg.edns_size)
+    } else {
+        artery.dnsauth.build_txt(via.q, payload, sv.cfg.edns_size)
+    }
     ship_reply(mut sv, mut via, resp.view_of())
 }
 
@@ -1322,7 +1383,7 @@ fn hint_for(cfg: artery.config.ServerConfig, hint: u16) -> u64 {
 }
 
 /// One full turn for a known cid: apply the datagram, pump the session, reply.
-fn session_turn(mut sv: Server, label: str, cid: [u8; 5], move keys: artery.cryptoutil.SessionKeys, move d: artery.wire.Datagram, qid: u16, move via: ReplyPath) -> ReplyPath needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Stdio } {
+fn session_turn(mut sv: Server, label: str, cid: [u8; 5], move keys: artery.cryptoutil.SessionKeys, move d: artery.wire.Datagram, move via: ReplyPath) -> ReplyPath needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Stdio } {
     let now = now_ns()
     let now_ms = now / 1_000_000
     if d.kind == artery.wire.KIND_HELLO {
@@ -1340,7 +1401,7 @@ fn session_turn(mut sv: Server, label: str, cid: [u8; 5], move keys: artery.cryp
             let ts = artery.wire.hello_ts_ms(d)
             let mut_ack = artery.wire.make_hello_ack(ts)
             mut_ack.seq = ((ts >> 1) & 1073741823).to_u32()
-            send_downlink(mut sv, mut via, cid, keys, mut_ack, qid)
+            send_downlink(mut sv, mut via, cid, keys, mut_ack)
             return via
         }
         let ts = artery.wire.hello_ts_ms(d)
@@ -1370,13 +1431,13 @@ fn session_turn(mut sv: Server, label: str, cid: [u8; 5], move keys: artery.cryp
         wm_put(mut sv, label, WmRec { max_ts: ts, max_data_seq: wm_old.max_data_seq, next_ack_seq: seq_inc_u32(mut_ack.seq) })
         let sk = mut_sess.keys
         sess_put(mut sv, mut_sess)
-        send_downlink(mut sv, mut via, cid, sk, mut_ack, qid)
+        send_downlink(mut sv, mut via, cid, sk, mut_ack)
         return via
     }
     if d.kind == artery.wire.KIND_PING {
         // Stateless PONG echo (scanner MTU probes and expired-session clients).
         let pong = artery.wire.Datagram { kind: artery.wire.KIND_PONG, seq: pong_next(mut sv, label), stream: 0, offset: d.offset, flags: 0, payload: d.payload }
-        send_downlink(mut sv, mut via, cid, keys, pong, qid)
+        send_downlink(mut sv, mut via, cid, keys, pong)
         return via
     }
     let got: Option<Sess> = sess_take(mut sv, label)
@@ -1433,7 +1494,7 @@ fn session_turn(mut sv: Server, label: str, cid: [u8; 5], move keys: artery.cryp
         artery.sess.on_ack(mut mut_sess.send, base, mask, now)
         let cand = artery.sess.dup_ack_retransmit(mut mut_sess.send, base, now)
         sess_put(mut sv, mut_sess)
-        return reply_with_downlink(mut sv, label, cid, qid, move via, cand)
+        return reply_with_downlink(mut sv, label, cid, move via, cand)
     }
     if d.kind == artery.wire.KIND_DATA {
         let stripped = artery.sess.strip_pad(move d)
@@ -1449,16 +1510,16 @@ fn session_turn(mut sv: Server, label: str, cid: [u8; 5], move keys: artery.cryp
             upstream_feed(mut sv, mut mut_sess, del.stream, del.data.view_of(), del.eof)
         }
         sess_put(mut sv, mut_sess)
-        return reply_with_downlink(mut sv, label, cid, qid, move via, Option.None)
+        return reply_with_downlink(mut sv, label, cid, move via, Option.None)
     }
     if d.kind == artery.wire.KIND_BYE {
         let sid = artery.sess.bye_stream(d)
         close_stream_sess(mut sv, mut mut_sess, sid)
         sess_put(mut sv, mut_sess)
-        return reply_with_downlink(mut sv, label, cid, qid, move via, Option.None)
+        return reply_with_downlink(mut sv, label, cid, move via, Option.None)
     }
     sess_put(mut sv, mut_sess)
-    reply_with_downlink(mut sv, label, cid, qid, move via, Option.None)
+    reply_with_downlink(mut sv, label, cid, move via, Option.None)
 }
 
 fn seq_inc_u32(x: u32) -> u32 {
@@ -2285,7 +2346,7 @@ fn maybe_unblock_upstream(mut sv: Server, mut sess: Sess, sid: u16) needs { std.
 }
 
 /// Encrypts one datagram and answers the query with it (TXT reply).
-fn send_downlink(mut sv: Server, mut via: ReplyPath, cid: [u8; 5], keys: artery.cryptoutil.SessionKeys, d: artery.wire.Datagram, qid: u16) needs { std.sys.Net } {
+fn send_downlink(mut sv: Server, mut via: ReplyPath, cid: [u8; 5], keys: artery.cryptoutil.SessionKeys, d: artery.wire.Datagram) needs { std.sys.Net } {
     let body = artery.wire.encode(d)
     let blob = artery.cryptoutil.seal_down(keys, cid, d.seq, body.view_of())
     let txt = std.bytes.Bytes.with_capacity(4 + blob.len())
@@ -2294,7 +2355,39 @@ fn send_downlink(mut sv: Server, mut via: ReplyPath, cid: [u8; 5], keys: artery.
     sv.stats_up = sv.stats_up + blob.len()
     // admin (Track D1): per-key_id byte counters for the stats op.
     bump_psk_bytes(mut sv, via.key_id, blob.len(), 0)
-    answer_txt(mut sv, mut via, qid, txt.view_of())
+    answer_txt(mut sv, mut via, txt.view_of())
+}
+
+/// What one DATA datagram adds around its payload inside the TXT answer:
+/// seq(4) + datagram header(12) + GCM tag(16).
+pub const DATA_TXT_OVERHEAD: u64 = 32
+
+/// How many stream bytes the next DATA datagram may carry. Besides the
+/// configured and the client's own cap, the reply has to fit `limit` TOGETHER
+/// with the echoed question. The longest possible question is assumed, so a
+/// datagram that is retransmitted later fits whatever query it then answers
+/// (it cannot be cut down: its nonce is bound to its exact bytes).
+fn data_budget(edns: bool, limit: u64, down_payload: u64, down_hint: u64) -> u64 {
+    let room = artery.dnsauth.capacity_for(255 + 4, edns, limit)
+    let fits = if room > DATA_TXT_OVERHEAD { room - DATA_TXT_OVERHEAD } else { 0 }
+    std.num.min(fits, std.num.min(down_payload, down_hint))
+}
+
+test "a full DATA datagram fits the reply next to the longest question" {
+    for limit in [512u64, 1232, 1400, 4096] {
+        let n = data_budget(true, limit, 1100, 1100)
+        assert n > 0
+        // header + question + answer header + OPT + TXT strings
+        let txt = n + DATA_TXT_OVERHEAD
+        let size = 12 + 259 + 12 + artery.dnsauth.OPT_LEN + txt + (txt + 254) / 255
+        assert size <= limit
+    }
+    // The default 1100-byte payload used to be sent as it was: about 1430
+    // bytes with a long name, cut at 1232, and a cut datagram never decrypts.
+    assert data_budget(true, 1232, 1100, 1100) < 1100
+    assert data_budget(true, 65535, 1100, 1100) == 1100
+    assert data_budget(true, 65535, 1100, 400) == 400
+    assert data_budget(false, 300, 1100, 1100) == 0
 }
 
 /// Pops the oldest queued control datagram (FIFO).
@@ -2356,7 +2449,7 @@ test "OPEN results queue one per query turn; a refusal also ends the stream" {
 ///   2. the earliest RTO-due packet (v1 NEVER retransmitted downlink)
 ///   3. fresh downlink data for any stream (budget = min(cfg, down_hint))
 ///   4. a pure ACK
-fn reply_with_downlink(mut sv: Server, label: str, cid: [u8; 5], qid: u16, move via: ReplyPath, prefer: Option<artery.sess.OutPacket>) -> ReplyPath needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn reply_with_downlink(mut sv: Server, label: str, cid: [u8; 5], move via: ReplyPath, prefer: Option<artery.sess.OutPacket>) -> ReplyPath needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let got: Option<Sess> = sess_take(mut sv, label)
     let mut_sess = match got {
         .Some(v) => v,
@@ -2369,7 +2462,7 @@ fn reply_with_downlink(mut sv: Server, label: str, cid: [u8; 5], qid: u16, move 
         mut_cd.seq = artery.sess.alloc_ctrl_seq(mut mut_sess.send)
         let sk = mut_sess.keys
         sess_put(mut sv, mut_sess)
-        send_downlink(mut sv, mut via, cid, sk, mut_cd, qid)
+        send_downlink(mut sv, mut via, cid, sk, mut_cd)
         return via
     }
     match prefer {
@@ -2377,7 +2470,7 @@ fn reply_with_downlink(mut sv: Server, label: str, cid: [u8; 5], qid: u16, move 
             let dg = artery.sess.encode_packet(p)
             let sk = mut_sess.keys
             sess_put(mut sv, mut_sess)
-            send_downlink(mut sv, mut via, cid, sk, dg, qid)
+            send_downlink(mut sv, mut via, cid, sk, dg)
             return via
         },
         .None => (),
@@ -2394,20 +2487,18 @@ fn reply_with_downlink(mut sv: Server, label: str, cid: [u8; 5], qid: u16, move 
                 let dg = artery.sess.encode_packet(p)
                 let sk = mut_sess.keys
                 sess_put(mut sv, mut_sess)
-                send_downlink(mut sv, mut via, cid, sk, dg, qid)
+                send_downlink(mut sv, mut via, cid, sk, dg)
                 return via
             },
             .None => (),
         }
     }
-    let mut_budget = if sv.cfg.down_payload < mut_sess.down_hint { sv.cfg.down_payload } else { mut_sess.down_hint }
-    if mut_budget < 1 {
-        mut_budget = 1
-    }
-    let budget = mut_budget
+    let budget = data_budget(via.q.edns, via.limit, sv.cfg.down_payload, mut_sess.down_hint)
     let ids = Vec.new<u16>()
-    for sid in mut_sess.streams.keys_view() {
-        ids.push(sid)
+    if budget > 0 {
+        for sid in mut_sess.streams.keys_view() {
+            ids.push(sid)
+        }
     }
     let chosen: Option<artery.wire.Datagram> = Option.None
     let mut_chosen_sid: u16 = 0
@@ -2435,7 +2526,7 @@ fn reply_with_downlink(mut sv: Server, label: str, cid: [u8; 5], qid: u16, move 
             maybe_unblock_upstream(mut sv, mut mut_sess, mut_chosen_sid)
             let sk = mut_sess.keys
             sess_put(mut sv, mut_sess)
-            send_downlink(mut sv, mut via, cid, sk, dg, qid)
+            send_downlink(mut sv, mut via, cid, sk, dg)
             return via
         },
         .None => (),
@@ -2445,7 +2536,7 @@ fn reply_with_downlink(mut sv: Server, label: str, cid: [u8; 5], qid: u16, move 
     let ack = artery.wire.make_ack(artery.sess.alloc_ctrl_seq(mut mut_sess.send), ack_state.0, ack_state.1)
     let sk = mut_sess.keys
     sess_put(mut sv, mut_sess)
-    send_downlink(mut sv, mut via, cid, sk, ack, qid)
+    send_downlink(mut sv, mut via, cid, sk, ack)
     via
 }
 

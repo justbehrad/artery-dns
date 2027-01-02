@@ -35,11 +35,35 @@ resolvers, which forward them to the authoritative nameserver (the VPS):
   The query id is random per query (blind off-path injection of forged rcodes
   cannot target a session).
 - **Downlink** (server → client): the TXT answer rdata carries raw bytes
-  (no base32 — the reply path keeps its full 8 bits per byte). The question
-  name is echoed verbatim; the answer name is a compression pointer to offset
-  12. The response honors `min(server down_payload, client down_hint,
-  EDNS limits)`; a payload that does not fit is truncated and the TC bit is
-  set (clients treat TC as "this resolver caps replies" and adapt).
+  (no base32 — the reply path keeps its full 8 bits per byte), split into
+  strings of at most 255 bytes. Every query gets exactly one reply, and every
+  reply carries exactly one datagram: a resolver forwards the first reply and
+  drops the rest.
+
+### The server as a name server
+
+Recursive resolvers check a reply before they pass it on. `src/dnsauth.blood`
+implements what they check; `tests/e2e/real-resolver.sh` proves it against
+Unbound and BIND.
+
+- The question section repeats the query's question byte for byte, letter case
+  included (resolvers randomise the case, "DNS 0x20"). The answer's owner name
+  is a compression pointer to it.
+- `AA` is set, `RA` is clear, `RD` and the opcode are copied. A query with an
+  OPT record gets a reply with one.
+- The whole reply fits `min(edns_size, the query's advertised UDP size)`, or 512
+  bytes for a query without EDNS0, or 65535 over TCP. DATA datagrams are sized
+  for the longest possible question, so a retransmission fits any later query
+  from the same kind of requester. They are never cut: a shortened datagram does
+  not decrypt. If one still cannot fit, the reply is empty with `TC` set and the
+  resolver repeats the query over TCP.
+- Queries for the tunnel domain itself: `NS` (when `ns_host` is configured) and
+  `SOA` are answered, everything else is NOERROR without data. NXDOMAIN at the
+  apex would tell a resolver that no name below it exists either (RFC 8020).
+- Names below the tunnel domain that are not a valid datagram: NXDOMAIN with the
+  SOA. This is also what QNAME-minimising resolvers see for their shortened
+  question, after which they ask for the full name.
+- Names outside the tunnel domain: REFUSED.
 
 ### Transports per resolver
 

@@ -1,6 +1,7 @@
-/// Minimal DNS wire codec for the tunnel: TXT queries with EDNS0, and response parsing
-/// that extracts answer TXT payloads (handling name compression pointers). Everything
-/// bounds-checked: a malformed or truncated message is a parse failure, never a trap.
+/// Minimal DNS wire codec for the tunnel client: TXT queries with EDNS0, and response
+/// parsing that extracts answer TXT payloads (handling name compression pointers).
+/// Everything bounds-checked: a malformed or truncated message is a parse failure, never
+/// a trap. The server side (reading queries, building replies) is `dnsauth.blood`.
 namespace artery.dnsmsg
 
 pub const RT_TXT: u16 = 16
@@ -189,117 +190,18 @@ pub fn parse_response(buf: [u8]) -> DnsAnswer fails { std.Malformed } {
     DnsAnswer { id: id, rcode: rcode, tc: tc, answer_count: an, txt: txt, txts: txts }
 }
 
-/// Builds a NOERROR response carrying `payload` split into TXT strings of at most
-/// `chunk` (≤ 255) bytes (server side). `qname_wire` is the raw QNAME (labels +
-/// zero); the question carries it verbatim and the answer name is a compression
-/// pointer back to offset 12 — v1 repeated the full (up to 253-byte) name twice,
-/// wasting ~300 bytes of every reply and tripping TC truncation on small paths.
-///
-/// `edns_limit` bounds the total response size (min of our config and the query's
-/// advertised EDNS size is the caller's job). A payload that does not fit is
-/// TRUNCATED and the TC bit set — the client treats TC as "this resolver caps
-/// replies" and adapts instead of silently losing datagrams forever.
-pub fn build_txt_response(id: u16, qname_wire: [u8], payload: [u8], chunk: u64, tc: bool, edns_limit: u64) -> std.bytes.Bytes {
-    let chunk_eff = if chunk > 255 { 255u64 } else { chunk }
-    // Answer section: pointer(2) + type(2) + class(2) + ttl(4) + rdlen(2).
-    let overhead = 12 + qname_wire.len() + 4 + 2 + 10
-    let mut_len = payload.len()
-    let mut_tc = tc
-    if overhead >= edns_limit {
-        mut_len = 0
-        mut_tc = true
-    } else {
-        let allowed = edns_limit - overhead
-        if mut_len > allowed {
-            mut_len = allowed
-            mut_tc = true
-        }
-    }
-    if mut_len > 65000 {
-        mut_len = 65000
-        mut_tc = true
-    }
-    let strings = (mut_len + chunk_eff - 1) / chunk_eff
-    let b = std.bytes.Bytes.with_capacity(12 + qname_wire.len() + mut_len + 32)
-    b.push_u16_be(id)
-    let flags: u64 = 0x8180 + (if mut_tc { 0x0200 } else { 0 })
-    b.push_u16_be(flags.to_u16())
-    b.push_u16_be(1) // qdcount
-    b.push_u16_be(1) // ancount
-    b.push_u16_be(0)
-    b.push_u16_be(0)
-    b.push_bytes(qname_wire)
-    b.push_u16_be(RT_TXT)
-    b.push_u16_be(CLASS_IN)
-    // Answer name: compression pointer to the question name at offset 12.
-    b.push_byte(0xC0)
-    b.push_byte(0x0C)
-    b.push_u16_be(RT_TXT)
-    b.push_u16_be(CLASS_IN)
-    b.push_u32_be(1) // ttl
-    b.push_u16_be((mut_len + strings).to_u16())
-    for i in 0..mut_len {
-        if i % chunk_eff == 0 {
-            let seg = if mut_len - i > chunk_eff { chunk_eff } else { mut_len - i }
-            b.push_byte(seg.to_u8())
-        }
-        b.push_byte(payload[i])
-    }
-    b
-}
-
-/// Builds an NXDOMAIN response for the given question (server side, looks normal).
-/// An empty question (qdcount=0 queries) gets a root name so the reply is always
-/// well-formed (v1 built qdcount=1 responses with no question at all).
-pub fn build_nxdomain(id: u16, question: [u8]) -> std.bytes.Bytes {
-    let b = std.bytes.Bytes.with_capacity(12 + question.len() + 1)
-    b.push_u16_be(id)
-    b.push_u16_be(0x8183) // QR+RD+RA, rcode 3
-    b.push_u16_be(1)
-    b.push_u16_be(0)
-    b.push_u16_be(0)
-    b.push_u16_be(0)
-    if question.len() == 0 {
-        b.push_byte(0)
-    } else {
-        b.push_bytes(question)
-    }
-    b
-}
-
-/// Extracts the question section (name + type + class) verbatim from a query.
-pub fn question_bytes(buf: [u8]) -> Vec<u8> fails { std.Malformed } {
-    if buf.len() < 12 {
-        fail std.Malformed { at: 0 }
-    }
-    let qd = read_u16(buf, 4)?
-    let at: u64 = 12
-    for _ in 0..qd {
-        at = skip_name(buf, at)?
-        at = at + 4
-        if at > buf.len() {
-            fail std.Malformed { at: at }
-        }
-    }
-    let out = Vec.new<u8>()
-    for i in 12..at {
-        out.push(buf[i])
-    }
-    out
-}
-
 test "query roundtrip and response parse" {
     let name = std.bytes.Bytes.new()
     push_qname(mut name, "abcdefgh", "mzxw6ytb", "t.example.com", 252)
     let q = build_query(0x1234, name.view_of(), 1232)
     assert q.len() == 12 + name.len() + 4 + 11
-    // Server side: parse the question back out and craft a TXT response.
-    let question = question_bytes(q.view_of())?
-    assert question.len() == name.len() + 4
+    // Server side: parse the query and craft a TXT response to it.
+    let asked = artery.dnsauth.parse_query(q.view_of())?
+    assert asked.question.len() == name.len() + 4
     let payload = [72u8, 101u8, 108u8, 108u8, 111u8]
-    let resp = build_txt_response(0x1234, name.view_of(), payload, 255, false, 65535)
+    let resp = artery.dnsauth.build_txt(asked, payload, 1232)
     // v2: the answer name is a 2-byte compression pointer, not a full repeat.
-    assert resp.len() == 12 + name.len() + 4 + 2 + 10 + 6
+    assert resp.len() == 12 + name.len() + 4 + 2 + 10 + 6 + artery.dnsauth.OPT_LEN
     let ans = parse_response(resp.view_of())?
     assert ans.id == 0x1234
     assert ans.rcode == RCODE_NOERROR
@@ -393,39 +295,24 @@ test "qname budget reports honestly (no silent trim)" {
     rebuilt.push_bytes(name.view_of())
     rebuilt.push_u16_be(16)
     rebuilt.push_u16_be(1)
-    let question = question_bytes(rebuilt.view_of())?
-    assert question.len() == name.len() + 4
+    let q = artery.dnsauth.parse_query(rebuilt.view_of())?
+    assert q.question.len() == name.len() + 4
 }
 
-test "tc truncation respects edns limit" {
+/// The reply our server gives to the query for `qname_wire`.
+priv fn test_reply(qname_wire: [u8], payload: [u8]) -> std.bytes.Bytes fails { std.Malformed } {
+    let q = artery.dnsauth.parse_query(build_query(4242, qname_wire, 1232).view_of())?
+    artery.dnsauth.build_txt(q, payload, 1232)
+}
+
+test "a TC reply is reported as truncated, with no payload" {
     let name = std.bytes.Bytes.new()
-    push_qname(mut name, "abcdefgh", "", "t.example.com", 252)
-    let payload = Vec.filled<u8>(2000, 65u8)
-    let resp = build_txt_response(7, name.view_of(), payload.view_of(), 255, false, 600)
-    let ans = parse_response(resp.view_of())?
+    push_qname(mut name, "abcdefgh", "mzxw6ytb", "t.example.com", 252)
+    let q = artery.dnsauth.parse_query(build_query(7, name.view_of(), 1232).view_of())?
+    let ans = parse_response(artery.dnsauth.build_truncated(q, 1232).view_of())?
     assert ans.tc
-    assert ans.txt.len() < 2000
-}
-
-test "isolate question_bytes" {
-    let name = std.bytes.Bytes.new()
-    push_qname(mut name, "abcdefgh", "mzxw6ytb", "t.example.com", 252)
-    let q = build_query(0x1234, name.view_of(), 1232)
-    let question = question_bytes(q.view_of())?
-    assert question.len() == name.len() + 4
-}
-
-test "isolate parse_response" {
-    let name = std.bytes.Bytes.new()
-    push_qname(mut name, "abcdefgh", "mzxw6ytb", "t.example.com", 252)
-    let question = Vec.new<u8>()
-    for i in 0..name.len() {
-        question.push(name.view_of()[i])
-    }
-    let payload = [65u8, 66u8]
-    let resp = build_txt_response(0x1234, name.view_of(), payload, 255, false, 65535)
-    let ans = parse_response(resp.view_of())?
-    assert ans.txt.len() == 2
+    assert ans.rcode == RCODE_NOERROR
+    assert ans.txts.len() == 0
 }
 
 test "fuzz: every truncation of a query parses or fails cleanly" {
@@ -613,8 +500,8 @@ test "padded query: alignment, passthrough, rdlen, and server compat" {
     assert (full[opt_at + 13].to_u64() << 8) | full[opt_at + 14].to_u64() == padlen
     assert padlen < 64 // header counted toward the alignment
     // The question is untouched: a server can still extract it and answer.
-    let question = question_bytes(q.view_of())?
-    let plain_question = question_bytes(plain.view_of())?
+    let question = artery.dnsauth.parse_query(q.view_of())?.question
+    let plain_question = artery.dnsauth.parse_query(plain.view_of())?.question
     let qv = Vec.new<u8>()
     let pv = Vec.new<u8>()
     for x in question {
@@ -624,7 +511,7 @@ test "padded query: alignment, passthrough, rdlen, and server compat" {
         pv.push(x)
     }
     assert qv == pv
-    let resp = build_txt_response(0x1234, name.view_of(), [72u8, 105u8], 255, false, 65535)
+    let resp = test_reply(name.view_of(), [72u8, 105u8])?
     let ans = parse_response(resp.view_of())?
     assert ans.rcode == RCODE_NOERROR
     assert ans.txt.len() == 2
@@ -633,7 +520,7 @@ test "padded query: alignment, passthrough, rdlen, and server compat" {
 
 test "fuzz: capture-shaped replies under seeded mutation never trap" {
     // Roadmap E2: seed the property tests from real-capture shapes — TXT
-    // replies with a compression-pointer answer name (build_txt_response's
+    // replies with a compression-pointer answer name (dnsauth.build_txt's
     // wire shape), TC=1 truncations, NXDOMAIN decoys and padded queries —
     // then bit-flip/truncate them and require parse_response to answer with
     // a well-formed DnsAnswer or a Malformed failure, never a trap.
@@ -642,6 +529,7 @@ test "fuzz: capture-shaped replies under seeded mutation never trap" {
     for b in std.bytes.of_str("\x03www\x07example\x03com\x00") {
         qname.push_byte(b)
     }
+    let asked = artery.dnsauth.parse_query(build_query(4242, qname.view_of(), 1232).view_of())?
     let payload = Vec.new<u8>()
     for _i in 0..32 {
         payload.push(r.next().to_u8())
@@ -651,15 +539,15 @@ test "fuzz: capture-shaped replies under seeded mutation never trap" {
         let shape = r.below(5)
         let base = std.bytes.Bytes.with_capacity(160)
         if shape == 0 {
-            let b0 = build_txt_response(4242, qname.view_of(), payload.view_of(), 63, false, 1232)
+            let b0 = artery.dnsauth.build_txt(asked, payload.view_of(), 1232)
             base.push_bytes(b0.view_of())
         } else {
             if shape == 1 {
-                let b1 = build_txt_response(4242, qname.view_of(), payload.view_of(), 63, true, 200)
+                let b1 = artery.dnsauth.build_truncated(asked, 1232)
                 base.push_bytes(b1.view_of())
             } else {
                 if shape == 2 {
-                    let b2 = build_nxdomain(4242, qname.view_of())
+                    let b2 = artery.dnsauth.build_negative(asked, RCODE_NXDOMAIN, 4, [], 1232)
                     base.push_bytes(b2.view_of())
                 } else {
                     if shape == 3 {
@@ -699,21 +587,16 @@ test "fuzz: capture-shaped replies under seeded mutation never trap" {
     }
     // The UNMUTATED capture shapes must all parse cleanly and keep their
     // meaning (regression anchor: these are the shapes real resolvers send).
-    let ok = parse_response(build_txt_response(4242, qname.view_of(), payload.view_of(), 63, false, 1232).view_of())?
+    let ok = parse_response(artery.dnsauth.build_txt(asked, payload.view_of(), 1232).view_of())?
     assert ok.id == 4242
     assert ok.rcode == 0
     assert ok.tc == false
     assert ok.answer_count == 1
     assert ok.txt == payload
-    let tc = parse_response(build_txt_response(4242, qname.view_of(), payload.view_of(), 63, true, 200).view_of())?
+    let tc = parse_response(artery.dnsauth.build_truncated(asked, 1232).view_of())?
     assert tc.tc == true
-    // NXDOMAIN anchor: the server passes the FULL question section
-    // (name + type + class, per question_bytes) — not the bare QNAME.
-    let nxd = std.bytes.Bytes.with_capacity(21)
-    nxd.push_bytes(qname.view_of())
-    nxd.push_u16_be(RT_TXT)
-    nxd.push_u16_be(CLASS_IN)
-    let nx = parse_response(build_nxdomain(4242, nxd.view_of()).view_of())?
+    // NXDOMAIN anchor: a negative answer with its SOA parses as "no answers".
+    let nx = parse_response(artery.dnsauth.build_negative(asked, RCODE_NXDOMAIN, 4, [], 1232).view_of())?
     assert nx.rcode == 3
     assert nx.answer_count == 0
 }
