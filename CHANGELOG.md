@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- **Windows installer** (`installer/windows/`): `artery-windows-setup.exe` —
+  per-user, no-admin install with `client.json` generation (existing config
+  never overwritten), Start-Menu/Desktop shortcuts, autostart, optional
+  system proxy, and an uninstaller that reverses all of it. Release builds
+  embed the engine (single-file, offline); the bootstrapper build downloads
+  the release asset and verifies SHA-256 fail-closed. `scripts/set-system-proxy.ps1`
+  toggles the WinINET proxy by hand (PLAN-WINDOWS W4).
+- **Server management wrapper** (`scripts/artery-server.sh`): install /
+  update / start / stop / status / logs / doctor / client-config / keygen /
+  uninstall in one command; `install-server.sh` now installs it to
+  `/usr/local/bin/artery-server`, dry-run is fully offline, the config is
+  created mode-600 from the first byte, and a service that fails to stay up
+  fails the install loudly with journal lines.
+- **`artery scan`/`check --config client.json`**: probe with the installed
+  config instead of re-typing domain/PSK/resolvers (flags still override).
+- **Release pipeline**: one combined `SHA256SUMS.txt` (per-leg uploads used
+  to overwrite each other), Windows smoke test + installer build in the
+  release job, `workflow_dispatch` dry-run of the whole pipeline, CI jobs
+  for the installer and shell scripts.
+- **Client crash family closed** (audit N-11/N-13/N-16/N-19/N-23a):
+  byte-wise header/suffix compares (no `utf8_boundary` traps on hostile
+  input), >255-byte CONNECT hosts refused, saturating RTT clock math, and
+  DoH `Content-Length` bounded to a legal DNS message.
+
 + `examples/cdn/worker.js` — an RFC 8484 Worker on your own domain relaying
   `/dns-query` to the VPS over the existing RFC 7766 TCP-DNS path
   (`listen_tcp`). Server-side infra only; the client gains one ordinary

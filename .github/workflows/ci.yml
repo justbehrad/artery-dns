@@ -58,3 +58,39 @@ jobs:
           blood build -o artery
       - name: End-to-end tunnel test (8 live checks)
         run: bash tests/e2e/e2e.sh ./artery
+
+  # Windows installer: unit tests + a bootstrapper build on a real Windows
+  # runner (the release workflow embeds the engine; CI just proves it builds
+  # and starts). Also syntax-checks the shell/PowerShell installers.
+  installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Installer unit tests
+        run: cargo test --release
+        working-directory: installer/windows
+      - name: Build installer
+        run: cargo build --release
+        working-directory: installer/windows
+      - name: Installer starts
+        run: installer\windows\target\release\artery-setup.exe --version
+        shell: cmd
+      - name: PowerShell installers parse
+        shell: powershell
+        run: |
+          foreach ($f in 'scripts\install-hud.ps1', 'scripts\set-system-proxy.ps1') {
+            $null = [System.Management.Automation.PSParser]::Tokenize((Get-Content $f -Raw), [ref]$null)
+            Write-Host "ok $f"
+          }
+
+  scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell installers syntax + offline dry-run
+        run: |
+          sh -n scripts/install-server.sh
+          sh -n scripts/artery-server.sh
+          sh -n scripts/install-termux.sh
+          sudo sh scripts/install-server.sh --domain t.example.com --dry-run
+          sh scripts/artery-server.sh --help

@@ -88,7 +88,7 @@ this repo).
 
 | Platform | Notes |
 |---|---|
-| **Windows** (10/11) | The `.exe` is unsigned → SmartScreen shows *"Windows protected your PC"* — a known false positive for DNS-tunneling tools, **not malware**. Click **More info → Run anyway**; verify SHA-256 from the release page if unsure. For the dashboard: `scripts/install-hud.ps1` installs the TUI profile + Start-Menu shortcut + optional autostart. |
+| **Windows** (10/11) | Run **`artery-windows-setup.exe`** from the release: per-user install (no admin), writes `client.json`, Start-Menu shortcuts, autostart, optional system proxy, uninstaller included — see [installer/windows](installer/windows/README.md). The binaries are unsigned → SmartScreen shows *"Windows protected your PC"* — a known false positive for DNS-tunneling tools, **not malware**. Click **More info → Run anyway**; verify SHA-256 from the release page if unsure. |
 | **Linux** | static binary; run directly. Dashboard: `./artery hud --config client.json`. |
 | **macOS** | unsigned binary → right-click → **Open** on first launch, or `xattr -d com.apple.quarantine ./artery`. |
 | **Android** (Termux) | `sh scripts/install-termux.sh` (deps + toolchain + build + tests), then `./artery client --config client.json --hud`. Pair any SOCKS-capable VPN app; Persian walkthrough: [docs/GUIDE-FA.md](docs/GUIDE-FA.md). |
@@ -131,7 +131,9 @@ sudo ./artery server --domain t.yourdomain.com --psk <PSK> --listen 0.0.0.0:53
 
 or with a config file: `sudo ./artery server --config server.json`
 ([examples/server.json](examples/server.json)). Idempotent installer with
-fail-closed checksum verification: `scripts/install-server.sh` — full
+fail-closed checksum verification: `scripts/install-server.sh`, plus
+`scripts/artery-server.sh` for day-to-day management (`status`, `doctor`,
+`logs`, `client-config`, `update`, `uninstall`) — full
 walkthrough in [docs/DEPLOY.md](docs/DEPLOY.md) (multi-user PSKs, systemd,
 Docker, CDN-fronted L3 recipe in §8, free-infra recipes in
 [docs/FREE-INFRA.md](docs/FREE-INFRA.md)).

@@ -3,13 +3,17 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # Manual run builds every artifact (including the Windows installer)
+  # without publishing a release — use it to test the installer pipeline.
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  release:
+  build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { os: ubuntu-latest, target: linux-x86_64 }
@@ -39,24 +43,60 @@ jobs:
         env:
           SOURCE_DATE_EPOCH: "1767225600"
         run: blood build -o artery-${{ matrix.target }}
-      - name: Checksum
-        run: |
-          FILE=artery-${{ matrix.target }}
-          FILE_EXE=artery-${{ matrix.target }}.exe
-          if [ -f "$FILE_EXE" ]; then FILE="$FILE_EXE"; fi
-          sha256sum "$FILE" >> SHA256SUMS.txt
-          echo "ARTIFACT=$FILE" >> $GITHUB_ENV
+      - name: Smoke test the binary (Windows plan W1)
+        if: runner.os == 'Windows'
         shell: bash
+        run: |
+          ./artery-windows-x86_64.exe version
+          ./artery-windows-x86_64.exe keygen | grep -q '^psk: '
+      - name: Build the Windows installer (engine embedded, offline)
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          ARTERY_EMBED_EXE: ${{ github.workspace }}\artery-windows-x86_64.exe
+        run: |
+          cd installer/windows
+          cargo test --release
+          cargo build --release
+          cp target/release/artery-setup.exe "$GITHUB_WORKSPACE/artery-windows-setup.exe"
+          "$GITHUB_WORKSPACE/artery-windows-setup.exe" --version
+      - name: Checksum (per-target file; combined in the release job)
+        shell: bash
+        run: |
+          for f in artery-${{ matrix.target }} artery-${{ matrix.target }}.exe artery-windows-setup.exe; do
+            if [ -f "$f" ]; then sha256sum "$f" >> sums-${{ matrix.target }}.txt; fi
+          done
+          cat sums-${{ matrix.target }}.txt
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: artery-${{ matrix.target }}
           path: |
             artery-*
-            SHA256SUMS.txt
+            sums-*.txt
+          if-no-files-found: error
+
+  release:
+    # One combined SHA256SUMS.txt: previously every matrix leg attached its
+    # own SHA256SUMS.txt to the release and the last upload won, so the
+    # installers' fail-closed verification broke for the other platforms.
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Combine checksums
+        run: |
+          cd dist
+          cat sums-*.txt > SHA256SUMS.txt
+          rm sums-*.txt
+          sha256sum -c SHA256SUMS.txt
+          ls -la
       - name: Attach to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            artery-*
-            SHA256SUMS.txt
+          files: dist/*
