@@ -1,24 +1,25 @@
 <div align="center">
 
-# artery — شاهرگ
+<img src="gui/pulse/artery.png" width="88" alt="Artery">
+
+# Artery · شاهرگ
 
 **A resilient multi-resolver DNS tunnel, written in [Blood](https://blood-lang.org).**
 
 [![ci](https://github.com/justbehrad/artery-dns/actions/workflows/ci.yml/badge.svg)](https://github.com/justbehrad/artery-dns/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/justbehrad/artery-dns)](https://github.com/justbehrad/artery-dns/releases)
 [![license](https://img.shields.io/github/license/justbehrad/artery-dns)](LICENSE)
-![language](https://img.shields.io/badge/language-Blood%200.0.30-8b5cf6)
+![language](https://img.shields.io/badge/language-Blood%200.0.30-dc142b)
 
 **English** · [فارسی](README.fa.md)
 
-When almost nothing gets through — national blackouts, resolver whitelisting,
-deep packet inspection — the only packets still leaving your machine are DNS
-queries. artery carries your traffic inside them, rides any resolver that
-still forwards, and fails over in seconds when one dies.
+Artery carries TCP traffic from a local SOCKS5 or HTTP proxy to your server through DNS. It can switch between resolvers when a path fails. Only applications configured to use the proxy send traffic through it.
 
-*Built for the worst networks on earth.* Two independent security audits,
-byte-exact interop vectors that freeze the wire protocol, and a real
-end-to-end harness in CI.
+[Download the engine](https://github.com/justbehrad/artery-dns/releases) · [Run the Blood UI preview](gui/pulse/) · [Deployment guide](docs/DEPLOY.md)
+
+<img src="gui/pulse/dashboard.png" width="860" alt="Artery Blood preview showing simulated tunnel activity, throughput and resolver selection">
+
+**Windows UI preview** · The heartbeat, connection controls and traffic graph use simulated data. For a live session, run the client and open `artery hud`.
 
 [Install](#install) · [Quick start](#quick-start) · [The GUI](#the-gui-artery-hud) · [How it works](#how-it-works) · [Security](#security--threat-model) · [Build from source](#build-from-source) · [Reference](#reference)
 

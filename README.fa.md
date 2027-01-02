@@ -1,23 +1,25 @@
 <div align="center">
 
-# artery — شاهرگ
+<img src="gui/pulse/artery.png" width="88" alt="Artery">
+
+# Artery · شاهرگ
 
 **تونل DNS پایدار و چند-ریزالور، نوشته‌شده با [زبان Blood](https://blood-lang.org).**
 
 [![ci](https://github.com/justbehrad/artery-dns/actions/workflows/ci.yml/badge.svg)](https://github.com/justbehrad/artery-dns/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/justbehrad/artery-dns)](https://github.com/justbehrad/artery-dns/releases)
 [![license](https://img.shields.io/github/license/justbehrad/artery-dns)](LICENSE)
-![language](https://img.shields.io/badge/language-Blood%200.0.30-8b5cf6)
+![language](https://img.shields.io/badge/language-Blood%200.0.30-dc142b)
 
 [English](README.md) · **فارسی**
 
-وقتی تقریباً هیچ راهی باز نیست — قطعی ملی، لیست‌سفید رزولورها، بازرسی عمیق
-بسته‌ها — تنها بسته‌هایی که از دستگاه شما بیرون می‌روند کوئری‌های DNS هستند.
-آرتری ترافیک شما را داخل همان کوئری‌ها حمل می‌کند، از هر رزولوری که هنوز
-forward کند عبور می‌دهد و وقتی یکی مرد، در چند ثانیه failover می‌کند.
+آرتری ترافیک TCP برنامه‌هایی را که به پراکسی محلی SOCKS5 یا HTTP وصل کرده‌اید، از طریق DNS به سرور شما می‌رساند. اگر یکی از مسیرها قطع شود، کلاینت می‌تواند از رزولور دیگری استفاده کند.
 
-*ساخته‌شده برای بدترین شبکه‌های روی زمین.* دو گذر مستقل audit، وکتورهای interop
-بایت‌به‌بایت که قالب wire را فریز می‌کنند، و یک هارنس end-to-end واقعی در CI.
+[دریافت موتور](https://github.com/justbehrad/artery-dns/releases) · [اجرای پیش‌نمایش Blood](gui/pulse/) · [راهنمای راه‌اندازی](docs/DEPLOY.fa.md)
+
+<img src="gui/pulse/dashboard.png" width="860" alt="پیش‌نمایش شاهرگ با قلب تپنده، نمودار ترافیک و انتخاب رزولور">
+
+**پیش‌نمایش ویندوز** · وضعیت اتصال، ضربان قلب و نمودار ترافیک در این رابط نمایشی هستند. برای مشاهدهٔ اتصال واقعی، کلاینت را اجرا کنید و داشبورد `artery hud` را باز کنید.
 
 [نصب](#install) · [شروع سریع](#quick-start) · [رابط کاربری](#the-gui-artery-hud--شاهرگ-روی-صفحه) · [چطور کار می‌کند](#how-it-works) · [امنیت](#security--threat-model) · [build از سورس](#build-from-source) · [مرجع](#reference)
 
