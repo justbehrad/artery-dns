@@ -1,13 +1,13 @@
 [package]
 name = "artery-gui"
-version = "2.1.0"
+version = "3.0.0"
 edition = "2021"
-description = "Easy desktop GUI for artery (and optional MasterDnsVPN sidecar): profiles, one-click connect, live status. Std-only, loopback-only."
+description = "Desktop app for the Artery DNS tunnel"
 license = "MIT"
+build = "build.rs"
 
-# Deliberately dependency-free, like installer/windows: builds offline,
-# auditable in one sitting, no supply-chain surface for a tool that holds
-# tunnel keys. JSON and HTTP are implemented in src/ and unit-tested.
+# Dependency-free on purpose: it builds offline, it can be read in one sitting,
+# and there is no supply chain behind a program that holds tunnel keys.
 [dependencies]
 
 [profile.release]
