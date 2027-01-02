@@ -84,18 +84,23 @@ fn restore_in(store: &dyn Store, data: &Path) {
 #[cfg_attr(not(windows), allow(dead_code))]
 const LOCAL: [&str; 5] = ["localhost", "127.*", "10.*", "192.168.*", "169.254.*"];
 
-#[cfg(windows)]
+/// Tests must not touch the proxy of the computer they run on.
 fn store() -> Option<Box<dyn Store>> {
+    if cfg!(test) { None } else { system() }
+}
+
+#[cfg(windows)]
+fn system() -> Option<Box<dyn Store>> {
     Some(Box::new(Registry))
 }
 
 #[cfg(target_os = "macos")]
-fn store() -> Option<Box<dyn Store>> {
+fn system() -> Option<Box<dyn Store>> {
     Some(Box::new(Mac))
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn store() -> Option<Box<dyn Store>> {
+fn system() -> Option<Box<dyn Store>> {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_ascii_uppercase();
     if desktop.contains("KDE") {
         let tool = |name: &str| ["6", "5"].iter().map(|v| format!("{name}{v}")).find(|t| run(t, &["--help"]).is_some());

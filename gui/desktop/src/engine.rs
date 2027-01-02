@@ -215,7 +215,7 @@ impl Engine {
                     self.stop();
                     self.state.lock().unwrap().failure = None;
                 }
-                Ok(Order::Proxy(on)) => self.set_proxy(on),
+                Ok(Order::Proxy(on)) => self.want_proxy(on),
                 Ok(Order::Quit) | Err(RecvTimeoutError::Disconnected) => {
                     self.stop();
                     self.finished.store(true, std::sync::atomic::Ordering::Release);
@@ -316,6 +316,16 @@ impl Engine {
         }
     }
 
+    /// The switch on the page. On takes effect as soon as the tunnel works.
+    fn want_proxy(&self, on: bool) {
+        if let Some(r) = &mut self.state.lock().unwrap().running {
+            r.profile.system_proxy = on;
+        }
+        if !on {
+            self.set_proxy(false);
+        }
+    }
+
     fn set_proxy(&self, on: bool) {
         let mut state = self.state.lock().unwrap();
         let port = state.running.as_ref().map_or(0, |r| r.profile.http_port);
@@ -323,6 +333,10 @@ impl Engine {
             state.proxied = sysproxy::set(&self.data, port);
             if !state.proxied {
                 self.note(&mut state, "warn", "the system proxy could not be set".into(), now_ms());
+                // Once is enough: the regular round would try again and again.
+                if let Some(r) = &mut state.running {
+                    r.profile.system_proxy = false;
+                }
             }
         } else if state.proxied {
             sysproxy::restore(&self.data);
@@ -493,8 +507,9 @@ mod tests {
         let (engine, inbox) = Engine::new(&dir, &dir);
         std::thread::scope(|s| {
             s.spawn(|| engine.run(inbox));
-            test(&engine, &dir);
-            engine.order(Order::Quit);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(&engine, &dir)));
+            engine.order(Order::Quit); // also when the test failed, else the scope never ends
+            result.unwrap();
         });
         fs::remove_dir_all(dir).unwrap();
     }
@@ -528,6 +543,26 @@ mod tests {
             e.order(Order::Disconnect);
             wait(|| phase(e) == "off");
             assert!(!dir.join("run/status.json").exists());
+        });
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_proxy_that_cannot_be_set_is_tried_once() {
+        // In tests no system has a proxy setting (sysproxy::store).
+        let script = r#"echo "{\"version\":2,\"pid\":$$,\"state\":\"online\",\"est\":true,\"written_ms\":$(date +%s)000}" > status.json
+            exec sleep 60"#;
+        with_engine("proxy-once", script, |e, _| {
+            let tries = || e.log_after(0).to_string().matches("could not be set").count();
+            e.order(Order::Connect(Box::new(Profile { system_proxy: true, http_port: at_free_ports().socks_port, ..at_free_ports() })));
+            wait(|| tries() == 1);
+            std::thread::sleep(Duration::from_millis(900)); // three more rounds
+            assert_eq!(tries(), 1);
+            e.order(Order::Proxy(true));
+            wait(|| tries() == 2);
+            e.order(Order::Proxy(false));
+            std::thread::sleep(Duration::from_millis(700));
+            assert_eq!(tries(), 2);
         });
     }
 

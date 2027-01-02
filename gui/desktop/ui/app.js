@@ -419,7 +419,7 @@ function useCard() {
     const p = active();
     const row = (name, port) => port > 0 && h("div", { class: "address" }, h("span", { class: "muted" }, ltr(name)), ltr(`127.0.0.1:${port}`, "mono"), signButton("copy", `${t("copy")} ${name}`, () => copy(`127.0.0.1:${port}`)));
     const flip = async (on) => {
-      if (await act("/api/profile/save", { id: p.id, system_proxy: on }) && running()) await act("/api/proxy", { on: on && state.run.phase !== "starting" });
+      if (await act("/api/profile/save", { id: p.id, system_proxy: on }) && running()) await act("/api/proxy", { on });
     };
     const why = !p.http_port ? "use.system.http" : state.run.proxied ? "use.system.on" : p.system_proxy && running() ? "use.system.wait" : "use.system.off";
     return h("article", { class: "card use" }, h("div", { class: "card-head" }, h("h2", {}, t("use"))),

@@ -104,7 +104,9 @@ pub fn same_secret(a: &str, b: &str) -> bool {
 /// An empty directory for one test.
 #[cfg(test)]
 pub fn test_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("artery-gui-test-{}-{name}", std::process::id()));
+    static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("artery-gui-test-{}-{n}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     private_dir(&dir).unwrap();
     dir
