@@ -144,17 +144,23 @@ trap cleanup EXIT INT TERM
 BASE="https://github.com/$REPO/releases/download/$TAG"
 
 # --- fetch the checksum list FIRST (fail-closed) ----------------------------
-say "-- downloading SHA256SUMS.txt ($TAG)"
-curl -fsSL --max-time 60 "$BASE/SHA256SUMS.txt" -o "$TMP/SHA256SUMS.txt" \
-  || die "SHA256SUMS.txt missing for $TAG — refusing to install unverified binaries (fail-closed)"
-grep "  $TARGET\$" "$TMP/SHA256SUMS.txt" > "$TMP/expected.sha256" \
-  || grep "artery-$TARGET\$" "$TMP/SHA256SUMS.txt" > "$TMP/expected.sha256" \
-  || die "SHA256SUMS.txt has no entry for artery-$TARGET — refusing to install (fail-closed)"
-[ -s "$TMP/expected.sha256" ] || die "empty checksum entry for artery-$TARGET — refusing to install (fail-closed)"
+# Dry-run is fully offline: it prints the plan and downloads nothing.
+if [ "$DRY_RUN" = 1 ]; then
+    say "DRY-RUN: curl -fsSL $BASE/SHA256SUMS.txt (verify artery-$TARGET, fail-closed)"
+    printf '%s  artery-%s\n' "0000000000000000000000000000000000000000000000000000000000000000" "$TARGET" > "$TMP/expected.sha256"
+else
+    say "-- downloading SHA256SUMS.txt ($TAG)"
+    curl -fsSL --max-time 60 "$BASE/SHA256SUMS.txt" -o "$TMP/SHA256SUMS.txt" \
+      || die "SHA256SUMS.txt missing for $TAG — refusing to install unverified binaries (fail-closed)"
+    grep "  $TARGET\$" "$TMP/SHA256SUMS.txt" > "$TMP/expected.sha256" \
+      || grep "artery-$TARGET\$" "$TMP/SHA256SUMS.txt" > "$TMP/expected.sha256" \
+      || die "SHA256SUMS.txt has no entry for artery-$TARGET — refusing to install (fail-closed)"
+    [ -s "$TMP/expected.sha256" ] || die "empty checksum entry for artery-$TARGET — refusing to install (fail-closed)"
+fi
 
 # --- idempotence: an already-installed matching binary is kept ---------------
 SKIP_DOWNLOAD=0
-if [ -x "$BIN" ]; then
+if [ "$DRY_RUN" != 1 ] && [ -x "$BIN" ]; then
   EXPECTED=$(cut -d' ' -f1 "$TMP/expected.sha256" | head -1)
   CURRENT=$(sha256_of "$BIN")
   if [ "$EXPECTED" = "$CURRENT" ] && "$BIN" version >/dev/null 2>&1; then
@@ -212,8 +218,13 @@ else
     CONFIG_BODY="$CONFIG_BODY$(printf '  "listen_tcp": "%s",\n' "$LISTEN_TCP")"
   fi
   CONFIG_BODY="$CONFIG_BODY$(printf '  "domain": "%s",\n  "psk": "%s",\n  "upstream": "direct",\n  "max_sessions": 256,\n  "down_payload": 1100,\n  "max_qps_per_src": 20,\n  "log_level": "info"\n}\n' "$DOMAIN" "$PSK")"
-  write_file "$CFG" "$(printf '%s' "$CONFIG_BODY" | wc -c)" "$CONFIG_BODY"
-  if [ "$DRY_RUN" != 1 ]; then chmod 600 "$CFG"; fi
+  if [ "$DRY_RUN" = 1 ]; then
+    write_file "$CFG" "$(printf '%s' "$CONFIG_BODY" | wc -c)" "$CONFIG_BODY"
+  else
+    mkdir -p "$(dirname "$CFG")"
+    (umask 077; printf '%s' "$CONFIG_BODY" > "$CFG")
+    chmod 600 "$CFG"
+  fi
 fi
 
 # --- systemd unit -------------------------------------------------------------
@@ -239,9 +250,26 @@ if [ "$DRY_RUN" != 1 ] && command -v systemctl >/dev/null 2>&1; then
   run systemctl daemon-reload
   if [ "$ENABLE" = 1 ]; then
     run systemctl enable --now artery
+    # Fail loud, not silent: a unit that crash-loops on a bad config must
+    # not look like a successful install.
+    sleep 2
+    if systemctl is-active --quiet artery; then
+      say "-- service is active"
+    else
+      say "install-server: WARNING: service did not stay up — last journal lines:" >&2
+      journalctl -u artery -n 20 --no-pager >&2 || true
+      die "artery service failed to start (check $CFG and port 53 availability)"
+    fi
   else
     say "-- --systemd-disable: unit installed but not enabled"
   fi
+fi
+
+# Management wrapper next to the binary, when shipped beside this script.
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ -f "$SCRIPT_DIR/artery-server.sh" ]; then
+  say "-- installing /usr/local/bin/artery-server (status/doctor/logs/client-config)"
+  run install -m 0755 "$SCRIPT_DIR/artery-server.sh" /usr/local/bin/artery-server
 fi
 
 # --- next steps ---------------------------------------------------------------
