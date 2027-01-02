@@ -49,6 +49,7 @@ pub struct Stats {
     pub queries_sent: u64
     pub replies_seen: u64
     pub retransmits: u64
+    /// What apps sent and received, without protocol overhead.
     pub bytes_up: u64
     pub bytes_down: u64
     pub streams_opened: u64
@@ -640,9 +641,21 @@ test "one spelling per resolver" {
     }
 }
 
-/// The v1 status snapshot. The PSK never enters it, only its 8-hex fingerprint.
+/// What goes into status.json. The PSK never enters it, only its fingerprint.
 pub fn status_snapshot_of(cl: Client, now: u64) -> artery.status.StatusSnapshot needs { std.sys.Clock } {
     let fp = artery.status.psk_fingerprint(cl.psk.view_of()) catch { _ => "" }
+    let wall_ns = std.time.wall_ns().to_u64()
+    let rows = artery.status.resolver_rows(cl.bal, now)
+    for i in 0..rows.len() {
+        let cells = rows.slice_mut(i, i + 1)
+        cells[0].transport = transport_name(cl, i)
+    }
+    let mut_open: u64 = cl.dns_pending.len()
+    for c in cl.conns.view_linear() {
+        if c.stream != 0 {
+            mut_open = mut_open + 1
+        }
+    }
     artery.status.StatusSnapshot {
         version: artery.status.STATUS_VERSION
         est: online(cl, now)
@@ -652,11 +665,47 @@ pub fn status_snapshot_of(cl: Client, now: u64) -> artery.status.StatusSnapshot 
         window: cl.send.cwnd
         rates: artery.status.last_rates(cl.hud_state)
         samples: artery.status.capped_samples(cl.hud_state)
-        events: artery.status.capped_events(cl.hud_state, now, std.time.wall_ns().to_u64())
-        resolvers: artery.status.resolver_rows(cl.bal, now)
+        events: artery.status.capped_events(cl.hud_state, now, wall_ns)
+        resolvers: rows
         rules: artery.status.RuleJson { default: cl.rules_default.clone(), count: cl.rules.len() }
         listeners: artery.status.listener_rows(cl.cfg.socks_listen, cl.cfg.http_listen, cl.cfg.dns_listen)
         psk_fingerprint: fp
         pid: std.os.current_pid().to_u64()
+        engine: artery.ARTERY_VERSION
+        state: if online(cl, now) {
+            artery.status.STATE_ONLINE
+        } else if cl.last_good_ns == 0 {
+            artery.status.STATE_CONNECTING
+        } else {
+            artery.status.STATE_OFFLINE
+        }
+        silent_s: if cl.silent_since_ns == 0 { 0 } else { artery.sess.ns_since(now, cl.silent_since_ns) / 1_000_000_000 }
+        rtt_ms: cl.send.srtt_ms
+        written_ms: wall_ns / 1_000_000
+        totals: artery.status.TotalsJson {
+            up_bytes: cl.stats.bytes_up
+            down_bytes: cl.stats.bytes_down
+            queries: cl.stats.queries_sent
+            answers: cl.stats.replies_seen
+            retransmits: cl.stats.retransmits
+            streams: cl.stats.streams_opened
+            open_streams: mut_open
+            sessions: 1 + cl.stats.rehellows
+        }
+    }
+}
+
+/// How resolver `idx` is being reached at the moment.
+fn transport_name(cl: Client, idx: u64) -> str {
+    if is_tls(cl, idx) {
+        let dot = match cl.tls_slots.get_view(idx) {
+            .Some(s) => s.ep.dot,
+            .None => false,
+        }
+        return if dot { "tls" } else { "https" }
+    }
+    match cl.transports.get_view(idx) {
+        .Some(t) => if t.prefer_tcp { "tcp" } else { "udp" },
+        .None => "udp",
     }
 }

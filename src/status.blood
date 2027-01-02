@@ -22,10 +22,11 @@
 /// scan.blood save/load test) and executes natively in CI.
 namespace artery.status
 
-/// Contract version written into every snapshot ("version"). v1 is frozen at
-/// GUI-0 acceptance; later changes are additive fields only (new optional
-/// members), never renames or removals of existing ones.
-pub const STATUS_VERSION: u64 = 1
+/// Contract version written into every snapshot ("version"). Changes are
+/// additive: new members, never renames or removals. 2 added `engine`, `state`,
+/// `silent_s`, `rtt_ms`, `written_ms`, `totals` and the last three members of a
+/// resolver row.
+pub const STATUS_VERSION: u64 = 2
 
 /// Sample ring cap in the snapshot (seconds of throughput history).
 pub const SAMPLES_CAP: u64 = 120
@@ -64,10 +65,21 @@ pub struct EventJson {
     pub age_s: u64 = 0
 }
 
-/// One resolver-health row. `rcode`/`max_query` are part of the frozen v1
-/// schema but the runtime writer reports them as 0 (= unknown; the engine
-/// tracks bad-rcode streaks, not raw rcodes, and only `artery scan` measures
-/// max_query) — consumers must treat 0 as "not measured" (see the contract).
+/// What the session has moved since the client started.
+@derive(std.Json, Copy)
+pub struct TotalsJson {
+    pub up_bytes: u64 = 0
+    pub down_bytes: u64 = 0
+    pub queries: u64 = 0
+    pub answers: u64 = 0
+    pub retransmits: u64 = 0
+    pub streams: u64 = 0       // opened so far
+    pub open_streams: u64 = 0  // open now
+    pub sessions: u64 = 0      // 1 + how often the session had to be replaced
+}
+
+/// One resolver-health row. `rcode`/`max_query` are part of the v1 schema but the
+/// running client reports them as 0 (= not measured; `artery scan` does that).
 @derive(std.Json)
 pub struct ResolverJson {
     pub addr: str = ""
@@ -76,6 +88,9 @@ pub struct ResolverJson {
     pub tunnel_ok: bool = false
     pub max_query: u64 = 0
     pub alive: bool = false
+    pub transport: str = ""    // "udp" | "tcp" | "tls" | "https": in use now
+    pub queries: u64 = 0
+    pub answers: u64 = 0
 }
 
 /// Split-tunnel summary: default action + rule count (the ordered rule list
@@ -110,7 +125,19 @@ pub struct StatusSnapshot {
     pub listeners: Vec<ListenerJson> = Vec.new()
     pub psk_fingerprint: str = ""
     pub pid: u64 = 0
+    pub engine: str = ""
+    pub state: str = STATE_CONNECTING
+    pub silent_s: u64 = 0
+    pub rtt_ms: u64 = 0
+    pub written_ms: u64 = 0
+    pub totals: TotalsJson = TotalsJson {}
 }
+
+/// `state`: never connected yet, working, or connected but without any answer
+/// for a while.
+pub const STATE_CONNECTING: str = "connecting"
+pub const STATE_ONLINE: str = "online"
+pub const STATE_OFFLINE: str = "offline"
 
 // ---------------------------------------------------------------------------
 // Pure builders — fed from the data the HUD path already collects.
@@ -181,6 +208,9 @@ pub fn resolver_rows(bal: artery.balancer.Balancer, now_ns: u64) -> Vec<Resolver
             tunnel_ok: r.proven
             max_query: 0
             alive: artery.balancer.usable(r, now_ns)
+            transport: ""
+            queries: r.sent
+            answers: r.replies
         })
     }
     out
@@ -262,12 +292,18 @@ test "status snapshot JSON roundtrips every field" {
         listeners: Vec.new()
         psk_fingerprint: "1a2b3c4d"
         pid: 4242
+        engine: "3.0.0"
+        state: STATE_OFFLINE
+        silent_s: 31
+        rtt_ms: 96
+        written_ms: 1_800_000_000_123
+        totals: TotalsJson { up_bytes: 1, down_bytes: 2, queries: 3, answers: 4, retransmits: 5, streams: 6, open_streams: 7, sessions: 8 }
     }
     snap.samples.push(SampleJson { up_bps: 10, down_bps: 900 })
     snap.samples.push(SampleJson { up_bps: 11, down_bps: 950 })
     snap.events.push(EventJson { kind: "failover", at_ns: 42, age_s: 3 })
-    snap.resolvers.push(ResolverJson { addr: "8.8.8.8:53", rtt_ms: 38, rcode: 0, tunnel_ok: true, max_query: 0, alive: true })
-    snap.resolvers.push(ResolverJson { addr: "9.9.9.9:53", rtt_ms: 0, rcode: 0, tunnel_ok: false, max_query: 0, alive: false })
+    snap.resolvers.push(ResolverJson { addr: "8.8.8.8:53", rtt_ms: 38, rcode: 0, tunnel_ok: true, max_query: 0, alive: true, transport: "tcp", queries: 20, answers: 19 })
+    snap.resolvers.push(ResolverJson { addr: "9.9.9.9:53", rtt_ms: 0, rcode: 0, tunnel_ok: false, max_query: 0, alive: false, transport: "udp", queries: 3, answers: 0 })
     snap.listeners.push(ListenerJson { kind: "socks5", addr: "127.0.0.1:1080" })
     snap.listeners.push(ListenerJson { kind: "dns", addr: "127.0.0.1:5353" })
     let json = std.json.encode<StatusSnapshot>(snap)
@@ -278,7 +314,7 @@ test "status snapshot JSON roundtrips every field" {
     }
     assert got_got is .Some
     let back = got_got ?? StatusSnapshot {}
-    assert back.version == 1
+    assert back.version == 2
     assert back.est
     assert back.mode == "failover"
     assert back.domain == "t.example.com"
@@ -314,6 +350,20 @@ test "status snapshot JSON roundtrips every field" {
     assert l1.addr == "127.0.0.1:5353"
     assert back.psk_fingerprint == "1a2b3c4d"
     assert back.pid == 4242
+    assert back.engine == "3.0.0"
+    assert back.state == "offline"
+    assert back.silent_s == 31
+    assert back.rtt_ms == 96
+    assert back.written_ms == 1_800_000_000_123
+    assert back.totals.up_bytes == 1
+    assert back.totals.sessions == 8
+    assert r0.transport == "tcp"
+    assert r0.queries == 20
+    assert r0.answers == 19
+    // A document without the newer members still reads.
+    let old = std.json.decode<StatusSnapshot>("{\"version\":1,\"est\":true,\"resolvers\":[{\"addr\":\"1.1.1.1\"}]}") catch { std.json.Bad { .. } => StatusSnapshot {} }
+    assert old.est
+    assert old.resolvers.len() == 1
 }
 
 test "psk fingerprint is 8 lowercase hex, stable, and never leaks the psk" {
@@ -472,6 +522,12 @@ test "status writer roundtrips through the filesystem layer" {
             listeners: Vec.new()
             psk_fingerprint: "deadbeef"
             pid: 7
+            engine: ""
+            state: STATE_ONLINE
+            silent_s: 0
+            rtt_ms: 0
+            written_ms: 0
+            totals: TotalsJson {}
         }
         assert dump("/status.json", snap)
         let text = std.sys.Fs.read_text("/status.json") catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }

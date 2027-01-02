@@ -497,6 +497,7 @@ fn app_to_stream(mut cl: Client, mut c: Conn) {
         let at = cl.streams.ensure(c.stream, artery.sess.new_stream(c.stream))
         let cells = cl.streams.values_view_mut()
         cells[at].buf.push_bytes(c.inbox.view_of())
+        cl.stats.bytes_up = cl.stats.bytes_up + c.inbox.len()
         if artery.sess.stream_full(cells[at]) {
             cells[at].eof_pending = true
             c.read_closed = true

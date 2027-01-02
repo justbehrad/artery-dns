@@ -80,6 +80,7 @@ fn dnsfwd_query(mut cl: Client, from: std.sys.SocketAddr, q: [u8]) needs { std.s
     let st = artery.sess.new_stream(sid)
     st.buf.push_bytes(cl.dns_target_hdr.view_of())
     st.buf.push_bytes(framed.view_of())
+    cl.stats.bytes_up = cl.stats.bytes_up + framed.len()
     cl.streams.insert(sid, st)
     let now = now_ns()
     let _ = artery.dnsfwd.pending_insert(mut cl.dns_pending, key, artery.dnsfwd.DnsPending { sid: sid, client_qid: client_qid, ip: ip, port: port, sent_ns: now, inbox: std.bytes.Bytes.new() })

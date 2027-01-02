@@ -108,7 +108,6 @@ fn is_tls(cl: Client, idx: u64) -> bool {
 /// has been sent before.
 fn transmit_to(mut cl: Client, d: artery.wire.Datagram, repeat: u64, targets: [u64], purpose: artery.queries.Purpose) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } {
     let name = artery.frame.seal_query(cl.keys, cl.key_id, cl.cid, d, cl.zone.view_of(), repeat)
-    cl.stats.bytes_up = cl.stats.bytes_up + d.payload.len()
     for t in targets {
         let _ = ask(mut cl, t, name.view_of(), purpose)
     }
